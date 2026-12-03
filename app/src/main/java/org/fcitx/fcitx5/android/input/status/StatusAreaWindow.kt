@@ -68,10 +68,6 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     private var messagePhraseCipherKey by AppPrefs.getInstance().internal.messagePhraseCipherKey
     private var messagePhraseCipherEnabled by AppPrefs.getInstance().internal.messagePhraseCipherEnabled
 
-    private val staticEntries by lazy {
-        StatusAreaOrder.defaultEntries(context)
-    }
-
     private fun activateAction(action: Action) {
         fcitx.launchOnReady {
             it.activateAction(action.id)
@@ -409,11 +405,9 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     override fun onStatusAreaUpdate(actions: Array<Action>) {
         adapter.entries = StatusAreaOrder.applyOrder(
             context,
-            arrayOf(
-                *staticEntries,
-                *pluginEntries(),
-                *Array(actions.size) { StatusAreaEntry.fromAction(actions[it]) }
-            )
+            // 插件优先 + 静态 + 引擎：与排序页 allEntries 同一函数组装，
+            // 保证「保存的顺序」在两侧映射到完全相同的条目集。
+            StatusAreaOrder.combinedEntries(context, actions)
         )
     }
 

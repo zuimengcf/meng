@@ -11,7 +11,6 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.util.AttributeSet
 import android.view.Gravity
-import android.widget.TextView
 import androidx.core.graphics.withSave
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -21,9 +20,9 @@ import kotlin.math.roundToInt
 
 @SuppressLint("AppCompatCustomView")
 class AutoScaleTextView @JvmOverloads constructor(
-    context: Context?,
+    context: Context,
     attributeSet: AttributeSet? = null
-) : TextView(context, attributeSet) {
+) : Emoji17TextView(context, attributeSet) {
 
     enum class Mode {
         /**
@@ -89,8 +88,9 @@ class AutoScaleTextView @JvmOverloads constructor(
         if (needsMeasureText) {
             val paint = paint
             paint.getFontMetrics(fontMetrics)
+            Emoji17Fallback.includeFontMetrics(paint, text, fontMetrics)
             val codePointCount = Character.codePointCount(text, 0, text.length)
-            if (codePointCount == 1) {
+            if (codePointCount == 1 && !Emoji17Fallback.hasFallbackSpans(text)) {
                 // use actual text bounds when there is only one "character",
                 // e.g. full-width punctuation
                 paint.getTextBounds(text.toString(), 0, text.length, textBounds)
@@ -98,7 +98,7 @@ class AutoScaleTextView @JvmOverloads constructor(
                 textBounds.set(
                     /* left = */ 0,
                     /* top = */ floor(fontMetrics.top).toInt(),
-                    /* right = */ ceil(paint.measureText(text.toString())).toInt(),
+                    /* right = */ ceil(Emoji17Fallback.measureText(paint, text)).toInt(),
                     /* bottom = */ ceil(fontMetrics.bottom).toInt()
                 )
             }
@@ -194,7 +194,7 @@ class AutoScaleTextView @JvmOverloads constructor(
             translate(scrollX.toFloat(), scrollY.toFloat())
             translate(baselineX, baselineY)
             scale(textScaleX, textScaleY)
-            drawText(text.toString(), 0.0f, 0.0f, paint)
+            Emoji17Fallback.drawText(canvas, text, 0.0f, 0.0f, paint)
         }
     }
 

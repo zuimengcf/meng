@@ -13,6 +13,7 @@ import android.text.TextUtils
 import android.view.View
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.input.Emoji17TextView
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
 import splitties.dimensions.dp
 import splitties.resources.drawable
@@ -27,7 +28,6 @@ import splitties.views.dsl.core.add
 import splitties.views.dsl.core.imageView
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
-import splitties.views.dsl.core.textView
 import splitties.views.dsl.core.wrapContent
 import splitties.views.dsl.core.view
 import splitties.views.imageDrawable
@@ -35,7 +35,7 @@ import splitties.views.setPaddingDp
 
 class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radius: Float) : Ui {
 
-    val textView = textView {
+    val textView = Emoji17TextView(ctx).apply {
         minLines = 1
         maxLines = 4
         textSize = 14f

@@ -43,6 +43,9 @@ object PluginHost {
         }
         all.clear()
         sourceKindCache.clear()
+        // 插件重扫/卸载后，成对规则缓存里的内容可能已经不存在了（插件被删）
+        // 或已经变了（插件升级）。一并失效，下次按键重新取表。
+        org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidate()
         sources.forEach { reloadFrom(it) }
     }
     private fun reloadFrom(source: PluginSource) {
@@ -85,6 +88,25 @@ object PluginHost {
                 PluginHook.PasteTransform in m.hooks && p is PasteTransformHook
         }.sortedByDescending { it.manifest.priority }
     }
+    /**
+     * 向指定插件索取它的成对规则表（成对输入用）。
+     *
+     * 宿主**不解析**这里返回的内容含义，只当作不透明数据交给调用方约束层。
+     * 这样宿主永远不需要认识任何具体符号：插件想加 `⟨⟩` 只是改自己的规则表。
+     *
+     * 只接受同时满足三条的插件：声明了 KeyCommit hook、实现了 KeyCommitHook 接口、
+     * 已启用且未熔断。任一条不满足都返回 null（调用方视作「不介入」）。
+     */
+    suspend fun pairRulesOf(pluginId: String): String? {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
+        val m = plugin.manifest
+        if (!compatible(plugin) || !userEnabled(m) || PluginPipeline.shouldTrip(m.id)) return null
+        if (PluginHook.KeyCommit !in m.hooks) return null
+        if (plugin !is KeyCommitHook) return null
+        return runCatching { plugin.pairRules() }.getOrNull()
+    }
+
     /**【.meng 安装】安装成功后重扫 */
     fun installMeng(uri: android.net.Uri): MengPackage.InstallResult {
         ensureInitialized()
@@ -195,7 +217,43 @@ object PluginHost {
     fun panelModelOf(pluginId: String, query: String? = null, ctxJson: String? = null): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
-        if (plugin is ScriptPlugin) return plugin.panelModel(query, ctxJson)
+        if (plugin is ScriptPlugin) {
+            // panel 型插件在这里记账：它的入口是面板，不走粘贴管线，
+            // 旧实现里 calls 恒为 0（AI 助手聊了上百轮统计仍是 0 就是这个原因）。
+            val started = System.nanoTime()
+            var err: Throwable? = null
+            try {
+                return plugin.panelModel(query, ctxJson)
+            } catch (e: Throwable) {
+                err = e
+                throw e
+            } finally {
+                PluginPipeline.recordPanelCall(
+                    pluginId, (System.nanoTime() - started) / 1_000_000, err,
+                )
+            }
+        }
+        return null
+    }
+
+    /** 连通性测试：调插件脚本 probe()，宿主转发其 net 指令并返回报告文本；不支持则 null */
+    fun probeOf(pluginId: String): String? {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
+        if (plugin is ScriptPlugin) {
+            val started = System.nanoTime()
+            var err: Throwable? = null
+            try {
+                return plugin.probe()
+            } catch (e: Throwable) {
+                err = e
+                throw e
+            } finally {
+                PluginPipeline.recordPanelCall(
+                    pluginId, (System.nanoTime() - started) / 1_000_000, err,
+                )
+            }
+        }
         return null
     }
 
@@ -242,6 +300,32 @@ object PluginHost {
     /** 写入插件设置值 */
     fun setSetting(pluginId: String, key: String, value: String) {
         prefEdit().putString(settingKey(pluginId, key), value).commit()
+        // 成对规则是按设置产出的（开关某个符号分类会改变规则表），
+        // 设置一落盘就得让缓存失效，否则用户关掉「成对输入」后仍会被补右。
+        org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+    }
+
+    /**
+     * 读某个设置项在 manifest 里声明的默认值；插件没加载或没声明该项时返回 [fallback]。
+     *
+     * 用途是「宿主侧要按插件自己的声明来定默认行为」——例如 shareFallback
+     * 有的插件默认开、有的默认关。宿主不能写死一个值，否则插件改默认值时
+     * 行为不会跟着变，两边就悄悄不一致了。
+     */
+    fun settingDefaultOf(pluginId: String, key: String, fallback: String): String {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return fallback
+        return plugin.manifest.settings.firstOrNull { it.key == key }?.defaultValue ?: fallback
+    }
+
+    /** 该插件 manifest 声明过的设置键集合（面板写设置通道的 key 白名单）。
+     *  插件未加载/无设置项 → 空集，调用方据此拒绝写入。
+     *  白名单的意义：面板 commit 里的 key 来自插件脚本，若不校验，脚本可借通用通道
+     *  写任意键（污染其他插件的设置命名空间），也能写出设置页看不到的隐形配置。 */
+    fun settingKeysOf(pluginId: String): Set<String> {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return emptySet()
+        return plugin.manifest.settings.map { it.key }.toSet()
     }
 
     // ===== 插件自定义链接镜像映射（A→B）：设置页编辑，运行时注入 JS =====
@@ -300,6 +384,8 @@ object PluginHost {
         prefEdit()
             .putBoolean(onceKey(pluginId, settingKey), true)
             .commit()
+        // 单次标记会被 injectSettings 运行时强制置 true，同样改变规则表产出
+        org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
     }
 
     /** 取消「单次」标记（一次性授权撤销），总开关值不动。
@@ -310,6 +396,7 @@ object PluginHost {
             prefEdit()
                 .remove(onceKey(pluginId, settingKey))
                 .commit()
+            org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
         }
     }
 
@@ -341,7 +428,11 @@ object PluginHost {
                 consumed.add(ps.key)
             }
         }
-        if (consumed.isNotEmpty()) editor.commit()
+        if (consumed.isNotEmpty()) {
+            editor.commit()
+            // 单次标记清掉了，运行时强制置 true 的效果随之消失，规则表要回到常态
+            org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+        }
         return consumed
     }
 

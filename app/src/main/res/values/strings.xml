@@ -286,6 +286,12 @@
     <string name="button_sound">Sound on keypress</string>
     <string name="button_sound_volume">Keypress sound volume</string>
     <string name="clipboard_return_after_paste">Return after pasting</string>
+    <string name="plugin_return_after_key">Return to keyboard after panel tap</string>
+    <string name="plugin_return_after_key_hint">Plugins like Wanxiang Assistant only feed a trigger code into the IME; the result (candidates) is visible only on the keyboard. Turn off to stay in the panel after tapping.</string>
+    <string name="plugin_file_missing">Plugin file is missing, please reinstall the plugin</string>
+    <string name="plugin_file_share_failed">Unable to open the share sheet</string>
+    <string name="plugin_settings_basic">General</string>
+    <string name="plugin_setting_reset_default">Reset to default</string>
     <string name="plugin_state_enabled">Running</string>
     <string name="plugins_app">Input method plugins</string>
     <string name="plugin_state_disabled">Off</string>
@@ -294,6 +300,8 @@
     <string name="plugin_install_prompt">Install required</string>
     <string name="plugin_install_prompt_hint">No plugins installed. Tap to select a .meng package.</string>
     <string name="plugin_install_ok">Plugin installed (disabled by default, enable it in the list)</string>
+    <string name="plugin_install_ok_new">Plugin installed (disabled by default, enable it in the list)</string>
+    <string name="plugin_install_ok_upgrade">Plugin updated, it is now running</string>
     <string name="plugin_install_invalid">Invalid plugin package</string>
     <string name="plugin_update">Update</string>
     <string name="plugin_uninstall">Uninstall</string>
@@ -383,6 +391,7 @@
     <string name="plugin_image_unsupported">This input field does not accept images</string>
     <string name="plugin_text_to_file_empty">Input field empty and clipboard has no content</string>
     <string name="plugin_text_to_file_failed">Text export failed</string>
+    <string name="plugin_setting_rejected">Plugin setting key not declared in its manifest</string>
     <string name="tts_audio_sent">Voice sent</string>
     <string name="tts_read_failed">Nothing to read from input field</string>
     <string name="hide_keyboard">Hide keyboard</string>
@@ -646,5 +655,18 @@
     <string name="message_phrase_cipher_encrypted">Entire input field encrypted.</string>
     <string name="message_phrase_cipher_clipboard_decrypted">Ciphertext decrypted. Tap the clipboard suggestion to paste it.</string>
     <string name="message_phrase_cipher_unavailable">Phrase cipher is unavailable in password or sensitive fields.</string>
-
+    <!-- 多条目配置编辑器（插件声明 fields，宿主生成原生界面） -->
+    <string name="plugin_profiles_no_fields">This plugin did not declare the fields for this item, so it cannot be edited here.</string>
+    <string name="plugin_profiles_empty_hint">No configuration yet. Tap “New” to add one.</string>
+    <string name="plugin_profiles_new">New</string>
+    <string name="plugin_profiles_clear">Clear all</string>
+    <string name="plugin_profiles_clear_confirm">All saved configurations will be deleted and cannot be restored. Continue?</string>
+    <string name="plugin_profiles_default_name">Configuration %1$d</string>
+    <string name="plugin_profiles_edit_title">Edit configuration %1$d</string>
+    <string name="plugin_profiles_set_active">Use this one</string>
+    <string name="plugin_profiles_activated">Switched to this configuration.</string>
+    <string name="plugin_profiles_delete">Delete this configuration</string>
+    <string name="plugin_profiles_keep_one">At least one configuration must be kept.</string>
+    <string name="plugin_profiles_unset">Not set</string>
+    <string name="plugin_profiles_secret_hint">Paste the key here</string>
 </resources>

@@ -110,3 +110,6 @@ tools/meng-qjs/build/
 tools/meng-qjs/out/
 tools/meng-qjs/.gradle/
 tools/meng-qjs/ndk/
+
+# apksigner 签名副产品（*.apk 已被忽略，但 .apk.idsig 不匹配）
+*.idsig

@@ -8,6 +8,7 @@ import android.content.Context
 import android.text.TextUtils
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.input.Emoji17TextView
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
 import org.fcitx.fcitx5.android.utils.rippleDrawable
 import splitties.dimensions.dp
@@ -26,10 +27,10 @@ import splitties.views.dsl.core.add
 import splitties.views.dsl.core.imageView
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
-import splitties.views.dsl.core.textView
 import splitties.views.dsl.core.verticalMargin
 import splitties.views.dsl.core.wrapContent
 import splitties.views.imageDrawable
+import splitties.views.dsl.core.view
 
 class ClipboardSuggestionUi(override val ctx: Context, private val theme: Theme) : Ui {
 
@@ -39,7 +40,7 @@ class ClipboardSuggestionUi(override val ctx: Context, private val theme: Theme)
         }
     }
 
-    val text = textView {
+    val text = view(::Emoji17TextView) {
         isSingleLine = true
         maxWidth = dp(120)
         ellipsize = TextUtils.TruncateAt.END

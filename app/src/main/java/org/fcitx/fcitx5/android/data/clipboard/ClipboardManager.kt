@@ -1206,6 +1206,79 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             updateItemCount()
         }
     }
+    /**
+     * 【实验性】宿主插件面板的「导入图片」入口：把外部图片 URI 存入剪贴板库。
+     *
+     * 【场景】很多 App 无法复制图片（微信/QQ 图片长按只有「转发/收藏」没有复制），
+     * 但可以从文件管理器/相册选中。本入口让面板弹系统选择器选图，
+     * 宿主读入后落进剪贴板库——之后识图面板经 ctx.clipboardImages 读到的
+     * 与「系统复制图片」完全同一条通道，不需要插件做任何区分。
+     *
+     * 与 [captureImageEntry] 的关系：它只负责「URI → 落盘文件 + 条目」这一步，
+     * 不写库（写库在 onPrimaryClipChanged 的捕获链里）。本方法补齐写库：
+     * 自动归入「图片」分组、记 oplog、刷新 lastEntry——与系统捕获同一套语义。
+     *
+     * @return 成功入库的条目（null = 读取失败/不是图片）
+     */
+    suspend fun importImageFromUri(uri: Uri): ClipboardEntry? = withSyncLock {
+        val mime = appContext.contentResolver.getType(uri)
+            ?.takeIf { it.startsWith("image/") }
+            ?: return@withSyncLock null
+        val imageDir = File(appContext.getExternalFilesDir(null), "clipboard_images").apply { mkdirs() }
+        val ext = when (mime) {
+            "image/png" -> ".png"
+            "image/gif" -> ".gif"
+            "image/webp" -> ".webp"
+            else -> ".jpg"
+        }
+        val file = File(imageDir, "import_${System.currentTimeMillis()}$ext")
+        runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(file).use { out -> input.copyTo(out) }
+            } ?: return@withSyncLock null
+        }.getOrElse { return@withSyncLock null }
+        if (file.length() == 0L) {
+            file.delete()
+            return@withSyncLock null
+        }
+        val now = nextMutationTime()
+        val groupId = ensureDefaultImageGroupUnlocked()
+        val syncId = ClipboardOplog.newSyncId()
+        val entry = ClipboardEntry(
+            text = "图片",
+            timestamp = now,
+            type = mime,
+            imagePath = file.absolutePath,
+            groupId = groupId,
+            groupSyncId = clbGroupDao.get(groupId)?.syncId.orEmpty(),
+            syncId = syncId,
+            updatedAt = now,
+            lastModifiedBy = ClipboardOplog.deviceId,
+        )
+        val rowId = clbDao.insert(entry)
+        ClipboardOplog.append(
+            ClipboardOplog.OP_INSERT,
+            syncId,
+            ClipboardOplog.EntryOp(
+                text = entry.text,
+                pinned = entry.pinned,
+                timestamp = entry.timestamp,
+                type = entry.type,
+                sensitive = entry.sensitive,
+                deleted = false,
+                groupName = groupNameById(entry.groupId),
+                imagePath = entry.imagePath,
+                groupSyncId = entry.groupSyncId,
+                sortOrder = entry.sortOrder,
+            ),
+            ts = now
+        )
+        removeOutdatedUnlocked()
+        val captured = clbDao.get(rowId) ?: entry.copy(id = rowId.toInt())
+        updateLastEntry(captured)
+        updateItemCount()
+        captured
+    }
 
     private fun captureImageEntry(clip: android.content.ClipData): ClipboardEntry? {
         return try {

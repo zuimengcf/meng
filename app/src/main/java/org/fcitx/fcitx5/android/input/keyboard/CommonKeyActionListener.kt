@@ -37,6 +37,7 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.ShowInputMethodPickerAc
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SpaceLongPressAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SymAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.UnicodeAction
+import org.fcitx.fcitx5.android.input.pair.AutoPairBridge
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindowManager
 import org.fcitx.fcitx5.android.utils.switchToNextIME
@@ -160,6 +161,11 @@ class CommonKeyActionListener :
                 }
                 is CommitAction -> service.postFcitxJob {
                     commitAndReset()
+                    // 成对输入：单字符括号/引号交给 AutoPairBridge 决定是否补右、包住选中、跳过右符号。
+                    // 返回 true 表示它已经完成上屏，这里就不再做普通提交。
+                    // 注意必须在 commitAndReset() 之后：那一步会清掉 composing 态，
+                    // 否则下面的光标定位会被预编辑区挤偏。
+                    if (AutoPairBridge.handleCommit(service, action.text)) return@postFcitxJob
                     service.lifecycleScope.launch { service.commitText(action.text) }
                 }
                 is QuickPhraseAction -> service.postFcitxJob {

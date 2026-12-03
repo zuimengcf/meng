@@ -72,6 +72,19 @@
             android:name=".ui.setup.SetupActivity"
             android:exported="false"
             android:launchMode="singleTask" />
+        <!-- 【实验性】图片分享接收：其它 App 分享图片 → 存入剪贴板库（识图/生图用）。
+             exported=true 才能出现在系统分享面板里；只声明 image/* 的 ACTION_SEND。 -->
+        <activity
+            android:name=".ui.main.ShareReceiverActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.FcitxAppTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
         <activity
             android:name=".ui.main.LogActivity"
             android:directBootAware="true"

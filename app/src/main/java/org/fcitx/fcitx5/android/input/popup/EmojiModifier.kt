@@ -14,6 +14,8 @@ import android.text.TextPaint
 import androidx.annotation.RequiresApi
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceEnum
+import org.fcitx.fcitx5.android.input.Emoji17Fallback
+import org.fcitx.fcitx5.android.utils.appContext
 
 object EmojiModifier {
 
@@ -96,7 +98,21 @@ object EmojiModifier {
         UnicodeSet("[:RGI_Emoji:]").freeze()
     }
 
+    /**
+     * 回退字体覆盖的 emoji 集合（Emoji 17.0 新增，系统字体尚未收录）。
+     *
+     * 只用于 [isValidEmoji] 的判定，不参与上屏：宿主把 Emoji 17 序列交给
+     * `Emoji17TextView` 用随包的 Noto Color Emoji 子集绘制，所以这些 emoji
+     * 在本机上「确实能显示」，不应被「隐藏不支持的 emoji」过滤掉。
+     */
+    private val fallbackEmojiSet by lazy {
+        Emoji17Fallback.supportedSequences(appContext)
+    }
+
     fun isValidEmoji(emoji: String): Boolean {
+        // RGI_Emoji 是系统 ICU 属性，不认得 Emoji 17 的新序列，必须先放行
+        // 回退字体能画的条目，否则下面两项判据会把它们全部判死。
+        if (fallbackEmojiSet.contains(emoji)) return true
         // UProperty.RGI_EMOJI is available on 34+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             if (!RGIEmojiSet.contains(emoji)) return false

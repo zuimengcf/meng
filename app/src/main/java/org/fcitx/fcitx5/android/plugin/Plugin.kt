@@ -36,10 +36,44 @@ interface PanelRenderHook
 /** 三期预留：上屏观察（只读，给统计类插件） */
 interface CommitObserveHook
 
+/**
+ * 上屏前询问：插件提供「成对规则表」，宿主按表执行（成对输入用）。
+ *
+ * 【为什么归还则是数据而不是每次按键回调】
+ * 按键路径对延迟极敏感（每次敲键都要走一遍），跨沙箱调一次脚本要毫秒级开销，
+ * 打字会明显发涩。但规则本身是**静态数据**——用户改了设置才变。
+ * 所以由插件在设置变更时产出规则表，宿主缓存，按键时只做内存查表。
+ *
+ * 【为什么不是宿主内置规则表】
+ * 什么算成对是插件的业务知识（`**` 要不要去重、`⟨⟩` 算不算括号），
+ * 宿主一旦写死，插件加符号就得等宿主发版，且规则会两处打架。
+ * 宿主只做「照表执行」。
+ */
+interface KeyCommitHook {
+    /**
+     * 产出当前生效的成对规则（JSON 数组），宿主缓存后按键时查表。
+     *
+     * 元素形状（字段全部可选，未知字段忽略）：
+     * ```
+     * {"open":"（","close":"）","caret":1,"wrap":true,"skip":true,"noRepeatAfter":"（（"}
+     * ```
+     *  - open/close：左右符号（可以相同，如 `"**"`）
+     *  - caret：补右后光标停在距开头几个单元（缺省 = open 长度）
+     *  - wrap：有选区时是否包住选中（缺省 true）
+     *  - skip：右边已是 close 时是否跳过（缺省 true）
+     *  - noRepeatAfter：左侧紧邻以这些前缀结尾时不再补右（如 `**` 避免变 `****`）
+     *
+     * @return 规则数组 JSON；null/空/`[]` 表示不介入（宿主一个字符都不改）。
+     */
+    suspend fun pairRules(): String?
+}
+
 /** Hook 枚举：minApiVersion 表示承载该 hook 需要的最低插件 API 版本 */
 enum class PluginHook(val minApiVersion: Int) {
     PasteTransform(1),
     CaptureTransform(1),
     PanelRender(2),
     CommitObserve(2),
+    /** 上屏前询问（成对输入等）：apiVersion 3 起提供，老宿主不认识则插件自然不被询问 */
+    KeyCommit(3),
 }

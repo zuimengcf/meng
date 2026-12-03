@@ -1,0 +1,11 @@
+Emoji17 fallback font asset
+
+This is a subset of Noto Color Emoji v2.051 (Unicode Emoji 17.0),
+Copyright 2022 Google Inc. It contains only the 163 fully-qualified
+emoji sequences added in Emoji 17.0 relative to Emoji 16.0. The font
+was subset using fontTools and its internal family name was changed to
+"Meng Emoji17 Fallback". Source: https://github.com/googlefonts/noto-emoji/tree/v2.051
+
+The font is licensed under the SIL Open Font License, Version 1.1;
+see OFL-1.1.txt. The sequence list is derived from Unicode Emoji 17.0:
+https://www.unicode.org/Public/17.0.0/emoji/emoji-test.txt

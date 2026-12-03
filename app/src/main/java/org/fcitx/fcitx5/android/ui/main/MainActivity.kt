@@ -21,6 +21,8 @@ import androidx.core.view.updateLayoutParams
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.fragment.NavHostFragment
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
@@ -34,10 +36,28 @@ import splitties.dimensions.dp
 import splitties.views.topPadding
 
 class MainActivity : AppCompatActivity() {
-
     private val viewModel: MainViewModel by viewModels()
-
     private lateinit var navController: NavController
+
+    /** 图片导入选择器（实验性）：输入法插件面板经 PICK_IMAGE 动作拉起本 Activity 代收结果 */
+    private val pickImageLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val ok = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+                    .importImageFromUri(uri) != null
+                android.widget.Toast.makeText(
+                    this@MainActivity,
+                    if (ok) "图片已存入剪贴板库，回到识图面板即可使用"
+                    else "图片导入失败（不是图片或读取失败）",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        // 选完（或取消）回到原应用：面板重开后即读到剪贴板库里这张图
+        moveTaskToBack(false)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,6 +114,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun processIntent(intent: Intent?) {
         val action = intent?.action ?: return
+        // 插件面板的图片导入指令：本 Activity 代收选择结果后入库（见 pickImageLauncher）
+        if (action == org.fcitx.fcitx5.android.input.picker.PluginPanelWindow.INTENT_PICK_IMAGE) {
+            pickImageLauncher.launch("image/*")
+            return
+        }
         when (action) {
             Intent.ACTION_MAIN -> if (SetupActivity.shouldShowUp()) {
                 startActivity<SetupActivity>()

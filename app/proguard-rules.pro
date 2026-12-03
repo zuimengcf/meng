@@ -45,3 +45,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# okio（lottie 传递依赖）引用了 JSR-305 注解，运行时不需要，裁剪阶段直接忽略
+-dontwarn javax.annotation.**

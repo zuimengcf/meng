@@ -71,6 +71,7 @@ import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.cursor.CursorRange
 import org.fcitx.fcitx5.android.input.cursor.CursorTracker
+import org.fcitx.fcitx5.android.input.pair.CARET_MARK
 import org.fcitx.fcitx5.android.utils.InputMethodUtil
 import org.fcitx.fcitx5.android.utils.MessagePhraseCipherOperations
 import org.fcitx.fcitx5.android.utils.alpha
@@ -675,7 +676,6 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             recordOutcome(accepted)
         }
     }
-
     fun commitPaste(text: String) {
         // 粘贴上屏：与引擎 commitText 平行但不进输入统计（粘贴内容不属于打字习惯，
         // 不该进 recordOutcome/recordUnlocked 学习）。
@@ -685,6 +685,128 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         selection.predict(selection.latest.start + text.length)
         ic.commitText(text, 1)
     }
+
+    // ===== 成对输入支持（供 AutoPairEngine 与面板插件共用）=====
+
+    /**
+     * 成对输入所需的编辑器状态。全部字段都可能为「未知」（null / false），
+     * 调用方必须按保守语义解释：拿不到就当没有选区、右边没字。
+     */
+    data class PairEditorState(
+        /** 是否有非空选区（有选区时敲左括号 = 包住选中，而不是补右） */
+        val hasSelection: Boolean,
+        /** 光标右侧紧邻文本（最多取 8 个 UTF-16 单元，够判右符号）；读不到 → 空串 */
+        val textAfter: String,
+        /** 光标左侧紧邻文本（最多取 8 个单元，供 noRepeatAfter 判断）；读不到 → 空串 */
+        val textBefore: String,
+        /** 密码/敏感框：一切成对行为都必须关掉，连读上下文都不该发生 */
+        val restricted: Boolean,
+    )
+
+    /**
+     * 采集成对输入决策所需的编辑器状态。
+     *
+     * 敏感框（密码/敏感/关闭拼写检查）一律返回 `restricted = true` 且不读任何文本：
+     * 成对输入是锦上添花的功能，不值得为此读取密码框内容。
+     */
+    fun pairEditorState(): PairEditorState {
+        if (capabilityFlags.has(CapabilityFlag.Password) ||
+            capabilityFlags.has(CapabilityFlag.Sensitive) ||
+            capabilityFlags.has(CapabilityFlag.NoSpellCheck)
+        ) {
+            return PairEditorState(
+                hasSelection = false, textAfter = "", textBefore = "", restricted = true
+            )
+        }
+        val ic = currentInputConnection
+            ?: return PairEditorState(
+                hasSelection = false, textAfter = "", textBefore = "", restricted = false
+            )
+        val sel = selection.latest
+        val hasSelection = !sel.isEmpty()
+        // 各取 8 个单元足够判右符号与 noRepeatAfter 前缀：最长的内置前缀也就 2 字符
+        val after = runCatching { ic.getTextAfterCursor(8, 0)?.toString() }.getOrNull().orEmpty()
+        val before = runCatching { ic.getTextBeforeCursor(8, 0)?.toString() }.getOrNull().orEmpty()
+        return PairEditorState(
+            hasSelection = hasSelection, textAfter = after, textBefore = before, restricted = false
+        )
+    }
+
+    /**
+     * 上屏一段文本，并把光标放到「距文本起点 [caretFromStart] 个 UTF-16 单元」处。
+     *
+     * 与 [commitText] 的区别：**不修正到末尾**。`（）` 上屏后必须停在两括号之间，
+     * 否则成对输入就等于白做。
+     *
+     * @param caretFromStart < 0 表示沿用默认（光标留在末尾）
+     */
+    fun commitWithCaret(text: String, caretFromStart: Int) {
+        if (text.isEmpty()) return
+        val ic = currentInputConnection ?: return
+        val start = if (composing.isEmpty()) selection.latest.start else composing.start
+        resetComposingState()
+        lastTypedCode = ""
+        val caret = caretFromStart.coerceIn(0, text.length)
+        val target = start + caret
+        var accepted = false
+        ic.withBatchEdit {
+            accepted = ic.commitText(text, 1)
+            // 只有真的插进去了才调光标：accepted=false 时编辑器没动，挪光标会让光标乱跳
+            if (accepted && caret != text.length) {
+                ic.setSelection(target, target)
+            }
+        }
+        if (accepted) selection.predict(target)
+    }
+
+    /**
+     * 用 [open]…[close] 包住当前选区。
+     *
+     * 实现上不「先替换选中再插右括号」——那样中间两次 commit 会让部分 App
+     * 的输入法回调短暂看到残缺文本（表现为闪烁或撤销栈断裂）。
+     * 这里一次请求全文：读出选中内容 → 单次 commitText 完整结果。
+     *
+     * 返回 false 表示无法完成（无选区 / 敏感框 / 读不到选中内容），调用方应降级为普通插入。
+     */
+    fun wrapSelection(open: String, close: String): Boolean {
+        if (capabilityFlags.has(CapabilityFlag.Password) ||
+            capabilityFlags.has(CapabilityFlag.Sensitive) ||
+            capabilityFlags.has(CapabilityFlag.NoSpellCheck)
+        ) return false
+        val ic = currentInputConnection ?: return false
+        val sel = selection.latest
+        if (sel.isEmpty()) return false
+        val selected = runCatching {
+            ic.getSelectedText(0)?.toString()
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return false
+        val wrapped = open + selected + close
+        var accepted = false
+        ic.withBatchEdit {
+            accepted = ic.commitText(wrapped, 1)
+        }
+        if (!accepted) return false
+        resetComposingState()
+        lastTypedCode = ""
+        selection.predict(sel.start + wrapped.length)
+        return true
+    }
+
+    /**
+     * 提交面板点按文本，并处理其中的 [CARET_MARK]。
+     *
+     * 没有标记时行为与普通 commit 完全一致（光标到末尾），
+     * 所以任何老插件不写标记都不会受影响。
+     */
+    fun commitHonoringCaretMark(raw: String) {
+        if (raw.indexOf(CARET_MARK) < 0) {
+            commitWithCaret(raw, -1)
+            return
+        }
+        val idx = raw.indexOf(CARET_MARK)
+        val text = raw.replace(CARET_MARK.toString(), "")
+        commitWithCaret(text, idx)
+    }
+
 
     /** PasteGateway 读取当前能力标志（密码框门控用） */
     fun capabilityFlags(): org.fcitx.fcitx5.android.core.CapabilityFlags = capabilityFlags
@@ -706,6 +828,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             "gif" -> "image/gif"
             "webp" -> "image/webp"
             "jpg", "jpeg" -> "image/jpeg"
+            // Telegram 动画贴纸：官方 MIME 是 application/x-tgsticker。
+            // 也有对端按 image/tgs 声明，两者都在下面 contentMimeTypes 白名单里兼容。
+            "tgs" -> "application/x-tgsticker"
             else -> mime
         }
         // 宿主未声明支持图片 MIME 时 commitContent 必然失败，提前返回 false 由调用方降级
@@ -713,6 +838,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         if (mimeTypes.isNullOrEmpty() || !mimeTypes.any {
                 it == "*/*" || it == "image/*" ||
                     it.equals(actualMime, ignoreCase = true) ||
+                    // .tgs 的两种声明形式：官方 application/x-tgsticker、部分对端 image/tgs。
+                    // 只对图片类做这层等价判断，避免放宽其它类型的匹配。
+                    (actualMime == "application/x-tgsticker" &&
+                        it.equals("image/tgs", ignoreCase = true)) ||
                     (it.endsWith("/*") && actualMime.startsWith(it.removeSuffix("/*"), ignoreCase = true))
             }) {
             return false
@@ -741,6 +870,50 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             ok
         } catch (e: Exception) {
             Timber.w(e, "commitImage failed")
+            false
+        }
+    }
+
+    /**
+     * 把任意文件作为「内容」提交给当前输入框（附件/贴纸/文档类）。
+     *
+     * 与 [commitImage] 的区别在匹配策略：
+     *  - commitImage 是**图片语义**：MIME 落在图片大类，允许通配与 tgs 的别名，
+     *    目的是「把这张图当图片插入」；
+     *  - 本函数是**文件语义**：按真实 MIME 精确匹配（含通配符与对应大类），
+     *    不放宽、不猜别名。目标明确声明收这种文件才走 commitContent，
+     *    否则返回 false 由调用方降级到系统分享——绝不把文件硬塞给不认识它的编辑器。
+     *
+     * 返回 false 表示目标不接受（未声明该 MIME / 系统版本过低 / commitContent 失败）。
+     */
+    fun commitFileContent(filePath: String, mime: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val ic = currentInputConnection ?: return false
+        val file = File(filePath)
+        if (!file.exists() || file.length() == 0L) return false
+
+        val mimeTypes = currentInputEditorInfo.contentMimeTypes
+        if (mimeTypes.isNullOrEmpty() || !mimeTypes.any {
+                it == "*/*" || it.equals(mime, ignoreCase = true) ||
+                    (it.endsWith("/*") && mime.startsWith(it.removeSuffix("/*"), ignoreCase = true))
+            }) {
+            return false
+        }
+
+        return try {
+            val contentUri = androidx.core.content.FileProvider.getUriForFile(
+                this, "${packageName}.fileprovider", file,
+            )
+            val info = InputContentInfo(contentUri, ClipDescription(file.name, arrayOf(mime)))
+            val ok = ic.commitContent(
+                info,
+                InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                null
+            )
+            if (ok) resetComposingState()
+            ok
+        } catch (e: Exception) {
+            Timber.w(e, "commitFileContent failed")
             false
         }
     }
@@ -1140,6 +1313,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
         postFcitxJob {
             focus(true)
+        }
+        // 成对规则预热：规则要跨沙箱取（suspend），而按键路径不能挂起等。
+        // 趁键盘弹起、用户还没开始打字这段时间把规则表拉进内存，
+        // 之后每次敲括号只是查一次内存表。放协程里做，不拖慢键盘显示。
+        lifecycleScope.launch {
+            org.fcitx.fcitx5.android.input.pair.AutoPairConfig.preload()
         }
         if (inputDeviceMgr.evaluateOnStartInputView(info, this)) {
             // because onStartInputView will always be called after onStartInput,

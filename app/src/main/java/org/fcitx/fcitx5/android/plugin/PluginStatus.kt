@@ -43,12 +43,19 @@ data class PluginManifest(
      * 未声明或未知名称 → 宿主回退默认扩展图标。UI 侧按此映射 R.drawable。
      */
     val icon: String? = null,
-    /**
-     * 词典搜索能力声明（仅带 dict_*.txt 的插件有效，如本地词典）：
+    /** 词典能力声明（仅带 dict_*.txt 的插件有效，如本地词典）：
      *   defSearch = true → 宿主搜索时把释义列也纳入匹配（输入释义关键词反查词条）。
      * 宿主只提供通用能力，具体搜索行为由各插件自行声明，避免宿主写死业务逻辑。
      */
     val dictDefSearch: Boolean = false,
+    /**
+     * 联网能力声明：true = 该插件可经宿主转发 HTTP 请求（见 NetForwarder）。
+     * 未声明（false）→ 插件面板返回的 net 指令一律忽略，按普通模型渲染（安全默认）。
+     * 请求 URL/头/体完全由插件脚本与插件自己的 settings 构造，宿主只转发不解析。
+     * net 对象可含 timeoutMs（单请求超时毫秒，默认 15s，上限 60s）。
+     */
+    val netEnabled: Boolean = false,
+    val netTimeoutMs: Long = 0L,
 )
 
 /**
@@ -64,19 +71,52 @@ data class PluginMenu(
     val id: String,
     /** 菜单标题（插件注册的语言包） */
     val title: String,
-    /** 旧类型兼容：text=点击打开编辑器；toggle=布尔开关项 */
+    /**
+     * text=点击打开编辑器（配合 editType）；
+     * toggle=布尔开关项；
+     * probe=连通性测试（点击后调插件 probe()，经宿主转发请求并展示结果）。
+     * 检测逻辑完全由插件脚本实现，宿主不预设任何 API 形态。
+     */
     val type: String = "text",
-    /** 编辑语义：lines=行列表；kv=键值映射；null=不可编辑（仅 toggle 或占位） */
+    /** 编辑语义：lines=行列表；kv=键值映射；null=不可编辑（仅 toggle/probe 或占位） */
     val editType: String? = null,
     /** 编辑器对话框标题（插件注册，缺省用 title） */
     val editorTitle: String? = null,
-    /** 编辑器输入框提示（插件注册的语言包） */
+    /** 编辑器输入框提示 / probe 的副标题说明（插件注册的语言包） */
     val hint: String? = null,
     /** type=toggle 时的默认值 */
     val defaultValue: Boolean = false,
 )
 
 /** 插件自定义设置项：插件自带设置，宿主存储其值，运行时注入插件 */
+/**
+ * 多条目配置里的一项字段声明（type="profiles" 设置专用）。
+ *
+ * 【为什么宿主需要这个结构】像 AI 助手这种插件要存「多套提供商配置」，
+ * 每套有名称/提供商/地址/密钥/模型四个字段，套数由用户决定（1~9）。
+ * 宿主如果用扁平的 key→string 表达，就只能塞一个 JSON 字符串给用户手写——
+ * 那是把数据库当 UI 用，用户不该看到花括号。
+ *
+ * 这里让插件声明「条目的字段构成」，宿主负责：
+ *   - 用原生界面渲染列表（新建/编辑/删除/设为主力）；
+ *   - 把用户填的值序列化成 JSON 存进设置项（用户永远看不到）；
+ *   - 插件读到的仍是一个 JSON 字符串，格式由宿主保证。
+ * 宿主不认识 provider/url/key/model 这些名字，只按 fields 声明原样存取，
+ * 因此任何插件都能复用这套条目编辑器。
+ */
+data class PluginSettingField(
+    /** 字段键，条目对象里的属性名 */
+    val key: String,
+    /** 字段显示名 */
+    val label: String,
+    /** text=单行 | secret=密文 | select=单选 | multiline=多行 */
+    val type: String = "text",
+    /** select 的候选项（支持 "值|标签"） */
+    val options: List<String> = emptyList(),
+    /** 新建条目时该字段的初始值 */
+    val defaultValue: String = "",
+)
+
 data class PluginSetting(
     /** 设置键（插件内唯一），如 "tone" */
     val key: String,
@@ -90,6 +130,44 @@ data class PluginSetting(
     val defaultValue: String = "false",
     /** 是否出现在状态区「快速切换」菜单（仅 type=switch 有效） */
     val quick: Boolean = false,
+    /**
+     * 分组名：同一 group 的设置收进同一个折叠分类（如「模型」「搜索」「提示词」）。
+     *
+     * 【为什么需要】AI 助手这类插件有 20 项设置，全部平铺在一个分类里，
+     * 用户找「最大 token」要滚十几行，且看不出哪些项相互关联。
+     * 分组后设置页按 manifest 声明的语义分块，与插件面板里的分组一一对应。
+     * 留空则归入「基础设置」。
+     */
+    val group: String = "",
+    /**
+     * 说明文字：显示在这条设置下方（Preference 的 summary），解释「这个开关会带来什么变化」。
+     *
+     * 与 label 分工：label 说「是什么」，hint 说「什么时候该改它」。
+     * 默认值不明说，用户只能靠猜——这是设置页最容易被弃用的原因。
+     */
+    val hint: String = "",
+    /**
+     * 敏感值：密钥类。开启后摘要只显示末四位，编辑框默认遮罩，且**不写进日志**。
+     *
+     * 【为什么必须有】改造前密钥是明文写在 Preference 摘要里的——
+     * 任何人拿到手机、或投屏演示时，API Key 一眼可见，等于泄漏。
+     */
+    val secret: Boolean = false,
+    /**
+     * 多行文本：提示词类。编辑框改成多行、可全屏、保留换行。
+     *
+     * 【为什么必须有】AI 助手的三个提示词都是几百字的长段落，
+     * 单行 EditText 里编辑长文本是灾难（看不到全文、光标乱跳、改一个字要横向拖）。
+     */
+    val multiline: Boolean = false,
+    /**
+     * type="profiles" 时条目包含哪些字段（其余类型的设置忽略此项）。
+     *
+     * 有 fields 就说明这是一个**多条目配置**：值是一个 JSON 字符串，
+     * 形如 `{"active":"0","items":[{..},{..}]}`，但用户永远不需要看到它——
+     * 宿主用它自己的界面做增删改，序列化由宿主负责。
+     */
+    val fields: List<PluginSettingField> = emptyList(),
 )
 
 enum class PluginState {
@@ -123,4 +201,4 @@ interface PluginSource {
     fun discover(): List<Plugin>
 }
 /** 当前宿主支持的插件 API 版本（与 PluginHook.minApiVersion 对齐递增） */
-const val PLUGIN_API_VERSION = 1
+const val PLUGIN_API_VERSION = 3

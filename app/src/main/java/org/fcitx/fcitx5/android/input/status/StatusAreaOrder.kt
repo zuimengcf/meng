@@ -38,14 +38,15 @@ object StatusAreaOrder {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
     }
 
-    /** 按保存的顺序排序条目；未记录的条目按原相对顺序排在所有已记录之后 */
+    /** 按保存的顺序排序条目；未记录的**新**条目排在最前面。
+     *  为什么：新装插件是用户当下的注意力焦点，追加到末尾会被「更多」面板
+     *  的四列网格挤到看不见的第二屏。插队最前既显眼，也不打乱既有排序。 */
     fun applyOrder(ctx: Context, entries: Array<StatusAreaEntry>): Array<StatusAreaEntry> {
         val order = savedOrder(ctx)
         if (order.isEmpty()) return entries
         val rank = order.withIndex().associate { it.value to it.index }
-        val base = order.size
         return entries
-            .mapIndexed { i, e -> e to (rank[e.label] ?: (base + i)) }
+            .mapIndexed { i, e -> e to (rank[e.label] ?: (-1 - i)) } // 未记录：负数 = 排最前，i 维持相对顺序
             .sortedBy { it.second }
             .map { it.first }
             .toTypedArray()
@@ -102,16 +103,34 @@ object StatusAreaOrder {
             )
         }.toTypedArray()
 
-    /** fcitx 引擎状态条目（主应用侧读取；无连接/异常时为空，不影响排序其余条目） */
-    fun fcitxEntries(): Array<StatusAreaEntry> {
+    /** fcitx 引擎状态条目的原始 actions（主应用侧读取；无连接/异常时为空，不影响排序其余条目） */
+    fun fcitxActions(): Array<Action> {
         val conn = FcitxDaemon.getFirstConnectionOrNull() ?: return emptyArray()
-        val actions: Array<Action> = runCatching {
+        return runCatching {
             conn.runImmediately { statusArea() }
         }.getOrDefault(emptyArray())
-        return actions.map { StatusAreaEntry.fromAction(it) }.toTypedArray()
     }
 
-    /** 排序页展示的全量条目（默认顺序 = 静态 + 插件 + 引擎） */
+    /** 兼容旧调用：引擎条目（已排序页由 combinedEntries 统一组装） */
+    fun fcitxEntries(): Array<StatusAreaEntry> =
+        fcitxActions().map { StatusAreaEntry.fromAction(it) }.toTypedArray()
+
+    // ===== 「更多」面板条目组装（输入法侧与排序页共用同一规则）=====
+    /**
+     * 插件优先：插件是用户主动安装的功能扩展，入口应该最显眼；
+     * 宿主静态功能次之；fcitx 引擎状态最后（用得最少）。
+     * 两处消费方（StatusAreaWindow.onStatusAreaUpdate / 排序页 allEntries）
+     * 必须用同一个函数组装——分头拼会导致默认顺序不一致，排序键对不上。
+     */
+    fun combinedEntries(ctx: Context, fcitxActions: Array<org.fcitx.fcitx5.android.core.Action> = emptyArray()): Array<StatusAreaEntry> {
+        val engine = fcitxActions.map { StatusAreaEntry.fromAction(it) }.toTypedArray()
+        return pluginEntries() + defaultEntries(ctx) + engine
+    }
+
+    /** 排序页展示的全量条目——与输入法侧 onStatusAreaUpdate 保持同一份排序状态：
+     * 打开时必须先 applyOrder 读出已保存的顺序，否则排序页每次都显示默认顺序，
+     * 用户会以为上次拖动没保存上，再次拖动时基线又是错的，越拖越乱。
+     */
     fun allEntries(ctx: Context): Array<StatusAreaEntry> =
-        defaultEntries(ctx) + pluginEntries() + fcitxEntries()
+        applyOrder(ctx, combinedEntries(ctx, fcitxActions()))
 }

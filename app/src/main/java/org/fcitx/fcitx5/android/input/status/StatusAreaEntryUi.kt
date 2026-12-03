@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.widget.ImageView
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.input.AutoScaleTextView
+import org.fcitx.fcitx5.android.input.Emoji17TextView
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
 import splitties.dimensions.dp
 import splitties.resources.drawable
@@ -35,7 +36,6 @@ import splitties.views.dsl.core.frameLayout
 import splitties.views.dsl.core.imageView
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
-import splitties.views.dsl.core.textView
 import splitties.views.dsl.core.view
 import splitties.views.dsl.core.wrapContent
 import splitties.views.gravityCenter
@@ -64,7 +64,7 @@ class StatusAreaEntryUi(override val ctx: Context, private val theme: Theme) : U
         }
     }
 
-    val label = textView {
+    val label = view(::Emoji17TextView) {
         textSize = 12f
         gravity = gravityCenter
         maxLines = 2
@@ -93,13 +93,15 @@ class StatusAreaEntryUi(override val ctx: Context, private val theme: Theme) : U
         }
 
         init {
-            add(content, lParams(matchParent, matchParent))
-            // Preserve the standard 96dp cell, while avoiding clipping at large
-            // system font scales. The surrounding RecyclerView can scroll.
+            add(content, lParams(matchParent, wrapContent))
+            // 保底 96dp（与旧版格子一致，单行标签视觉不变）；
+            // 高度改为 wrapContent：两行标签时格子自己长高，不再把第二行裁掉。
+            // minimumHeight 在像素上随系统字体缩放，避免大字体下反被压扁。
             val fontScale = resources.configuration.fontScale.coerceAtLeast(1f)
+            minimumHeight = maxOf(dp(96), (dp(96) * fontScale).toInt())
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                maxOf(dp(96), (dp(96) * fontScale).toInt())
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
     }

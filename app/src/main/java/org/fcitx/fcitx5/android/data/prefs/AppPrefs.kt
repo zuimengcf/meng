@@ -441,11 +441,26 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "hide_unsupported_emojis",
             true
         )
-
         val defaultEmojiSkinTone = enumList(
             R.string.default_emoji_skin_tone,
             "default_emoji_skin_tone",
             EmojiModifier.SkinTone.Default,
+        )
+        /**
+         * 插件面板按键注入后自动返回键盘。
+         *
+         * 【为什么需要这个开关】万象助手这类插件点按只做一件事：把触发码（如 /rq）
+         * 注入 fcitx5 编码流，让 Rime 的 Lua 现算出候选。但面板窗口占着整块输入区，
+         * 候选栏被它盖住——用户看不到候选，只能手动退回键盘再选词，等于白点一次。
+         * 默认开：注入完自动切回键盘，候选栏立刻可见。
+         * AI 助手那类面板点按是「继续在面板里看结果」而非「回输入框」，
+         * 但它们走的是 ACTION 通道不是 KEY 通道，所以不受本开关影响。
+         */
+        val pluginReturnAfterKey = switch(
+            R.string.plugin_return_after_key,
+            "plugin_return_after_key",
+            true,
+            R.string.plugin_return_after_key_hint
         )
     }
 

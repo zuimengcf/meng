@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.input.picker
 
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
+import org.fcitx.fcitx5.android.input.pair.CARET_MARK
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
@@ -24,6 +25,7 @@ import java.time.format.DateTimeFormatter
  *   {now}               当前时间戳毫秒
  *   {rand:n}              生成 n 位随机十六进制 token（n 缺省 16，0<n<=512）
  *   {rand:alnum:n}        生成 n 位随机字母数字 token
+ *   {caret}               光标标记：上屏后光标停在此处（成对输入用，如 "（{caret}）"）
  *
  * 未被识别的 {..} 原样保留（避免误吞插件自己的文本）。
  */
@@ -67,6 +69,9 @@ object PluginPanelEvaluator {
             t == "editor" -> editorText().orEmpty()
             t == "count" -> editorText()?.let { countChars(it).toString() } ?: "0"
             t == "tokens" -> editorText()?.let { estimateTokens(it).toString() } ?: "0"
+            // 光标标记：求值成私有区字符，真正的光标摆放由 FcitxInputMethodService 做。
+            // 求值层只负责「把声明变成字符」，不碰 InputConnection，保持纯函数可测。
+            t == "caret" -> CARET_MARK.toString()
             t == "date" -> LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
             t == "now" -> System.currentTimeMillis().toString()
             t.startsWith("time") -> resolveTime(t)

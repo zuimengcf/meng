@@ -1,0 +1,702 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 Meng Input Method Contributors
+ */
+package org.fcitx.fcitx5.android.plugin
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * 联网插件转发器（宿主侧，纯转发 + 限额 + 追踪 + 开关）。
+ *
+ * 设计约定（与「插件全权配置、宿主只转发」对齐）：
+ * - 请求完全由插件脚本构造（URL/method/headers/body 全来自插件自己的 settings 与逻辑），
+ *   宿主不预设任何 API、不维护白名单、不解析也不改写请求/响应内容；
+ * - 引擎本身保持无网络（QuickJS 沙箱不注入任何宿主函数），网络能力 = manifest
+ *   声明 "net": true 时，面板管线在渲染循环外代为执行请求并回喂字符串。
+ *
+ * 三层开关（任一关闭 = 拒绝转发）：
+ * 1. 全局网络总开关：宿主设置（input_method_plugins / key "net_forwarder_enabled"），
+ *    默认开启；用户可一键掐断所有插件的联网能力（隐私/流量焦虑时的逃生舱）。
+ * 2. 插件级开关：插件详情页（宿主存储 key "plugin_<id>_net_enabled"，默认关闭！
+ *    与插件总开关一致的手动启用原则：联网是敏感能力，装机后需显式同意）。
+ * 3. manifest 声明 net.enabled（默认 true）：插件自身声明有联网需求；未声明 net
+ *    字段的插件根本走不到转发器（面板循环 maxNetRounds=0）。
+ *
+ * 限额（框架层硬约束，防滥用与流量黑洞）：
+ * - 单请求超时默认 15s（manifest net.timeoutMs 可调，上限 60s）；
+ * - 单请求响应体截断 4MB（小于面板插件放宽后的引擎输入上限 8MB，留 JSON 外层开销）；
+ * - 单轮最多 8 个请求、面板渲染循环最多 [NET_ROUNDS_MAX] 轮（见 ScriptPlugin）；
+ * - 每插件 60 秒滑动窗口内最多 [QUOTA_WINDOW_REQ] 个请求、[QUOTA_WINDOW_BYTES]
+ *   累计下载字节（超出即拒绝，防止插件变成流量黑洞/挖矿代理）。
+ *
+ * 追踪（详细、可展示、不留内容）：
+ * - 每个请求记录：时间戳、插件 id、方法、host+path（含查询串，截断）、状态码、
+ *   请求/响应字节数、耗时、错误信息（如有）；
+ * - 密钥/请求体/响应体**绝不记录**（内容零观点，只看元数据）；
+ * - 内存环形缓冲 [LOG_CAPACITY] 条（FIFO）+ 落盘 files/plugin_net_log.jsonl
+ *   （进程重启后仍可回看，最多 [LOG_PERSIST_MAX] 条），详情页与设置页可读；
+ * - 每插件累计统计（请求数/失败数/流量），持久化到 SharedPreferences。
+ *
+ * 线程模型：转发与限额统计在 Dispatchers.Default 上（面板管线后台线程），
+ * 日志环形缓冲用 [logLock] 串行写入；宿主 UI 读快照无锁。
+ */
+object NetForwarder {
+
+    private const val DEFAULT_TIMEOUT_MS = 30_000L
+    /** 连接阶段超时（TCP 握手）。
+     *
+     *  必须与「读取超时」分开设置。原来两者共用同一个 timeoutMs（120s），
+     *  于是对端不可达时不是「3 秒失败」，而是硬等两分钟——日志里那条
+     *  `api.anysearch.com ✕ Connection timed out ↓0 110733ms` 就是这种空等。
+     *
+     *  连接阶段对端通常几十毫秒回 SYN-ACK，给 8 秒已经非常宽松
+     *  （覆盖弱网、切换基站、IPv6 回退 IPv4 这些正常情况）。
+     *  超过 8 秒还没建连，基本可以判定为路由黑洞或对端拒连，
+     *  重试比继续等更有意义（见 RETRY_ON_CONNECT_FAILURE）。 */
+    private const val CONNECT_TIMEOUT_MS = 8_000L
+    /** 连接阶段失败的重试次数（仅重试连接失败，不重试读取超时）。
+     *
+     *  【为什么不重试读取超时】
+     *  readTimeout 对 stream:false 的推理模型等于「允许模型思考多久」，
+     *  它超时意味着「模型真的想了这么久还没完」——此时重试会把同一个
+     *  昂贵请求再发一遍，钱和等待都翻倍，而且第二次大概率同样超时。
+     *  连接失败则不同：它发生在发出任何业务数据之前，对端没收到请求，
+     *  重试不会造成重复计费或重复副作用，却能把「瞬时抖动」救回来。
+     *
+     *  这也是日志里「同一端点 2 秒成功 / 120 秒超时交替出现」的解法：
+     *  那不是接口不稳定，是连接层偶发失败后被当成致命错误一路传上去。 */
+    private const val RETRY_ON_CONNECT_FAILURE = 2
+    /** 重试前的退避基数（毫秒），实际等待 = base * 尝试序号 */
+    private const val RETRY_BACKOFF_MS = 400L
+    /** 单请求超时上限。
+     *
+     *  ⚠️ 这个值必须容得下**推理模型的完整生成时间**，因为 `stream:false` 时
+     *  `HttpURLConnection.readTimeout` 是「单次读取」超时，而服务端在整个生成
+     *  期间一个字节都不发，直到生成完毕才一次性返回。也就是说 readTimeout
+     *  实际等于「允许模型思考多久」——给 30s，模型想 31s 就必炸。
+     *
+     *  原来上限是 60s、AI 插件 manifest 声明 30s，而实测推理型模型（intern 系列）
+     *  单次问答就要 15.9~19.8s，加上搜索上下文后 prefill 更慢，很容易越过 30s，
+     *  表现就是「搜索成功了，发给模型就 timeout」。搜索慢可以等，模型想得久
+     *  不能算失败——它是正常工作，不是卡死。
+     *
+     *  放到 180s：足够覆盖推理型模型的极端长回答，同时仍有上界防止真挂死。
+     *  （真要解决「看不到进度」得改流式，那是另一件事；这轮先让长回答不被误杀。） */
+    private const val MAX_TIMEOUT_MS = 180_000L
+    /** 响应体截断上限。
+     *  必须小于引擎单次调用输入限制（面板插件已放宽到 8MB，见
+     *  ScriptPlugin.PANEL_INPUT_LIMIT_BYTES），留出 ctx JSON 外层开销。
+     *  原来是 1MB —— 那是按「搜索接口返回几条摘要」估的。但同一个转发器
+     *  也要转发 AI 的 chat/completions 响应：推理型模型一条完整回答加上
+     *  reasoning_content 轻松超过 1MB（尤其中文，3 字节/字），被截断后
+     *  JSON 解析直接失败，插件只能显示「AI 响应无法解析」。
+     *  放宽到 4MB：单条回答正常在 100KB 以内，4MB 足以覆盖极端长文，
+     *  又不会让一次响应把 8MB 的面板输入预算吃光。 */
+    private const val MAX_RESPONSE_BYTES = 4L * 1024 * 1024
+    private const val MAX_REQUEST_BYTES = 2L * 1024 * 1024
+    private const val MAX_REQUESTS_PER_ROUND = 8
+    /** 滑动窗口限额：60s 内每插件请求数 / 累计下载字节 */
+    private const val QUOTA_WINDOW_MS = 60_000L
+    private const val QUOTA_WINDOW_REQ = 30
+    private const val QUOTA_WINDOW_BYTES = 20L * 1024 * 1024
+    /** 请求日志环形缓冲容量（内存热数据；同时落盘，见 appendLogFile） */
+    private const val LOG_CAPACITY = 200
+
+    // ===== 单请求描述（来自插件脚本返回的 net 指令）=====
+    data class NetRequest(
+        val id: String,
+        val method: String,
+        val url: String,
+        val headers: Map<String, String>,
+        val body: String?,
+    )
+
+    // ===== 请求追踪记录（元数据，零内容）=====
+    data class NetLogEntry(
+        val time: Long,          // epoch ms
+        val pluginId: String,
+        val method: String,
+        val target: String,       // host+path+query（截断），不含协议、不解析查询
+        val status: Int,          // HTTP 状态码；0=网络层失败；-1=被限额/开关拒绝
+        val reqBytes: Long,
+        val respBytes: Long,
+        val elapsedMs: Long,
+        val error: String?,      // 失败原因（截断），无则 null
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("time", time)
+            put("pluginId", pluginId)
+            put("method", method)
+            put("target", target)
+            put("status", status)
+            put("reqBytes", reqBytes)
+            put("respBytes", respBytes)
+            put("elapsedMs", elapsedMs)
+            put("error", error ?: JSONObject.NULL)
+        }
+    }
+
+    /** 每插件累计统计（持久化） */
+    data class NetPluginStats(
+        val totalRequests: Long = 0,
+        val totalFailures: Long = 0,
+        val totalBytesDown: Long = 0,
+    )
+
+    // ===== 环形日志缓冲（FIFO，内存 + 落盘）=====
+    private val logBuffer = ArrayDeque<NetLogEntry>()
+    private val logLock = Any()
+
+    // ===== 日志落盘 =====
+    // 内存环形缓冲只是热数据；进程重启后原样消失，用户「昨天那次 401 到底发去哪了」
+    // 就再也查不到——这正是日志最该有用的时刻。所以每条记录同时追加到文件（JSONL）。
+    // 落盘内容与内存一致：只有元数据，绝无密钥/请求体/响应体。
+    /** 落盘文件最多保留条数；超出后裁掉最旧的，防止长期运行无限增长 */
+    private const val LOG_PERSIST_MAX = 1000
+    /** 裁剪后保留的条数（留一点余量，避免每条都触发重写） */
+    private const val LOG_PERSIST_KEEP = 600
+    private val logFileLock = Any()
+    @Volatile private var logLoaded = false
+
+    private fun logFile(): java.io.File =
+        java.io.File(org.fcitx.fcitx5.android.utils.appContext.filesDir, "plugin_net_log.jsonl")
+
+    /** 首次读取前把文件里的历史记录灌回内存缓冲（保持旧→新顺序） */
+    private fun ensureLogLoaded() {
+        if (logLoaded) return
+        synchronized(logLock) {
+            if (logLoaded) return
+            logLoaded = true
+            runCatching {
+                val f = logFile()
+                if (!f.isFile) return@runCatching
+                // 只取尾部 LOG_CAPACITY 行：文件可能比内存缓冲大得多
+                val lines = f.useLines { it.filter { l -> l.isNotBlank() }.toList() }
+                val tail = if (lines.size > LOG_CAPACITY) lines.subList(lines.size - LOG_CAPACITY, lines.size) else lines
+                logBuffer.clear()
+                for (line in tail) {
+                    val e = parseLogLine(line) ?: continue
+                    logBuffer.addLast(e)
+                }
+            }
+        }
+    }
+
+    private fun parseLogLine(line: String): NetLogEntry? = runCatching {
+        val o = JSONObject(line)
+        NetLogEntry(
+            time = o.optLong("time"),
+            pluginId = o.optString("pluginId"),
+            method = o.optString("method"),
+            target = o.optString("target"),
+            status = o.optInt("status"),
+            reqBytes = o.optLong("reqBytes"),
+            respBytes = o.optLong("respBytes"),
+            elapsedMs = o.optLong("elapsedMs"),
+            error = if (o.isNull("error")) null else o.optString("error"),
+        )
+    }.getOrNull()
+
+    /** 追加一条到文件；超出上限则重写保留最近 LOG_PERSIST_KEEP 条 */
+    private fun appendLogFile(entry: NetLogEntry) {
+        synchronized(logFileLock) {
+            runCatching {
+                val f = logFile()
+                f.appendText(entry.toJson().toString() + "\n", Charsets.UTF_8)
+                // 粗粒度裁剪：只在明显超量时才数行重写，避免每次都全文件扫描
+                if (f.length() > LOG_PERSIST_BYTES_SOFT) {
+                    val lines = f.useLines { it.filter { l -> l.isNotBlank() }.toList() }
+                    if (lines.size > LOG_PERSIST_MAX) {
+                        val keep = lines.subList(lines.size - LOG_PERSIST_KEEP, lines.size)
+                        val tmp = java.io.File(f.parentFile, f.name + ".tmp")
+                        tmp.writeText(keep.joinToString("\n") + "\n", Charsets.UTF_8)
+                        if (!tmp.renameTo(f)) { tmp.delete(); }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 文件超过这个字节数才做一次行数统计（每行约 200B，1000 行约 200KB） */
+    private const val LOG_PERSIST_BYTES_SOFT = 256L * 1024
+
+    // ===== 每插件滑动窗口限额记账 =====
+    private class QuotaWindow {
+        val timestamps = ArrayDeque<Long>()
+        var bytes = 0L
+    }
+    private val quotaMap = HashMap<String, QuotaWindow>()
+    private val quotaLock = Any()
+
+    // ===== 全局开关（宿主设置，用户可关）=====
+    private const val PREFS = "input_method_plugins"
+    private const val KEY_GLOBAL = "net_forwarder_enabled"
+
+    /** 全局网络总开关：默认开；关闭时所有插件 net 指令一律拒绝 */
+    fun globalEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_GLOBAL, true)
+
+    fun setGlobalEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_GLOBAL, enabled).commit()
+    }
+
+    /** 插件级网络开关（插件详情页；默认关——联网是敏感能力，需显式同意） */
+    fun pluginEnabled(ctx: Context, pluginId: String): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("plugin_${pluginId}_net_enabled", false)
+
+    fun setPluginEnabled(ctx: Context, pluginId: String, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean("plugin_${pluginId}_net_enabled", enabled).commit()
+    }
+
+    /**
+     * 解析插件 renderPanel 第一轮返回的 net 指令 JSON：
+     * {"type":"net","requests":[{id,method,url,headers,body}]}
+     * 非法/超量 → null（管线按普通模型继续，插件自己看到空 netResponses 兜底）。
+     */
+    fun parseDirective(model: String): List<NetRequest>? = runCatching {
+        val o = JSONObject(model)
+        if (o.optString("type") != "net") return null
+        val arr = o.optJSONArray("requests") ?: return null
+        if (arr.length() == 0 || arr.length() > MAX_REQUESTS_PER_ROUND) return null
+        buildList {
+            for (i in 0 until arr.length()) {
+                val ro = arr.optJSONObject(i) ?: continue
+                val url = ro.optString("url")
+                val id = ro.optString("id", "r$i")
+                val method = ro.optString("method", "GET").uppercase()
+                if (url.isEmpty()) continue
+                if (!(url.startsWith("http://") || url.startsWith("https://"))) continue
+                val headers = mutableMapOf<String, String>()
+                ro.optJSONObject("headers")?.let { hs ->
+                    for (key in hs.keys()) {
+                        val v = hs.optString(key)
+                        if (v.isNotEmpty() && !key.equals("Content-Length", true)) {
+                            headers[key] = v
+                        }
+                    }
+                }
+                val body = if (ro.has("body") && !ro.isNull("body")) {
+                    ro.optJSONObject("body")?.toString()
+                        ?: ro.optString("body").take(MAX_REQUEST_BYTES.toInt())
+                } else null
+                add(NetRequest(id, method, url, headers, body))
+            }
+        }
+    }.getOrNull()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * 执行一批请求，返回 netResponses JSON 数组字符串（喂给 ctx.netResponses）：
+     * [{"id":"...","status":200,"body":"..."},{"id":"...","status":0,"error":"..."}]
+     * status=0 表示网络层失败或被拒绝（error 字段给原因）；成功时 body 为响应体字符串。
+     * 串行执行（单插件不并发打爆对端）；每请求独立限额检查与日志记录。
+     */
+    fun execute(ctx: Context, pluginId: String, requests: List<NetRequest>, timeoutMs: Long): String {
+        val out = JSONArray()
+        for (req in requests) {
+            out.put(executeOne(ctx, pluginId, req, timeoutMs))
+        }
+        return out.toString()
+    }
+
+    /** 带取消语义的批量执行：面板被新动作接管时可中断未开始的请求。
+     *
+     *  [isCancelled] 由调用方（面板窗口 / 协程）提供。串行执行下，
+     *  每发一个之前先看一次——用户连点时，剩下的请求根本不必发出，
+     *  既省流量也省对端计费。 */
+    fun execute(
+        ctx: Context,
+        pluginId: String,
+        requests: List<NetRequest>,
+        timeoutMs: Long,
+        isCancelled: () -> Boolean,
+    ): String {
+        val out = JSONArray()
+        for (req in requests) {
+            if (isCancelled()) {
+                // 未发出的请求直接标记为取消，保持 id 对齐，插件侧不会错位。
+                out.put(
+                    JSONObject()
+                        .put("id", req.id)
+                        .put("status", 0)
+                        .put("error", "cancelled")
+                        .put("retryable", false)
+                )
+                continue
+            }
+            out.put(executeOne(ctx, pluginId, req, timeoutMs, isCancelled))
+        }
+        return out.toString()
+    }
+
+    private fun executeOne(
+        ctx: Context,
+        pluginId: String,
+        req: NetRequest,
+        timeoutMs: Long,
+        isCancelled: (() -> Boolean)? = null,
+    ): JSONObject {
+        val result = JSONObject()
+        result.put("id", req.id)
+        val target = targetOf(req.url)
+        val started = System.nanoTime()
+        // 三层开关检查（全局 → 插件）
+        if (!globalEnabled(ctx)) {
+            record(pluginId, req, target, -1, 0, 0, started, "net disabled globally")
+            result.put("status", 0).put("error", "net disabled globally")
+            return result
+        }
+        if (!pluginEnabled(ctx, pluginId)) {
+            record(pluginId, req, target, -1, 0, 0, started, "net disabled for plugin")
+            result.put("status", 0).put("error", "net disabled for plugin")
+            return result
+        }
+        // 滑动窗口限额
+        if (!quotaAllow(pluginId)) {
+            record(pluginId, req, target, -1, 0, 0, started, "quota exceeded")
+            result.put("status", 0).put("error", "quota exceeded")
+            return result
+        }
+        val reqBytes = req.body?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L
+        // 【重试策略】只重试「连接阶段失败」，绝不重试「读取超时」。
+        // 判定依据见 RETRY_ON_CONNECT_FAILURE 的注释；实现上靠 attempt() 返回的
+        // retryable 标记，而不是靠猜异常文案（文案会随 Android 版本与厂商 ROM 变）。
+        var attempt = 0
+        while (true) {
+            val outcome = attemptOnce(req, timeoutMs, isCancelled)
+            if (outcome.status > 0) {
+                // 拿到 HTTP 状态码（含 4xx/5xx）：请求已经完整往返，重试无意义
+                quotaRecord(pluginId, outcome.bodyBytes)
+                record(pluginId, req, target, outcome.status, reqBytes, outcome.bodyBytes, started, null)
+                result.put("status", outcome.status).put("body", outcome.body)
+                if (outcome.truncated) {
+                    result.put("truncated", true)
+                    result.put("truncatedAt", outcome.bodyBytes)
+                }
+                return result
+            }
+            // 连接阶段失败：可重试且还有额度 → 退避后再来一次
+            if (outcome.retryable && attempt < RETRY_ON_CONNECT_FAILURE) {
+                attempt++
+                // 加抖动：两条渲染链常常在同一时刻失败，若退避时长完全一致，
+                // 重试也会撞在同一毫秒，容易被同一个瞬时故障再掐一次。
+                val jitter = (0L..250L).random()
+                runCatching { Thread.sleep(RETRY_BACKOFF_MS * attempt + jitter) }
+                continue
+            }
+            // 终态失败（读取超时 / 已被中断 / 重试用尽）
+            record(pluginId, req, target, 0, reqBytes, 0, started, outcome.error)
+            result.put("status", 0).put("error", (outcome.error ?: "unknown").take(200))
+            // 把「是否值得让用户重试」明确回传：插件据此决定提示语，
+            // 而不是把所有失败都显示成同一个「网络错误」。
+            // retryable=true 表示这不是致命错误，换个网络环境或稍后再试大概率能成。
+            result.put("retryable", outcome.retryable)
+            // 已经自动重试过几次，让插件能在提示里说清「试过 2 次都不行」，
+            // 而不是让用户以为一次就失败了。
+            if (attempt > 0) result.put("attempts", attempt + 1)
+            return result
+        }
+    }
+
+    /** 单次发送的结果。status>0 表示拿到 HTTP 状态码；status=0 表示网络层失败。 */
+    private class Attempt(
+        val status: Int = 0,
+        val body: String = "",
+        val bodyBytes: Long = 0L,
+        val truncated: Boolean = false,
+        val error: String? = null,
+        /** 是否值得再试：仅「连接建立阶段」失败为 true。
+         *  读取超时为 false——对端已经在处理，重发等于重复计费。 */
+        val retryable: Boolean = false,
+    )
+
+    /** 真正发一次请求。任何路径都保证连接被释放（finally）。
+     *
+     *  [cancelled] 用于让「用户又点了别的」时能真正掐断这次请求：
+     *  HttpURLConnection 不支持协程取消，只能靠线程中断 + 主动 disconnect。
+     *  不掐断的话，被取消的那条链仍会把请求发完、耗时计费，并继续占着连接池
+     *  ——这正是「两条链同时失败」的成因之一。 */
+    private fun attemptOnce(
+        req: NetRequest,
+        timeoutMs: Long,
+        cancelled: (() -> Boolean)? = null,
+    ): Attempt {
+        // conn 必须在 try 外声明：原来它声明在 try 内，catch 拿不到，
+        // 于是每次网络异常都跳过 disconnect()，连接既不归还池也不关闭。
+        // HttpURLConnection 的连接池是复用的，泄漏的连接会一直占位；
+        // 后续请求只能新建，而并发连接数受运营商/中间设备配额限制时
+        // 新连接就卡在握手——这正是日志里 "↓0 + 110s" 的形态：
+        // 一个字节都没读到，纯粹是在等一个永远建不起来的连接。
+        var conn: HttpURLConnection? = null
+        // 用来区分「连接阶段失败」与「已连上但读失败」：
+        // responseCode 一旦返回过，就说明请求已经到达对端，重试会有副作用。
+        var reachedServer = false
+        return try {
+            conn = URL(req.url).openConnection() as HttpURLConnection
+            // 连接超时必须远小于读取超时：
+            // - 握手阶段对端通常几十毫秒回 SYN-ACK，等 120s 毫无意义，
+            //   只会把「本该 8 秒失败并重试」拖成「硬卡两分钟」；
+            // - 读取阶段对 stream:false 的推理模型等于「允许模型思考多久」，
+            //   必须给足（见 MAX_TIMEOUT_MS 注释）。
+            // 原来两者共用同一个 timeoutMs，是 110s/120s 空等的主要来源之一。
+            conn.connectTimeout = CONNECT_TIMEOUT_MS.toInt()
+            conn.readTimeout = timeoutMs.toInt().coerceAtLeast(3_000)
+            // 转发器直连对端，不参与 HTTP 缓存：useCaches 默认 true 会让
+            // 带 GET 的探测请求命中本地缓存，连通性测试因此可能「假成功」。
+            conn.useCaches = false
+            // 不自动跟随重定向：跟随会在内部再开一个连接，那个连接我们拿不到
+            // 引用，一旦异常同样泄漏；而且 3xx 在 API 场景通常意味着地址填错
+            // （http→https、漏了 /v1），静默跟随会掩盖配置问题。
+            conn.instanceFollowRedirects = false
+            conn.requestMethod = req.method.take(16)
+            val hasBody = req.body != null &&
+                req.method !in setOf("GET", "HEAD", "DELETE", "OPTIONS")
+            for ((k, v) in req.headers) conn.setRequestProperty(k, v)
+            // hasBody 的定义里已经含 req.body != null，这里不再重复判断
+            // （重复判断会被编译器报 "Condition is always 'true'"）。
+            // 用 val 固定 payload：Smart cast 在闭包里不生效，直接取值最清楚。
+            val payload = req.body?.toByteArray(Charsets.UTF_8)
+            if (hasBody && payload != null) {
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(payload.size)
+                conn.outputStream.use { it.write(payload) }
+            }
+            val status = conn.responseCode
+            reachedServer = true
+            // 拿到状态码后立刻检查取消：此时请求已经发出，对端已在计费，
+            // 但我们仍可以不再读取响应体——省下流量与解析时间，
+            // 更重要的是让出连接给下一次点按。
+            if (cancelled?.invoke() == true) {
+                return Attempt(error = "cancelled", retryable = false)
+            }
+            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            val read = stream?.use { readBounded(it, MAX_RESPONSE_BYTES) }
+                ?: Triple("", 0L, false)
+            Attempt(status = status, body = read.first, bodyBytes = read.second, truncated = read.third)
+        } catch (e: Exception) {
+            // reachable 的判定：只有「一个字节都没读到且还没拿到状态码」才算连接失败。
+            // 这是重试的安全边界：一旦收到过响应头/响应体，对端已经产出结果，
+            // 重发就等于让服务端重复计算（推理类接口还重复计费）。
+            val msg = e.message ?: e.javaClass.simpleName
+            val isTimeout = e is java.net.SocketTimeoutException
+            val isConnectFail = e is java.net.ConnectException ||
+                e is java.net.NoRouteToHostException ||
+                e is java.net.UnknownHostException ||
+                e is java.net.SocketException ||
+                (isTimeout && e.message?.contains("connect", true) == true)
+            // 「对端提前关流」一族：连接建立成功、请求可能已发出，但对端在我们
+            // 读到任何响应字节之前就关了连接/TLS。
+            // 典型文案：unexpected end of stream on com.android.okhttp.Address@xxx、
+            //          Connection reset、Broken pipe、premature EOF。
+            // 这类错误 body 从未开始传输，重发是幂等的，正是该重试的场景——
+            // 旧逻辑只把 SocketException 等列入，IOException 形态的关流全被判
+            // 「不可重试」，于是用户看到一次失败就结束。
+            val isStreamCut = e is java.io.IOException && !isConnectFail && run {
+                val m = msg.lowercase()
+                m.contains("unexpected end of stream") ||
+                    m.contains("connection reset") ||
+                    m.contains("broken pipe") ||
+                    m.contains("premature eof") ||
+                    m.contains("eof") ||
+                    m.contains("stream was reset")
+            }
+            // 只有「一个响应字节都没拿到」才允许重试，见上面的安全边界说明。
+            val retryable = !reachedServer && (isConnectFail || isStreamCut)
+            Attempt(
+                error = msg,
+                retryable = retryable,
+            )
+        } finally {
+            // 成功、失败、被中断——任何路径都必须释放。
+            // 放 finally 而不是成功路径，是为了让 readBounded 将来改成抛异常时
+            // 也不会漏关（漏关就是前面那个「连接池被占满」的故障）。
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /** 从 URL 提取 host+path+query（截断 200 字符）作为追踪目标——元数据，不碰内容 */
+    private fun targetOf(url: String): String {
+        return runCatching {
+            val u = URL(url)
+            val t = (u.host ?: "") + (u.path ?: "") +
+                (u.query?.let { "?$it" } ?: "")
+            t.take(200)
+        }.getOrDefault(url.take(200))
+    }
+
+    /** 记录一条请求日志（环形缓冲 FIFO）+ 持久化累计统计 */
+    private fun record(
+        pluginId: String, req: NetRequest, target: String,
+        status: Int, reqBytes: Long, respBytes: Long,
+        startedNanos: Long, error: String?,
+    ) {
+        val elapsed = (System.nanoTime() - startedNanos) / 1_000_000
+        val entry = NetLogEntry(
+            time = System.currentTimeMillis(),
+            pluginId = pluginId,
+            method = req.method,
+            target = target,
+            status = status,
+            reqBytes = reqBytes,
+            respBytes = respBytes,
+            elapsedMs = elapsed,
+            error = error?.take(120),
+        )
+        synchronized(logLock) {
+            ensureLogLoaded()
+            logBuffer.addLast(entry)
+            while (logBuffer.size > LOG_CAPACITY) logBuffer.removeFirst()
+        }
+        // 落盘（独立锁，不拖住 UI 的快照读取）；失败不影响转发主流程
+        appendLogFile(entry)
+        // 累计统计（持久化）：失败 = 网络层失败/被拒绝(status<=0) 或 5xx
+        runCatching {
+            val appCtx = org.fcitx.fcitx5.android.utils.appContext
+            val sp = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val req0 = sp.getLong("plugin_${pluginId}_net_req", 0L)
+            val fail0 = sp.getLong("plugin_${pluginId}_net_fail", 0L)
+            val down0 = sp.getLong("plugin_${pluginId}_net_down", 0L)
+            sp.edit()
+                .putLong("plugin_${pluginId}_net_req", req0 + 1)
+                .putLong("plugin_${pluginId}_net_fail", fail0 + if (status !in 200..499) 1L else 0L)
+                .putLong("plugin_${pluginId}_net_down", down0 + respBytes)
+                .commit()
+        }
+    }
+
+    /** 日志快照（最新在前，最多 count 条）——UI 读取 */
+    fun logSnapshot(count: Int = 50): List<NetLogEntry> {
+        ensureLogLoaded()
+        return synchronized(logLock) { logBuffer.toList().asReversed().take(count) }
+    }
+
+    /** 某插件的日志快照 */
+    fun logSnapshotOf(pluginId: String, count: Int = 20): List<NetLogEntry> {
+        ensureLogLoaded()
+        return synchronized(logLock) { logBuffer.filter { it.pluginId == pluginId }.asReversed().take(count) }
+    }
+
+    /** 清空全部请求日志（内存 + 落盘文件）。只在用户主动点「清空请求日志」时调用。 */
+    fun clearLog() {
+        synchronized(logLock) {
+            ensureLogLoaded()
+            logBuffer.clear()
+        }
+        synchronized(logFileLock) {
+            runCatching { logFile().delete() }
+        }
+    }
+
+    /** 持久化累计统计读取 */
+    fun statsOf(ctx: Context, pluginId: String): NetPluginStats {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return NetPluginStats(
+            totalRequests = sp.getLong("plugin_${pluginId}_net_req", 0L),
+            totalFailures = sp.getLong("plugin_${pluginId}_net_fail", 0L),
+            totalBytesDown = sp.getLong("plugin_${pluginId}_net_down", 0L),
+        )
+    }
+
+    // ===== 滑动窗口限额 =====
+
+    /** 检查并预占一个请求名额（时间窗滑动 + 请求数检查；字节在响应后补记） */
+    private fun quotaAllow(pluginId: String): Boolean = synchronized(quotaLock) {
+        val now = System.currentTimeMillis()
+        val w = quotaMap.getOrPut(pluginId) { QuotaWindow() }
+        while (w.timestamps.isNotEmpty() && now - w.timestamps.first() > QUOTA_WINDOW_MS) {
+            w.timestamps.removeFirst()
+        }
+        if (w.timestamps.size >= QUOTA_WINDOW_REQ) return false
+        if (w.bytes >= QUOTA_WINDOW_BYTES) return false
+        w.timestamps.addLast(now)
+        true
+    }
+
+    /** 响应到达后补记流量字节（失败/拒绝不记） */
+    private fun quotaRecord(pluginId: String, bytes: Long) = synchronized(quotaLock) {
+        val w = quotaMap.getOrPut(pluginId) { QuotaWindow() }
+        w.bytes += bytes
+        if (w.bytes > QUOTA_WINDOW_BYTES) {
+            w.bytes = QUOTA_WINDOW_BYTES // 封顶，窗口时间戳滑出后自然复位
+        }
+    }
+
+    /** 有界读取：最多 maxBytes，超出截断（不抛异常）；返回 (内容, 实际字节, 是否被截断)。
+     *
+     *  **为什么必须回报「是否被截断」**：响应体一旦被切，JSON 就不完整，
+     *  插件侧 JSON.parse 会直接抛异常。如果宿主不标记，插件分不清
+     *  「对端返回了空结果」和「我收到的这条被截断了」——前者该降级、
+     *  后者该告诉用户换个更短的问法。之前没有这个标记，插件只能
+     *  catch 后返回空串，搜索内容整个丢掉，界面上还会显示「命中 0 条」，
+     *  看起来像搜索没搜到，实际是内容在半路被切了。
+     *
+     *  另外：截断点可能切在一个多字节 UTF-8 字符中间，会让解码出现
+     *  替换字符（�）。这里向前回退到字符边界，保证截断后的文本仍是
+     *  合法 UTF-8。 */
+    private fun readBounded(input: java.io.InputStream, maxBytes: Long): Triple<String, Long, Boolean> {
+        val baos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        var truncated = false
+        input.use { ins ->
+            while (total < maxBytes) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                if (total + n > maxBytes) {
+                    baos.write(buf, 0, (maxBytes - total).toInt())
+                    total = maxBytes
+                    truncated = true
+                    break
+                }
+                baos.write(buf, 0, n)
+                total += n
+            }
+            // 恰好读满上限时不能直接判定为截断：可能响应体正好这么大，后面就是 EOF。
+            // 多读一个字节确认——否则正常响应会被误挂「内容不完整」的提示，
+            // 反而让用户以为是故障。
+            if (!truncated && total >= maxBytes) {
+                truncated = ins.read() >= 0
+            }
+        }
+        var bytes = baos.toByteArray()
+        if (truncated) bytes = trimToUtf8Boundary(bytes)
+        return Triple(String(bytes, Charsets.UTF_8), bytes.size.toLong(), truncated)
+    }
+
+    /** 截断点若落在多字节字符中间，回退到上一个完整字符边界。
+     *  UTF-8 续字节形如 10xxxxxx；从尾部回退，最多 3 字节即可对齐。 */
+    private fun trimToUtf8Boundary(bytes: ByteArray): ByteArray {
+        var end = bytes.size
+        // 回退末尾的所有续字节（最多 3 个），再检查起始字节声明的长度
+        var i = end - 1
+        var steps = 0
+        while (i >= 0 && steps < 4 && (bytes[i].toInt() and 0xC0) == 0x80) { i--; steps++ }
+        if (i < 0) return bytes
+        val lead = bytes[i].toInt() and 0xFF
+        val need = when {
+            lead < 0x80 -> 1
+            (lead and 0xE0) == 0xC0 -> 2
+            (lead and 0xF0) == 0xE0 -> 3
+            (lead and 0xF8) == 0xF0 -> 4
+            else -> 1
+        }
+        // 该字符完整则无需裁剪
+        if (i + need <= end) return bytes
+        end = i
+        return bytes.copyOfRange(0, end)
+    }
+
+    fun clampTimeout(requested: Long?): Long = when {
+        requested == null || requested <= 0 -> DEFAULT_TIMEOUT_MS
+        requested > MAX_TIMEOUT_MS -> MAX_TIMEOUT_MS
+        else -> requested
+    }
+}

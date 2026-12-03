@@ -29,6 +29,50 @@ object PluginPipeline {
     private const val PIPELINE_TIMEOUT_MS = 150L
     private const val TRIP_THRESHOLD = 3
 
+    // ---- 统计持久化 ----
+    // 内存 HashMap 每次进程重建都归零，用户看到的「累计调用」只反映本次开机。
+    // 这里把计数同步落盘，读取时优先用盘上的累计值；内存里仍留一份避免频繁读盘。
+    // prefs 用惰性初始化：PluginPipeline 单元测试跑在纯 JVM 上，没有 Android Context。
+    @Volatile private var prefs: android.content.SharedPreferences? = null
+    @Volatile private var prefsTried = false
+
+    private fun prefsOrNull(): android.content.SharedPreferences? {
+        if (prefs != null) return prefs
+        if (prefsTried) return prefs
+        prefsTried = true
+        prefs = runCatching {
+            org.fcitx.fcitx5.android.utils.appContext
+                .getSharedPreferences("meng_plugin_stats", android.content.Context.MODE_PRIVATE)
+        }.getOrNull()
+        return prefs
+    }
+
+    private fun readPersisted(pluginId: String): PluginRuntimeStats? {
+        val sp = prefsOrNull() ?: return null
+        if (!sp.contains("rt_${pluginId}_calls")) return null
+        return PluginRuntimeStats(
+            calls = sp.getLong("rt_${pluginId}_calls", 0L),
+            failures = sp.getLong("rt_${pluginId}_failures", 0L),
+            // 连续失败数不持久化：它是「本次运行期」的熔断依据，
+            // 重启后应当作废，否则一次偶发故障会让插件永久处于熔断状态。
+            consecutiveFailures = 0,
+            totalMillis = sp.getLong("rt_${pluginId}_millis", 0L),
+            lastError = sp.getString("rt_${pluginId}_lastError", null),
+        )
+    }
+
+    private fun persist(pluginId: String, s: PluginRuntimeStats) {
+        val sp = prefsOrNull() ?: return
+        runCatching {
+            sp.edit()
+                .putLong("rt_${pluginId}_calls", s.calls)
+                .putLong("rt_${pluginId}_failures", s.failures)
+                .putLong("rt_${pluginId}_millis", s.totalMillis)
+                .putString("rt_${pluginId}_lastError", s.lastError)
+                .apply()
+        }
+    }
+
     suspend fun process(
         plugins: List<Plugin>,
         ctx: PasteContext,
@@ -77,10 +121,49 @@ object PluginPipeline {
     private val statsMap = HashMap<String, PluginRuntimeStats>()
     private val statsLock = Any()
 
-    fun statsOf(pluginId: String): PluginRuntimeStats =
-        synchronized(statsLock) { statsMap[pluginId] ?: PluginRuntimeStats() }
+    fun statsOf(pluginId: String): PluginRuntimeStats = synchronized(statsLock) {
+        statsMap[pluginId] ?: readPersisted(pluginId)?.also { statsMap[pluginId] = it }
+            ?: PluginRuntimeStats()
+    }
 
-    fun resetStats(pluginId: String) = synchronized(statsLock) { statsMap.remove(pluginId) }
+    fun resetStats(pluginId: String) = synchronized(statsLock) {
+        statsMap.remove(pluginId)
+        val sp = prefsOrNull()
+        runCatching {
+            sp?.edit()
+                ?.remove("rt_${pluginId}_calls")
+                ?.remove("rt_${pluginId}_failures")
+                ?.remove("rt_${pluginId}_millis")
+                ?.remove("rt_${pluginId}_lastError")
+                ?.apply()
+        }
+    }
+
+    /**
+     * panel 型插件的一次调用记账。
+     *
+     * panel 插件（AI 助手/贴纸/词典…）的入口是面板，不经过 process() 的
+     * PasteTransformHook 链，因此旧实现里它们的 calls 恒为 0。
+     *
+     * 与粘贴链的差别：**不累计 consecutiveFailures**。粘贴链连续失败 3 次会
+     * 触发熔断（自动停用该插件）——这在后台静默粘贴里是合理的保护，
+     * 但面板是用户主动打开、正在等结果的场景，因为网络抖动就熔断会让
+     * 面板直接打不开，属于用错场景。这里只累加调用数/失败数/耗时。
+     */
+    fun recordPanelCall(pluginId: String, elapsedMs: Long, error: Throwable? = null) {
+        synchronized(statsLock) {
+            val cur = statsMap[pluginId] ?: readPersisted(pluginId) ?: PluginRuntimeStats()
+            val next = cur.copy(
+                calls = cur.calls + 1,
+                failures = cur.failures + if (error != null) 1 else 0,
+                consecutiveFailures = 0,
+                totalMillis = cur.totalMillis + elapsedMs,
+                lastError = error?.toString()?.take(120) ?: cur.lastError,
+            )
+            statsMap[pluginId] = next
+            persist(pluginId, next)
+        }
+    }
 
     /** 连续失败达到阈值时由 Host 查询并置 Tripped */
     fun shouldTrip(pluginId: String): Boolean =
@@ -88,14 +171,16 @@ object PluginPipeline {
 
     private fun recordStats(pluginId: String, elapsedMs: Long, error: Throwable? = null) {
         synchronized(statsLock) {
-            val s = statsMap[pluginId] ?: PluginRuntimeStats()
-            statsMap[pluginId] = s.copy(
+            val s = statsMap[pluginId] ?: readPersisted(pluginId) ?: PluginRuntimeStats()
+            val next = s.copy(
                 calls = s.calls + 1,
                 failures = s.failures + if (error != null) 1 else 0,
                 consecutiveFailures = if (error != null) s.consecutiveFailures + 1 else 0,
                 totalMillis = s.totalMillis + elapsedMs,
-                lastError = error?.toString()?.take(120),
+                lastError = error?.toString()?.take(120) ?: s.lastError,
             )
+            statsMap[pluginId] = next
+            persist(pluginId, next)
         }
     }
 }

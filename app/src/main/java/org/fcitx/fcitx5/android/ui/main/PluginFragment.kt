@@ -41,12 +41,22 @@ class PluginFragment : PaddingPreferenceFragment() {
         val ok = r.results.filter { it.success }
         if (ok.isNotEmpty()) {
             // 官方/第三方提示：指纹校验命中的标「官方」，其余提示第三方（免责）
+            // 新装/升级提示：首次安装默认未启用（要在列表里手动开）；升级则已在运行中
             val parts = ok.map { res ->
                 val tag = if (res.official) "[官方]" else "[第三方]"
-                "$tag ${res.pluginId ?: "?"}"
+                val kind = if (res.firstInstall) "[新装]" else "[升级]"
+                "$kind$tag ${res.pluginId ?: "?"}"
             }
             val names = parts.joinToString().take(80)
-            requireContext().toast(getString(R.string.plugin_install_ok) + " $names")
+            val allNew = ok.all { it.firstInstall }
+            val allUpgrade = ok.all { !it.firstInstall }
+            val msg = when {
+                allNew -> R.string.plugin_install_ok_new
+                allUpgrade -> R.string.plugin_install_ok_upgrade
+                // 批量容器里新装与升级混在一起：统一走「未启用」提示最稳妥
+                else -> R.string.plugin_install_ok_new
+            }
+            requireContext().toast(getString(msg) + " $names")
             preferenceScreen = createPreferenceScreen()
         } else {
             val err = r.results.firstOrNull()?.error
@@ -57,8 +67,15 @@ class PluginFragment : PaddingPreferenceFragment() {
 
     private lateinit var synced: DataManager.PluginSet
     private lateinit var detected: DataManager.PluginSet
-    /** 上一次渲染的应用级（.meng）插件 id 快照；用于检测卸载/安装后的变化 */
-    private var lastAppPluginIds: Set<String>? = null
+
+    /**
+     * 上一次渲染的应用级（.meng）插件签名快照，用于检测变化后重建列表。
+     *
+     * 早期只比 id 集合，于是「在详情页把插件打开/关掉」这种 id 不变、
+     * 只有状态变的情况不会触发重建——返回列表看到的还是旧状态。
+     * 现在签名里带上版本与运行状态，启停/升级/熔断也一并算作变化。
+     */
+    private var lastAppPluginSig: List<String>? = null
 
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -87,22 +104,29 @@ class PluginFragment : PaddingPreferenceFragment() {
         DataManager.whenSynced {
             synced = DataManager.getSyncedPluginSet()
             detected = DataManager.detectPlugins()
-            lastAppPluginIds = appPluginIds()
+            lastAppPluginSig = appPluginSig()
             preferenceScreen = createPreferenceScreen()
         }
     }
 
-    /** 当前 Host 纳管的应用级（.meng）插件 id 集合 */
-    private fun appPluginIds(): Set<String> =
-        org.fcitx.fcitx5.android.plugin.PluginHost.snapshot().map { it.manifest.id }.toSet()
+    /**
+     * 当前 Host 纳管的应用级（.meng）插件签名：id + 版本 + 运行状态。
+     *
+     * 只比 id 会漏掉「同一插件被启用/禁用/熔断/升级」这类变化——这些变化不改集合，
+     * 但列表行上的状态文字会变，所以必须一起进签名。
+     */
+    private fun appPluginSig(): List<String> =
+        org.fcitx.fcitx5.android.plugin.PluginHost.snapshot().map {
+            "${it.manifest.id}:${it.manifest.version}:${it.state}"
+        }
 
     private fun refreshPreferencesWhenNeeded() {
         DataManager.whenSynced {
             val newDetected = DataManager.detectPlugins()
-            val newAppPluginIds = appPluginIds()
-            if (detected != newDetected || lastAppPluginIds != newAppPluginIds) {
+            val newAppPluginSig = appPluginSig()
+            if (detected != newDetected || lastAppPluginSig != newAppPluginSig) {
                 detected = newDetected
-                lastAppPluginIds = newAppPluginIds
+                lastAppPluginSig = newAppPluginSig
                 preferenceScreen = createPreferenceScreen()
             }
         }
@@ -208,9 +232,19 @@ class PluginFragment : PaddingPreferenceFragment() {
             addPreference("更多面板排序", "长按拖动调整「更多」面板中功能与插件的顺序", icon = R.drawable.ic_baseline_drag_handle_24) {
                 navigateWithAnim(org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute.StatusAreaOrder)
             }
+            // 插件联网入口（与排序并列：进入独立页面查看开关状态与请求日志）
+            addPreference("插件联网", "网络开关状态与插件请求记录", icon = R.drawable.ic_baseline_language_24) {
+                navigateWithAnim(org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute.PluginNetwork)
+            }
             // 常驻「安装插件」入口（不只在空列表时显示）
             addPreference(getString(R.string.plugin_install_prompt), getString(R.string.plugin_install_prompt_hint), icon = R.drawable.ic_baseline_plus_24) {
                 installPluginLauncher.launch("application/octet-stream")
+            }
+            // 插件仓库：浏览器打开 GitHub 上的官方插件源码仓库
+            addPreference("插件仓库", "github.com/zuimengcf/meng-plugins", icon = R.drawable.ic_baseline_language_24) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/zuimengcf/meng-plugins")).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
             }
             addCategory(R.string.plugins_app) {
                 isIconSpaceReserved = false
@@ -231,8 +265,10 @@ class PluginFragment : PaddingPreferenceFragment() {
                             org.fcitx.fcitx5.android.plugin.PluginState.Incompatible ->
                                 getString(R.string.plugin_state_incompatible)
                         }
-                        // 官方徽标：安装时指纹校验已通过（id 在官方表内视为官方包）
-                        val officialTag = if (org.fcitx.fcitx5.android.plugin.OfficialFingerprints.isOfficialId(m.id)) " · 官方" else ""
+                        // 官方徽标：安装时指纹校验已通过（每夜版 x.x.x 一律显示第三方）
+                        val officialTag = if (m.versionText.trim().split('.', '-', '+').let { segs -> segs.size < 3 }) {
+                            if (org.fcitx.fcitx5.android.plugin.OfficialFingerprints.isOfficialId(m.id)) " · 官方" else ""
+                        } else ""
                         addPreference("${m.name}$officialTag  v${m.versionText.ifEmpty { m.version.toString() }}", stateText, icon = m.iconRes()) {
                             navigateWithAnim(org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute.PluginDetail(m.id))
                         }

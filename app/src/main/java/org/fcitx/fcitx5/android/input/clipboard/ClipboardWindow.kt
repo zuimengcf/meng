@@ -33,6 +33,7 @@ import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardGroup
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.input.Emoji17TextView
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.BooleanKey.ClipboardDbEmpty
 import org.fcitx.fcitx5.android.input.paste.PasteGateway
@@ -374,7 +375,7 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
 
     /** 构造单个分组筛选按钮。 */
     private fun groupFilterButton(label: String, groupId: Int): android.widget.TextView {
-        return android.widget.TextView(context).apply {
+        return Emoji17TextView(context).apply {
             text = label
             textSize = 15f
             setTextColor(theme.keyTextColor)

@@ -24,6 +24,7 @@ import org.fcitx.fcitx5.android.ui.main.LicensesFragment
 import org.fcitx.fcitx5.android.ui.main.MainFragment
 import org.fcitx.fcitx5.android.ui.main.PluginDetailFragment
 import org.fcitx.fcitx5.android.ui.main.PluginFragment
+import org.fcitx.fcitx5.android.ui.main.PluginNetworkFragment
 import org.fcitx.fcitx5.android.ui.main.settings.addon.AddonConfigFragment
 import org.fcitx.fcitx5.android.ui.main.settings.addon.AddonListFragment
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.AdvancedSettingsFragment
@@ -100,6 +101,8 @@ sealed class SettingsRoute : Parcelable {
     data class PluginDetail(val pluginId: String) : SettingsRoute()
     @Serializable
     data object StatusAreaOrder : SettingsRoute()
+    @Serializable
+    data object PluginNetwork : SettingsRoute()
     @Serializable
     data object Advanced : SettingsRoute()
     @Serializable
@@ -260,6 +263,9 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<org.fcitx.fcitx5.android.ui.main.StatusAreaOrderFragment, StatusAreaOrder> {
                 label = "更多面板排序"
+            }
+            fragment<PluginNetworkFragment, PluginNetwork> {
+                label = "插件联网"
             }
             fragment<AdvancedSettingsFragment, Advanced> {
                 label = ctx.getString(R.string.advanced)

@@ -17,11 +17,11 @@ import androidx.annotation.ColorInt
 import androidx.core.text.buildSpannedString
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.input.Emoji17TextView
 import splitties.dimensions.dp
 import splitties.views.dsl.core.Ui
 import splitties.views.dsl.core.add
 import splitties.views.dsl.core.lParams
-import splitties.views.dsl.core.textView
 import splitties.views.dsl.core.verticalLayout
 
 open class PreeditUi(
@@ -44,7 +44,7 @@ open class PreeditUi(
         CursorSpan(ctx, theme.keyTextColor, upView.paint.fontMetricsInt)
     }
 
-    private fun createTextView() = textView {
+    private fun createTextView() = Emoji17TextView(ctx).apply {
         setTextColor(theme.keyTextColor)
         textSize = 16f
         setupTextView?.invoke(this)

@@ -33,6 +33,9 @@ object MengPackage {
     private val DICT_ENTRY = Regex("^dict[^/]*\\.txt$")
     // 贴纸等图片资产（贴纸包插件用）：png/jpg/jpeg/webp/gif，平铺在包根目录
     private val IMAGE_ENTRY = Regex("^[A-Za-z0-9_-]+\\.(png|jpg|jpeg|webp|gif)$")
+    // Telegram 动画贴纸（Lottie 矢量动画，gzip 压缩的 JSON）：面板里由 Lottie 解码播放，
+    // 点按发送原文件（Telegram/支持 tgs 的对端直接识别为动画贴纸，不转码不丢帧）
+    private val STICKER_ENTRY = Regex("^[A-Za-z0-9_-]+\\.tgs$")
     private val SAFE_ID = Regex("^[A-Za-z0-9_-]+$")
 
     // 解压体积上限（防 zip 炸弹：压缩比可虚标 entry.size，实际按声明值累计拦截；
@@ -47,6 +50,8 @@ object MengPackage {
         val error: String? = null,
         /** 内容指纹校验结果：命中官方表 → true（包未被修改） */
         val official: Boolean = false,
+        /** true = 首次安装（此前无此插件目录）；false = 升级已有插件。用于 UI 区分文案 */
+        val firstInstall: Boolean = false,
     )
 
     /** 从文件选择器 Uri 安装 .meng 包（先拷临时文件再解析，避免流式 zip 兼容问题） */
@@ -82,8 +87,9 @@ object MengPackage {
                 while (e.hasMoreElements()) {
                     val entry = e.nextElement()
                     val name = entry.name
-                    // 允许 dict_*.txt 分类文件（用户「分类储存」需求）+ 图片资产（贴纸包）+ 既有白名单
-                    val allowed = name in ALLOWED_ENTRIES || DICT_ENTRY.matches(name) || IMAGE_ENTRY.matches(name)
+                    // 允许 dict_*.txt 分类文件（用户「分类储存」需求）+ 图片资产（贴纸包）+ TGS 动画贴纸 + 既有白名单
+                    val allowed = name in ALLOWED_ENTRIES || DICT_ENTRY.matches(name) ||
+                        IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name)
                     if (!allowed || name.contains("..") || name.startsWith("/")) {
                         return InstallResult(false, error = "bad entry: $name")
                     }
@@ -98,7 +104,7 @@ object MengPackage {
                         }
                     }
                     if (DICT_ENTRY.matches(name)) dictEntries.add(name)
-                    if (IMAGE_ENTRY.matches(name)) imageEntries.add(name)
+                    if (IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name)) imageEntries.add(name)
                 }
                 val mEntry = zip.getEntry(ENTRY_MANIFEST)
                     ?: return InstallResult(false, error = "missing manifest.json")
@@ -117,10 +123,12 @@ object MengPackage {
         }
         val manifest = parseManifest(manifestJson)
             ?: return InstallResult(false, error = "invalid manifest.json")
-        // 官方指纹校验：重算包内容指纹比对内置表，命中=官方（未被修改）
+        // 官方指纹校验：重算包内容指纹比对内置表，命中=官方（未被修改）。
+        // 版本号规范：x.x=正式版（查表）；x.x.x=每夜版（不查表，显示第三方，
+        // 新版本随发随装、无需更新 APK 的指纹表）。
         val fingerprint = fingerprintOf(file)
         val official = fingerprint != null &&
-            OfficialFingerprints.isOfficial(manifest.id, manifest.version, fingerprint)
+            OfficialFingerprints.isOfficial(manifest.id, manifest.version, manifest.versionText, fingerprint)
         if (manifest.version < 1) return InstallResult(false, error = "bad version")
         if (manifest.apiVersion > PLUGIN_API_VERSION) {
             return InstallResult(false, error = "apiVersion ${manifest.apiVersion} > host ${PLUGIN_API_VERSION}")
@@ -151,6 +159,35 @@ object MengPackage {
         val firstInstall = !dir.exists()
         // 原子安装：先写临时目录再整体替换
         val tmpDir = File(context.cacheDir, "meng_install_${manifest.id}_${System.currentTimeMillis()}")
+        // 【升级保值】整体替换会删掉插件目录里的一切，包括「运行时产物」——
+        // 最典型的是 ScriptPlugin 的 dict.db：它由 dict_*.txt 现建（几万词条要跑十几秒），
+        // 每次升级都白扔一次重建。这里在删旧目录前把运行时产物挪到临时位置，
+        // 替换完成后再搬回来。
+        //
+        // 只搬白名单里的产物，绝不搬清单内资产（manifest.json/plugin.js/rules.json/
+        // pinyin.json/data.json/dict*.txt/图片）——否则旧资产会盖掉新版内容。
+        val carryDir = File(context.cacheDir, "meng_carry_${manifest.id}_${System.currentTimeMillis()}")
+        val runtimeArtifacts = listOf("dict.db", "dict.db-wal", "dict.db-shm", "store.json")
+        val carried = ArrayList<String>()
+        if (!firstInstall) {
+            runCatching {
+                for (name in runtimeArtifacts) {
+                    val src = File(dir, name)
+                    if (!src.isFile) continue
+                    carryDir.mkdirs()
+                    if (src.renameTo(File(carryDir, name))) {
+                        carried.add(name)
+                    } else {
+                        // 跨分区/文件被占用时退化为拷贝
+                        runCatching {
+                            src.copyTo(File(carryDir, name), overwrite = true)
+                            carried.add(name)
+                        }
+                    }
+                }
+            }
+        }
+        // 搬迁失败不影响升级本身：大不了缓存重建一次，比升级失败好。
         try {
             tmpDir.mkdirs()
             File(tmpDir, ENTRY_MANIFEST).writeText(manifestJson)
@@ -211,13 +248,30 @@ object MengPackage {
         } catch (e: Exception) {
             return InstallResult(false, error = e.message)
         } finally {
+            // 搬回运行时产物（dict.db 及 SQLite 的 -wal/-shm）。
+            // 目录此时已是新版，搬回的只是缓存文件——若其内容比新词条旧，
+            // ScriptPlugin.ensureDictDb 里的 lastModified 比较会让它自动失效重建，
+            // 所以这里不需要判断版本。
+            runCatching {
+                if (carried.isNotEmpty()) {
+                    for (name in carried) {
+                        val src = File(carryDir, name)
+                        if (!src.isFile) continue
+                        val dst = File(dir, name)
+                        if (!src.renameTo(dst)) {
+                            runCatching { src.copyTo(dst, overwrite = true) }
+                        }
+                    }
+                }
+                carryDir.deleteRecursively()
+            }
             tmpDir.deleteRecursively()
         }
         if (firstInstall) {
             // 首次安装：写 enabled=false，管线/面板在用户手动开启前不生效
             PluginHost.markNewInstall(manifest.id)
         }
-        return InstallResult(true, pluginId = manifest.id, version = manifest.version, official = official)
+        return InstallResult(true, pluginId = manifest.id, version = manifest.version, official = official, firstInstall = firstInstall)
     }
 
     /**
@@ -340,9 +394,11 @@ object MengPackage {
                                 id = mid,
                                 title = mo.optString("title", mid),
                                 type = mo.optString("type", "text"),
-                                editType = mo.optString("editType", null).ifEmpty { null },
-                                editorTitle = mo.optString("editorTitle", null).ifEmpty { null },
-                                hint = mo.optString("hint", null).ifEmpty { null },
+                                // ⚠️ optString(key, null) 在键缺失时返回 null，再调 .ifEmpty{} 会 NPE。
+                                // 因此 fallback 用 ""，空串交给 ifEmpty 归一为 null（可选字段）。
+                                editType = mo.optString("editType", "").ifEmpty { null },
+                                editorTitle = mo.optString("editorTitle", "").ifEmpty { null },
+                                hint = mo.optString("hint", "").ifEmpty { null },
                                 defaultValue = mo.optBoolean("defaultValue", false),
                             )
                         )
@@ -367,14 +423,48 @@ object MengPackage {
                                 } ?: emptyList(),
                                 defaultValue = so.optString("defaultValue", "false"),
                                 quick = so.optBoolean("quick", false),
+                                // 分组：留空 → 设置页归入「基础设置」
+                                group = so.optString("group", ""),
+                                // 说明：label 说是什么，hint 说什么时候该改
+                                hint = so.optString("hint", ""),
+                                // 密钥类：摘要遮罩、编辑框密文
+                                secret = so.optBoolean("secret", false),
+                                // 提示词类：多行编辑
+                                multiline = so.optBoolean("multiline", false),
+                                // 多条目配置的字段构成（type="profiles" 时用）
+                                fields = so.optJSONArray("fields")?.let { fa ->
+                                    buildList {
+                                        for (j in 0 until fa.length()) {
+                                            val fo = fa.optJSONObject(j) ?: continue
+                                            val fk = fo.optString("key")
+                                            if (fk.isEmpty()) continue
+                                            add(
+                                                PluginSettingField(
+                                                    key = fk,
+                                                    label = fo.optString("label", fk),
+                                                    type = fo.optString("type", "text"),
+                                                    options = fo.optJSONArray("options")?.let { oa ->
+                                                        buildList {
+                                                            for (m in 0 until oa.length()) add(oa.getString(m))
+                                                        }
+                                                    } ?: emptyList(),
+                                                    defaultValue = fo.optString("defaultValue", ""),
+                                                )
+                                            )
+                                        }
+                                    }
+                                } ?: emptyList(),
                             )
                         )
                     }
                 }
             } ?: emptyList(),
-            icon = o.optString("icon", null).ifEmpty { null },
+            icon = o.optString("icon").ifEmpty { null },
             // 词典能力声明：dict:{"defSearch":true} → 释义列纳入宿主搜索（通用能力，插件自声明）
             dictDefSearch = o.optJSONObject("dict")?.optBoolean("defSearch", false) ?: false,
+            // 联网能力声明：net:{"enabled":true,"timeoutMs":15000} → 宿主转发 HTTP（插件全权配置）
+            netEnabled = o.optJSONObject("net")?.optBoolean("enabled", true) ?: false,
+            netTimeoutMs = o.optJSONObject("net")?.optLong("timeoutMs", 0L) ?: 0L,
         )
     }.getOrNull()
 }

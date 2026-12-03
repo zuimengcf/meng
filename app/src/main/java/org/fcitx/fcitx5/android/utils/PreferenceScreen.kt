@@ -60,6 +60,17 @@ fun PreferenceGroup.addPreference(
     addPreference(Preference(context).apply { setup(title, summary, icon, onClick) })
 }
 
+/** 同上，但返回创建的 Preference——保存设置后就地更新 summary 用（不重建整屏） */
+fun PreferenceGroup.addPreferenceEx(
+    title: String,
+    summary: String? = null,
+    onClick: (() -> Unit)? = null
+): Preference {
+    val p = Preference(context).apply { setup(title, summary, null, onClick) }
+    addPreference(p)
+    return p
+}
+
 fun PreferenceGroup.addPreference(
     @StringRes title: Int,
     summary: String,

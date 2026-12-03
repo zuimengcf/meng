@@ -44,7 +44,7 @@ class ScriptPlugin private constructor(
     private val dataJson: String?,
     /** 可选词典分类文件（dict.txt / dict_*.txt，宿主侧流式按需查询，不整读进堆；空则无词典） */
     private val dictFiles: List<File>,
-) : Plugin, PasteTransformHook {
+) : Plugin, PasteTransformHook, KeyCommitHook {
 
     /** 懒创建且复用的 QuickJS 引擎：数据随 load 一次常驻 */
     @Volatile
@@ -60,7 +60,18 @@ class ScriptPlugin private constructor(
         synchronized(engineLock) {
             if (disposed) throw IllegalStateException("plugin ${manifest.id} disposed")
             engine?.let { return it }
-            val qjs = QjsEngine()
+            // 面板联网插件的输入上限单独放宽：它要把搜索/AI 响应体整体当 ctx 传进来，
+            // 引擎默认 2MB 装不下，一开联网就 TOO_LARGE（表现为「面板渲染失败」）。
+            // 非面板插件（粘贴变换）仍用默认值，保持原有的小输入语义不变。
+            val inputLimit = if (manifest.action == "panel") PANEL_INPUT_LIMIT_BYTES
+                             else QjsEngine.DEFAULT_MAX_INPUT_BYTES
+            val qjs = QjsEngine(
+                QjsEngine.DEFAULT_MEMORY_LIMIT,
+                QjsEngine.DEFAULT_STACK_SIZE,
+                maxOf(QjsEngine.DEFAULT_MAX_SOURCE_BYTES, inputLimit),
+                inputLimit,
+                QjsEngine.DEFAULT_MAX_OUTPUT_BYTES,
+            )
             qjs.load(buildSource(), "${manifest.id}/plugin.js", SCRIPT_LOAD_TIMEOUT_MS)
             engine = qjs
             return qjs
@@ -167,6 +178,40 @@ class ScriptPlugin private constructor(
         }
     }
 
+    /**
+     * 成对输入：向脚本要「成对规则表」。
+     *
+     * 脚本约定：定义 `function pairRules(ctx)`，返回数组或 JSON 字符串。
+     * 每条规则形如 `{open:"（", close:"）"}`，其余字段（caret/wrap/skip/noRepeatAfter）可选。
+     *
+     * 设计上刻意让脚本返回**静态规则表**而不是逐键回调：
+     * 按键路径不能付跨沙箱的开销，规则只在设置变更时重算（宿主侧缓存）。
+     *
+     * 返回 null 表示不介入：没声明 KeyCommit、脚本没实现 pairRules、或执行出错。
+     * 异常一律吞掉——成对输入是可选的锦上添花，绝不能因为它让打字卡住或崩掉。
+     */
+    override suspend fun pairRules(): String? {
+        if (PluginHook.KeyCommit !in manifest.hooks) return null
+        return try {
+            val qjs = engine()
+            val ctx = runCatching {
+                val o = JSONObject()
+                injectSettings(o)
+                o.toString()
+            }.getOrDefault("{}")
+            val out = synchronized(qjs) {
+                qjs.call("pairRules", "", ctx, SCRIPT_CALL_TIMEOUT_MS)
+            }
+            out.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+        } catch (e: QjsException) {
+            Timber.w("ScriptPlugin ${manifest.id} pairRules failed: ${e.kind}, ${e.message}")
+            null
+        } catch (e: Throwable) {
+            Timber.w(e, "ScriptPlugin ${manifest.id} pairRules host error")
+            null
+        }
+    }
+
     private fun buildCtxJson(ctx: PasteContext): String {
         val o = JSONObject()
         o.put("isUrlField", ctx.isUrlField)
@@ -196,7 +241,73 @@ class ScriptPlugin private constructor(
         if (customMirror.isNotEmpty()) {
             o.put("customMirror", JSONObject(customMirror))
         }
+        // 注入插件存储数据（STORE 通道落盘的 store.json，如 AI 历史记录）。
+        // 与 settings 同一原则：读不到/损坏一律置空数组，绝不让存储异常拖垮面板。
+        o.put("store", readStoreJson())
         return o.toString()
+    }
+
+    /** 读插件目录 store.json → JSONArray（缺文件/坏 JSON 返回空数组）。 */
+    private fun readStoreJson(): org.json.JSONArray {
+        return runCatching {
+            val f = java.io.File(
+                org.fcitx.fcitx5.android.utils.appContext.filesDir,
+                "plugins/${manifest.id}/store.json"
+            )
+            if (f.isFile) org.json.JSONArray(f.readText(Charsets.UTF_8)) else org.json.JSONArray()
+        }.getOrDefault(org.json.JSONArray())
+    }
+
+    /**
+     * 【连通性测试出口】调用插件脚本的 probe() 并跑完联网循环，返回纯文本报告。
+     *
+     * 设计原则：检测逻辑**完全由插件自己实现**（要打哪个地址、带什么头、怎么判断成功），
+     * 宿主只负责两件事：注入当前设置 + 转发 net 指令。宿主不预设任何 API 形态，
+     * 因此同一套能力对所有联网插件都适用，不是 AI 插件专属。
+     *
+     * 脚本约定（manifest action=panel 且声明 net）：
+     *   function probe(ctx) → 返回 {type:"net",requests:[...]} 或直接返回
+     *   {type:"grid",cells:[{text}]} / 纯字符串报告。
+     * 循环与 panelModel 一致（最多 NET_ROUNDS_MAX 轮），并额外兜底：
+     * 脚本没定义 probe() → 返回可读说明，而不是空结果。
+     *
+     * 安全性：只注入 settings（无剪贴板、无输入框内容），避免把用户文本发到测试请求里。
+     */
+    fun probe(): String? {
+        if (manifest.action != "panel") return null
+        return try {
+            val qjs = engine()
+            val ctx = runCatching {
+                val o = org.json.JSONObject()
+                injectSettings(o)
+                o.toString()
+            }.getOrDefault("{}")
+            var cur = ctx
+            var model: String? = null
+            val maxRounds = if (manifest.netEnabled) NET_ROUNDS_MAX else 0
+            for (round in 0..maxRounds) {
+                val timeoutMs = if (manifest.netEnabled) PANEL_NET_CALL_TIMEOUT_MS else PANEL_CALL_TIMEOUT_MS
+                val out = synchronized(qjs) {
+                    qjs.call("probe", "", cur, timeoutMs)
+                }.takeIf { it.isNotBlank() } ?: return "插件未实现 probe()，或 probe() 返回空。\n（manifest 声明菜单 type=probe 的插件需要定义 probe(ctx)）"
+                val directive = if (manifest.netEnabled) NetForwarder.parseDirective(out) else null
+                if (directive == null) { model = out; break }
+                val netResponses = NetForwarder.execute(
+                    org.fcitx.fcitx5.android.utils.appContext, manifest.id, directive,
+                    NetForwarder.clampTimeout(manifest.netTimeoutMs),
+                )
+                cur = runCatching { mergeNetResponses(cur, netResponses) }.getOrDefault(cur)
+                // 与 panelModel 同一套容量守卫：连通性测试也会把响应体回喂，
+                // 响应一大同样 TOO_LARGE。口径同样必须按字节。
+                if (utf8Bytes(cur) > NET_FEEDBACK_BUDGET_BYTES) {
+                    cur = shrinkFeedback(cur)
+                }
+            }
+            model
+        } catch (e: Exception) {
+            Timber.w("ScriptPlugin ${manifest.id} probe failed: ${e.message}")
+            "连通性测试执行失败：" + (e.message ?: e.javaClass.simpleName)
+        }
     }
 
     /**
@@ -222,25 +333,383 @@ class ScriptPlugin private constructor(
         if (manifest.ui == "free") return null // 自由绘制需另行申请许可，见 PluginStatus.kt
         return try {
             val qjs = engine()
-            // 未显式传 ctxJson 时，自动注入 {query, results, settings}：
-            // results 来自宿主侧词典搜索（无 dict 则为空数组），
-            // settings 为插件自身声明的设置值（宿主存储；未设置用 manifest 默认值），
-            // 脚本 renderPanel(query, ctx) 可直接渲染搜索结果/按设置报价。
-            val effCtx = ctxJson ?: runCatching {
-                org.json.JSONObject()
-                    .put("query", query ?: "")
-                    .put("results", org.json.JSONArray(searchDict(query ?: "")))
-                    .also { o -> injectSettings(o) }
-                    .toString()
-            }.getOrDefault("{}")
-            synchronized(qjs) {
-                qjs.call(PANEL_FUNCTION, query ?: "", effCtx, PANEL_CALL_TIMEOUT_MS)
-            }.takeIf { it.isNotBlank() }
+            // ctx 构建：每一步独立兜底，**绝不让某个可选字段的异常拖垮 settings**。
+            // 历史教训：早先用一个 runCatching 包住全部注入，searchDict 返回 null 导致
+            // JSONArray(null) 抛 NPE，整块回退到原始 ctxJson（ACTION 路径下只有
+            // {action}），settings 从此丢失 —— 插件读到空配置，把请求发去默认端点。
+            val effCtx = runCatching {
+                val o = if (ctxJson != null) org.json.JSONObject(ctxJson) else org.json.JSONObject()
+                if (!o.has("query")) o.put("query", query ?: "")
+                if (!o.has("results")) {
+                    // searchDict 对无词典文件的插件返回 null；JSONArray(null) 会抛 NPE
+                    o.put("results", org.json.JSONArray(searchDict(query ?: "") ?: "[]"))
+                }
+                o
+            }.getOrElse {
+                // 兜底：至少保住调用方传入的 ctx，不让它变成空对象
+                runCatching { org.json.JSONObject(ctxJson ?: "{}") }.getOrDefault(org.json.JSONObject())
+            }
+            // settings 必须单独注入且不受上面失败影响 —— 它是插件运行的前提
+            injectSettings(effCtx)
+            // 插件存储数据（STORE 通道落盘的 store.json，如 AI 历史记录）：注入 ctx.store
+            if (!effCtx.has("store")) {
+                effCtx.put("store", readStoreJson())
+            }
+            if (!effCtx.has("clipboard")) {
+                runCatching { recentClipboardForPanel() }.getOrNull()?.let { effCtx.put("clipboard", it) }
+            }
+            // 实验性：剪贴板图片（data URL，最多两张）。仅在插件设置了 clipboardImage 键时注入——
+            // 读图要额外做解码+编码，没这个需求的插件（绝大多数）不该为它付延迟代价。
+            if (!effCtx.has("clipboardImages") && PluginHost.settingOf(manifest.id, "clipboardImage", "false") == "true") {
+                runCatching { clipboardImagesForPanel() }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    ?.let { list ->
+                        effCtx.put("clipboardImages", org.json.JSONArray(list))
+                        // 单值兼容：老脚本按字符串读 ctx.clipboardImage（取最新一张）
+                        effCtx.put("clipboardImage", list[0])
+                    }
+            }
+            var ctx = effCtx.toString()
+            var model: String? = null
+            // 联网插件（manifest 声明 net）：渲染循环——脚本可返回 {type:"net",requests:[...]}
+            // 声明「需要请求」，宿主转发执行后把 netResponses 回喂 ctx 再渲染，
+            // 直到产出正常 UI 树或轮次上限。插件全权配置 URL/头/体，宿主只转发。
+            val maxNetRounds = if (manifest.netEnabled) NET_ROUNDS_MAX else 0
+            var lastError: String? = null
+            for (round in 0..maxNetRounds) {
+                val timeoutMs = if (manifest.netEnabled) PANEL_NET_CALL_TIMEOUT_MS else PANEL_CALL_TIMEOUT_MS
+                val out = runCatching {
+                    synchronized(qjs) { qjs.call(PANEL_FUNCTION, query ?: "", ctx, timeoutMs) }
+                }.getOrElse { e ->
+                    // 单轮失败（脚本异常/超时/超限）不要静默变成「渲染失败」四个字：
+                    // 记下原因，用可读错误屏告诉用户停在哪一步。
+                    lastError = "第 ${round + 1} 轮渲染出错：" + explainEngineError(e)
+                    null
+                } ?: return panelError(lastError ?: "脚本返回空")
+                if (!manifest.netEnabled) { model = out; break }
+                val directive = NetForwarder.parseDirective(out)
+                if (directive == null) { model = out; break } // 正常 UI 树，收工
+                // net 指令：转发执行 → netResponses 回喂 ctx → 下一轮渲染
+                // 取消判定用「线程是否被中断」而不是协程 Job：
+                // panelModel 是同步函数，跑在 withContext(Dispatchers.Default) 里，
+                // 拿不到调用方的 CoroutineScope。而协程被 cancel 时，withContext
+                // 会中断承载它的线程——所以 Thread.interrupted() 就是最贴近的
+                // 取消信号，而且是唯一能在纯阻塞代码里观察到的信号。
+                // 注意必须用 Thread.interrupted()（消费标志）而不是 isInterrupted：
+                // 消费掉可以避免这个中断标志泄漏到后续复用该线程的其他任务上。
+                val netResponses = NetForwarder.execute(
+                    org.fcitx.fcitx5.android.utils.appContext, manifest.id, directive,
+                    NetForwarder.clampTimeout(manifest.netTimeoutMs),
+                ) { Thread.interrupted() }
+                ctx = runCatching {
+                    mergeNetResponses(ctx, netResponses)
+                }.getOrElse { e ->
+                    lastError = "回喂网络结果失败：" + (e.message ?: e.javaClass.simpleName)
+                    return panelError(lastError!!)
+                }
+                // 【容量守卫】引擎单次调用有输入上限，而每个响应体各自可到 1MB：
+                // 三阶链路累积 3 个响应时会超限，qjs.call 直接抛 TOO_LARGE，
+                // 外部只看到「面板渲染失败」——这就是「联网一开就撑爆」的真身。
+                //
+                // ⚠️ 必须按**字节**判断，不能按字符：引擎比的是 UTF-8 字节数，
+                // 而中文一个字 3 字节。早先这里用「字符数 1.6M」做预算，
+                // 折合 4.8MB，是当时 2MB 上限的 2.3 倍——守卫形同虚设。
+                // 再加上 JSON 转义的膨胀（响应体本身是 JSON，嵌入 ctx 时每个
+                // 引号都要多一个反斜杠），实际体积还要再翻近一倍。
+                if (utf8Bytes(ctx) > NET_FEEDBACK_BUDGET_BYTES) {
+                    ctx = shrinkFeedback(ctx)
+                }
+            }
+            // 走完所有轮次仍只要 net：不能再返回 null（UI 只会显示「面板渲染失败」，
+            // 用户完全看不出「是轮次用完了」）。给出可读诊断，指明最后一个请求与失败码。
+            if (model == null && manifest.netEnabled) {
+                model = panelError(
+                    "渲染轮次已用完（$maxNetRounds 轮）。插件每一轮都在请求网络，没有来得及产出界面。\n" +
+                        "常见原因：某个请求超时/被拒后插件仍继续下一步。",
+                    directiveDigest = ctx
+                )
+            }
+            model
         } catch (e: Exception) {
             Timber.w("ScriptPlugin ${manifest.id} renderPanel failed: ${e.message}")
             null
         }
     }
+
+    /**
+     * 收缩回喂上下文，直到**字节数**落进引擎可接受范围。
+     *
+     * 为什么是字节：引擎 `QjsEngine.call` 用 `getBytes(UTF_8).length` 比较
+     * `DEFAULT_MAX_INPUT_BYTES`，中文 1 字 3 字节。之前按字符判断，160 万字符
+     * 折合 4.8MB，远超上限，守卫从来没真正生效过。
+     *
+     * 收缩阶梯（一级不够就下一级，任何一级达标即停）：
+     *  1. 历史响应体截到 [NET_STALE_BODY_KEEP]——脚本当前只需要末尾那个响应，
+     *     早期响应只用于结果页展示「命中几条/失败提示」，截短不影响主流程；
+     *  2. 末尾响应体截到 256K（一般足够解析 JSON 前段、错误信息与答案主体）；
+     *  3. 末尾响应体截到 64K；
+     *  4. 末尾响应体截到 [NET_STALE_BODY_KEEP]——最后兜底，仍能给出错误提示。
+     *
+     * **绝不整体丢弃响应**：丢掉的话脚本会当成「这一步没做」，重复发请求直到轮次耗尽。
+     * 哪怕响应体被截成摘要，`id` 与 `status` 都完整保留，脚本的状态机照样能推进。
+     */
+    private fun shrinkFeedback(ctxJson: String): String {
+        return runCatching {
+            val root = org.json.JSONObject(ctxJson)
+            val arr = root.optJSONArray("netResponses") ?: return ctxJson
+            if (arr.length() == 0) return ctxJson
+
+            // 阶梯 1：所有历史响应（除最后一个）统一截短
+            for (i in 0 until arr.length() - 1) {
+                clipBody(arr.optJSONObject(i), NET_STALE_BODY_KEEP, "（历史响应已截断）")
+            }
+            var out = root.toString()
+            if (utf8Bytes(out) <= NET_FEEDBACK_BUDGET_BYTES) return out
+
+            // 阶梯 2~4：逐步压缩末尾那个响应
+            val last = arr.optJSONObject(arr.length() - 1)
+            for (keep in intArrayOf(256 * 1024, 64 * 1024, NET_STALE_BODY_KEEP)) {
+                clipBody(last, keep, "（响应过大已截断，正文 $keep 字以内）")
+                out = root.toString()
+                if (utf8Bytes(out) <= NET_FEEDBACK_BUDGET_BYTES) return out
+            }
+
+            // 阶梯 5：极端情况——响应体全空也超限（历史条目太多），
+            // 只保留最后一条，并把它的正文留成极短摘要。
+            val onlyLast = org.json.JSONObject()
+            for (key in root.keys()) {
+                if (key != "netResponses") onlyLast.put(key, root.opt(key))
+            }
+            clipBody(last, 512, "（响应过大已截断）")
+            onlyLast.put("netResponses", org.json.JSONArray().put(last))
+            onlyLast.toString()
+        }.getOrDefault(ctxJson)
+    }
+
+    /**
+     * 把本轮新拿到的网络响应**追加**到已有 netResponses 后面，而不是覆盖。
+     *
+     * 【为什么必须累积】插件侧的状态机是按响应 id 回看历史的：
+     *   收到 id="search" → 搜索已完成，去发 AI 请求；
+     *   收到 id="ai"     → AI 已完成，渲染结果页。
+     * 而结果页要同时展示「检索词 / 命中几条 / 来源清单 / 原始检索内容」，
+     * 这些全都要回查那个**早已过去**的 search 响应。
+     *
+     * 早先这里是 `put("netResponses", JSONArray(本轮结果))`——每轮直接覆盖。
+     * 于是走到结果页那一轮，ctx 里只剩最后一条 ai 响应，searchResp 恒为 null：
+     * 用户看到的是「联网：已开启（本轮无搜索响应）」「没有命中 N 条」
+     * 没有来源页、没有检索结果页——但 AI 的回答里明明用上了检索内容
+     * （那是在 AI 请求那一轮就拼进 prompt 的）。这就是「有结果却显示无搜索」。
+     *
+     * 累积本身是设计意图：[shrinkFeedback] 的阶梯 1 就是「所有历史响应
+     * （除最后一个）统一截短」，说明作者本来就预期历史存在。
+     *
+     * 容量问题由调用方的 [shrinkFeedback] 兜住（按字节收缩，绝不再整体丢弃）。
+     */
+    private fun mergeNetResponses(ctxJson: String, freshJson: String): String {
+        val root = org.json.JSONObject(ctxJson)
+        val fresh = org.json.JSONArray(freshJson)
+        val merged = root.optJSONArray("netResponses")?.let { org.json.JSONArray(it.toString()) }
+            ?: org.json.JSONArray()
+        for (i in 0 until fresh.length()) {
+            fresh.opt(i)?.let { merged.put(it) }
+        }
+        return root.put("netResponses", merged).toString()
+    }
+
+    /** 把响应对象的 body 截到 keep 字符，并标注截断原因（不动 id/status，状态机靠它们推进） */
+    private fun clipBody(resp: org.json.JSONObject?, keep: Int, note: String) {
+        if (resp == null) return
+        val body = resp.optString("body", "")
+        if (body.length > keep) {
+            resp.put("body", body.take(keep) + "\n…" + note)
+        }
+    }
+
+    /** UTF-8 字节数：与 QjsEngine 的限额口径一致（中文 3 字节，不是 1 字符） */
+    private fun utf8Bytes(s: String): Int {
+        // 先用字符数做快速上界判断：ASCII 每字符 1 字节，是字节数的下界
+        var bytes = 0
+        for (ch in s) {
+            val c = ch.code
+            bytes += when {
+                c < 0x80 -> 1
+                c < 0x800 -> 2
+                c < 0x10000 -> 3
+                else -> 4
+            }
+        }
+        return bytes
+    }
+
+    /** 把引擎异常翻译成人能看懂的一句话。
+     *  原始消息形如 `TOO_LARGE: input 2451234/8388608`，直接摆给用户毫无意义——
+     *  用户需要知道的是「为什么会这样、我该做什么」。 */
+    private fun explainEngineError(e: Throwable): String {
+        val raw = e.message ?: e.javaClass.simpleName
+        if (e is QjsException) {
+            return when (e.kind) {
+                QjsException.Kind.TOO_LARGE ->
+                    "传给脚本的数据太大（$raw）。\n已按字节预算收缩过仍超限，说明单次响应体过长。\n可减少搜索条数，或改用回复更短的模型。"
+                QjsException.Kind.TIMEOUT ->
+                    "脚本执行超时（$raw）。插件这一轮做的事太多，通常是响应体很大时的 JSON 解析。"
+                QjsException.Kind.OOM ->
+                    "脚本内存不足（$raw）。响应体过大，无法完整解析。"
+                QjsException.Kind.SCRIPT ->
+                    "脚本自身抛错（$raw）。"
+                QjsException.Kind.BAD_RESULT ->
+                    "脚本返回值不是字符串（$raw）。"
+                QjsException.Kind.INTERRUPTED ->
+                    "脚本被中断（$raw）。"
+                QjsException.Kind.CLOSED ->
+                    "引擎已关闭（$raw）。重新打开面板再试。"
+                else -> raw
+            }
+        }
+        return raw
+    }
+
+    /**
+     * 渲染失败时的可读错误屏（JSON UI 树），代替原来返回 null 导致的「面板渲染失败」。
+     *
+     * 为什么要有：渲染循环任何一环失败都只返回 null，宿主面板只能显示「面板渲染失败」
+     * 四个字——用户看不出是超时、被拒、轮次不够还是脚本报错，只能靠关掉功能去猜。
+     * 把失败原因、已完成的请求摘要一起显示出来，才具备可诊断性。
+     */
+    private fun panelError(message: String, directiveDigest: String? = null): String {
+        val cells = org.json.JSONArray()
+        cells.put(org.json.JSONObject().put("text", "⚠️ " + message).put("commit", ""))
+        // 已发出的请求摘要：状态码 + 目标，帮助判断卡在哪一步（不含请求体/密钥）
+        val digest = directiveDigest?.let { runCatching {
+            val arr = org.json.JSONObject(it).optJSONArray("netResponses") ?: return@runCatching emptyList<String>()
+            (0 until arr.length()).mapNotNull { i ->
+                val r = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = r.optString("id", "?")
+                val st = r.optInt("status", -999)
+                val err = r.optString("error", "")
+                if (st == -999) null else "· $id → " + if (st == 0) "网络失败 " + err else "HTTP $st"
+            }
+        }.getOrDefault(emptyList()) } ?: emptyList()
+        if (digest.isNotEmpty()) {
+            cells.put(org.json.JSONObject().put("text", "已完成的请求：").put("commit", ""))
+            digest.forEach { line ->
+                cells.put(org.json.JSONObject().put("text", "  " + line.take(120)).put("commit", ""))
+            }
+        }
+        cells.put(org.json.JSONObject().put("text", "← 关闭面板重开可返回功能列表").put("commit", ""))
+        return org.json.JSONObject()
+            .put("type", "grid").put("cols", 1).put("cells", cells)
+            .toString()
+    }
+
+    /**
+     * 最近 10 分钟内的剪贴板文本（面板 ctx.clipboard 用）：**按时间顺序、全部**，不只最新一条。
+     * - 时间顺序：从早到晚用 "\n" 连接，让 AI 看到「先复制了什么、后复制了什么」的先后关系；
+     * - 全部：只要在 [CLIPBOARD_WINDOW_MS] 窗口内就带上，不按条数截断——
+     *   用户连续复制多段内容再让 AI 分析，是这个功能最自然的用法；
+     * - 排除：敏感（密码标记）条目、图片条目、空文本一律不注入；
+     * - 总量上限 [CLIPBOARD_MAX_CHARS]（超长时保留**最近**的部分，旧的先丢：
+     *   越晚复制的内容越可能是当前要处理的对象）；
+     * - 历史为空/不可用时，退回系统剪贴板（无时间戳，只能给内容）。
+     */
+    private fun recentClipboardForPanel(): String? = runCatching {
+        val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+        val now = System.currentTimeMillis()
+        // getAllByTimeDesc() 是「新→旧」；取窗口内全部后 reverse 成「旧→新」
+        val items = kotlinx.coroutines.runBlocking { mgr.getAllByTimeDesc() }
+            .filter { !it.sensitive && !it.type.startsWith("image/") && it.text.isNotBlank() }
+            .filter { (now - it.timestamp) in 0..CLIPBOARD_WINDOW_MS }
+            .asReversed()
+        if (items.isNotEmpty()) {
+            // 从最新往回收，保证超长时丢的是最旧的那条（当前要处理的通常是最后复制的）
+            val kept = ArrayList<String>()
+            var total = 0
+            for (i in items.indices.reversed()) {
+                val t = items[i].text
+                if (total + t.length > CLIPBOARD_MAX_CHARS && kept.isNotEmpty()) break
+                kept.add(if (t.length > CLIPBOARD_MAX_CHARS) t.take(CLIPBOARD_MAX_CHARS) else t)
+                total += t.length
+            }
+            return@runCatching kept.asReversed().joinToString("\n\n").ifBlank { null }
+        }
+        // 历史为空：读系统剪贴板（无时间戳；密码框无法识别，交由用户注意）
+        val cm = org.fcitx.fcitx5.android.utils.appContext
+            .getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.primaryClip?.getItemAt(0)?.coerceToText(org.fcitx.fcitx5.android.utils.appContext)?.toString()
+            ?.takeIf { it.isNotBlank() }?.take(CLIPBOARD_MAX_CHARS)
+    }.getOrNull()
+
+    /**
+     * 最近剪贴板图片（面板 ctx.clipboardImage / clipboardImages 用，**实验性**）：
+     * 最多取 [CLIPBOARD_IMAGE_MAX_COUNT] 张（识图要多图对比），每张缩到长边
+     * [CLIPBOARD_IMAGE_MAX_EDGE]、JPEG 质量 [CLIPBOARD_IMAGE_QUALITY]，输出 data URL。
+     *
+     * 【为什么是 data URL 而不是路径】插件脚本没有文件系统访问，也没有
+     * base64 能力（QuickJS 里没有 btoa/atob，也没有读文件 API）。要在
+     * 「vision 模型读图 / 图生图」这类请求体里塞图片，script 侧唯一能拼的
+     * 形式就是 data URL 字符串——放进 `image_url.url` 字段即可。
+     *
+     * 【为什么最多两张】vision 上下文里图片是按张计费的；面板 UI 上两张
+     * 缩略图 + 开关也刚好铺得下。更多张的批量识别属于另一个产品形态。
+     * base64 体积两 ×（1024px q80 ≈ 150KB → 200KB）仍在引擎输入预算内。
+     *
+     * 【异常一律吞掉】读图/解码/编码任意一步失败都跳过该张——
+     * 图片是增值能力，不能因为剪贴板里躺着半张坏图就让整个面板渲染不出来。
+     */
+    private fun clipboardImagesForPanel(): List<String> = runCatching {
+        val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+        val now = System.currentTimeMillis()
+        val entries = kotlinx.coroutines.runBlocking { mgr.getAllByTimeDesc() }
+            .filter {
+                !it.sensitive && it.type.startsWith("image/") &&
+                    !it.imagePath.isNullOrBlank() &&
+                    (now - it.timestamp) in 0..CLIPBOARD_WINDOW_MS
+            }
+            .take(CLIPBOARD_IMAGE_MAX_COUNT)
+        entries.mapNotNull { e ->
+            val f = java.io.File(e.imagePath!!)
+            if (f.isFile) bitmapToDataUrl(f) else null
+        }
+    }.getOrDefault(emptyList())
+
+    /**
+     * 图片文件 → 缩放后的 JPEG data URL。
+     *
+     * 两段式采样：先用 inJustDecodeBounds 只读尺寸算出 inSampleSize（避免把
+     * 几千万像素的原图整个解进内存触发 OOM），再按需精确缩放。
+     */
+    private fun bitmapToDataUrl(file: java.io.File): String? = runCatching {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= CLIPBOARD_IMAGE_MAX_EDGE ||
+            bounds.outHeight / (sample * 2) >= CLIPBOARD_IMAGE_MAX_EDGE
+        ) {
+            sample *= 2
+        }
+        val decoded = android.graphics.BitmapFactory.decodeFile(
+            file.absolutePath,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return@runCatching null
+        val maxEdge = maxOf(decoded.width, decoded.height)
+        val scaled = if (maxEdge > CLIPBOARD_IMAGE_MAX_EDGE) {
+            val ratio = CLIPBOARD_IMAGE_MAX_EDGE.toFloat() / maxEdge
+            android.graphics.Bitmap.createScaledBitmap(
+                decoded,
+                (decoded.width * ratio).toInt().coerceAtLeast(1),
+                (decoded.height * ratio).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            decoded
+        }
+        val out = java.io.ByteArrayOutputStream()
+        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, CLIPBOARD_IMAGE_QUALITY, out)
+        if (scaled !== decoded) scaled.recycle()
+        decoded.recycle()
+        val base64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+        "data:image/jpeg;base64,$base64"
+    }.getOrNull()
 
     /** 把插件自身声明的设置注入 ctx JSON（与粘贴通道 buildCtxJson 同源逻辑）。 */
     private fun injectSettings(o: org.json.JSONObject) {
@@ -524,6 +993,59 @@ class ScriptPlugin private constructor(
         private const val SCRIPT_LOAD_TIMEOUT_MS = 8000
         private const val SCRIPT_CALL_TIMEOUT_MS = 50
         private const val PANEL_CALL_TIMEOUT_MS = 50
+        /** 面板插件单次调用的**输入**上限（UTF-8 字节）。
+         *  引擎默认 2MB 是按「粘贴一段剪贴板」估的；面板联网插件不同——
+         *  它要把搜索响应体、AI 响应体一起当 ctx 传进去，单个响应体本身就能
+         *  到几 MB。默认 2MB 一开联网就必然 TOO_LARGE。
+         *  放宽到 8MB：足够容纳「一个完整 AI 回答 + 若干搜索摘要」，
+         *  同时有 [NET_FEEDBACK_BUDGET_BYTES] 的 80% 水位在下面兜着，
+         *  不会真的让脚本吃满。 */
+        private const val PANEL_INPUT_LIMIT_BYTES = 8 * 1024 * 1024
+        /** 联网插件 net 指令→回喂→再渲染的最大轮次（防 net→net 死循环）。
+         *  必须容纳插件的最长链路 + 余量：AI 助手是「改写→搜索→问答→渲染」4 轮，
+         *  原来给 3（for 0..3 也是 4 轮）零余量——任何一步多耗一轮就撑爆，
+         *  表现为「面板渲染失败」。给到 5 留出 2 轮余量；循环本身仍受
+         *  请求数限额/超时约束，不会变成无限循环。 */
+        private const val NET_ROUNDS_MAX = 5
+        /** 联网插件面板求值超时。
+         *  原来 2s 是按「解析单个 1MB 响应」估的；现在回喂里可能带多个响应体，
+         *  且插件要做 JSON 解析 + 拼接提示词，2s 在低端机上会擦边超时，
+         *  超时同样表现为「面板渲染失败」。放宽到 4s（仍远小于单请求 15s 超时）。 */
+        private const val PANEL_NET_CALL_TIMEOUT_MS = 4000
+        /** 回喂上下文（ctx JSON）的**字节**预算。
+         *  口径必须与引擎一致：`QjsEngine.call` 用 `getBytes(UTF_8).length` 比
+         *  `DEFAULT_MAX_INPUT_BYTES`。早先这里写成「1_600_000 字符」，
+         *  中文折合 4.8MB，是当时 2MB 上限的 2.3 倍——守卫形同虚设，
+         *  这就是「搜索内容一大就渲染失败」的真正原因。
+         *  现在取引擎上限的 80%（[ScriptPlugin.PANEL_INPUT_LIMIT_BYTES] 的 0.8），
+         *  留 20% 给 JSON 转义膨胀（响应体本身是 JSON，嵌进 ctx 时每个引号
+         *  都要多一个反斜杠）与 ctx 其余字段。 */
+        private val NET_FEEDBACK_BUDGET_BYTES =
+            (PANEL_INPUT_LIMIT_BYTES * 0.8).toInt()
+        /** 非当前步骤的响应体截断长度（超过即截成摘要） */
+        private const val NET_STALE_BODY_KEEP = 2000
+        /** 面板剪贴板注入：只收 10 分钟内复制的文本（更新的才可能是当前处理对象） */
+        private const val CLIPBOARD_WINDOW_MS = 10L * 60 * 1000
+        /** 面板剪贴板注入：10 分钟内全部文本的**总量**上限。
+         *  原来 4K 是按「只取最新一条」设的，现在要带多段上下文，4K 太紧；
+         *  放到 32K（AI 请求体上限 2MB，32K 字符约 96KB UTF-8，安全）。
+         *  超限时丢最旧的条目，保留最近的。 */
+        private const val CLIPBOARD_MAX_CHARS = 32 * 1024
+
+        /**
+         * 实验性读图通道：注入 ctx.clipboardImage 时，图片长边缩到多少像素。
+         *
+         * 1024 是多数 vision 模型的实用上限附近：再大对识别没有实质帮助，
+         * 却按平方级增加 base64 体积（1024² JPEG q80 约 100~200KB → base64 后 130~270KB），
+         * 而这个字符串要经 QuickJS 输入预算（8MB）、再拼进请求体（上限 2MB）。
+         */
+        private const val CLIPBOARD_IMAGE_MAX_EDGE = 1024
+
+        /** 实验性读图通道：一次最多注入几张剪贴板图片（识图要两张对比；更多张留给未来） */
+        private const val CLIPBOARD_IMAGE_MAX_COUNT = 2
+
+        /** JPEG 编码质量：80 是视觉无损与体积的常用折中。 */
+        private const val CLIPBOARD_IMAGE_QUALITY = 80
         /** 脚本出口函数名（固定约定，见 meng-qjs README） */
         const val ENTRY_FUNCTION = "transform"
         /** 面板自绘出口函数名（action=panel 时宿主调用） */
