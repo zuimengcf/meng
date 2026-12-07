@@ -38,8 +38,11 @@ android {
             resValue("mipmap", "app_icon", "@mipmap/ic_launcher")
             resValue("mipmap", "app_icon_round", "@mipmap/ic_launcher_round")
             resValue("string", "app_name", "@string/app_name_release")
-            // R8 代码裁剪（proguard-rules.pro 已 -dontobfuscate，只裁剪不混淆）
-            isMinifyEnabled = true
+            // R8 关闭：只影响打包体积，不影响功能，但能把 release 构建从
+            // 十几分钟压到几分钟（R8 要跑全量规则 + 全项目类层次分析）。
+            // 代价是 APK 变大、未混淆——正式签名包只用于本机安装，不需要省这点体积。
+            // 需要出「可发布」包时把这里改回 true 即可，proguardFile 仍然保留。
+            isMinifyEnabled = false
             proguardFile("proguard-rules.pro")
         }
         debug {
@@ -116,6 +119,12 @@ dependencies {
     implementation(libs.snakeyaml)
     // QuickJS-ng 沙箱插件引擎（AAR，见 app/libs/meng-qjs-0.18.0.aar）
     implementation(files("libs/meng-qjs-0.18.0.aar"))
+    // ZXing：二维码/条形码编解码（core 只含算法，不含 Android 相机/Activity）。
+    // 本地 jar 引入，离线构建不依赖坐标解析。
+    // 版本 3.5.4（2025-11 发布，仍在维护）。注意：网上常说的「ZXing 不维护了」
+    // 指的是 zxing-android-embedded（带相机 UI 的外壳，2021 年后停更），
+    // 而算法核心 com.google.zxing:core 一直在发版。本项目不需要相机外壳。
+    implementation(files("libs/zxing-core-3.5.4.jar"))
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.rules)

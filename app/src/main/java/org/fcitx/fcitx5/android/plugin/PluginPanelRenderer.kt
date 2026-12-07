@@ -45,13 +45,47 @@ class PluginPanelRenderer(
     private val preview: ((String) -> String)? = null,
     /** 可选：插件安装目录（贴纸包等图片格子用；null 则图片格子显示占位框） */
     private val pluginDir: String? = null,
+    /**
+     * 可选：标签页选中状态记忆（跨重渲染保留）。
+     *
+     * 【为什么需要】面板每次点按都会整棵重渲染——写设置、生成码图、扫码结果都走这条路。
+     * 若每次都从第一页开始，用户在「样式」页调一个颜色就被弹回「生成」页，
+     * 调第二项又要手动点回样式页：设置类面板会变得没法用。
+     * 键是「标签路径」（各级 label 用 / 连接），所以一级/二级分类各自独立记住。
+     */
+    private val tabState: TabState? = null,
 ) {
+    /** 标签页选中态：key = 标签路径，value = 选中下标 */
+    class TabState {
+        private val map = HashMap<String, Int>()
+        fun get(path: String): Int = map[path] ?: 0
+        fun set(path: String, index: Int) { map[path] = index }
+    }
+
     private val cellHeightPx = dp(44)
     private val tabHeightPx = dp(40)
 
     /** 渲染整棵 UI 树；非法/空模型返回 null（调用方退化为空面板）。 */
     fun render(model: String): View? = runCatching {
         val node = JSONObject(model)
+        // 插件可声明「这次渲染该停在哪个页签」（根节点 activeTab = 页签名）。
+        //
+        // 【为什么不让插件调换页签顺序】插件把「结果页」挪到第一位当然也能让用户看到结果，
+        // 但页签顺序一变，tabState 里按路径记住的下标就指向了别的页：
+        // 用户点「样式」调颜色 → 面板重渲染后顺序又变 → 落在「识别」页。
+        // 顺序固定 + 显式声明要切到哪，两件事各自负责，不会互相踩。
+        tabState?.let { ts ->
+            val want = node.optString("activeTab", "")
+            val tabs = node.optJSONArray("tabs")
+            if (want.isNotEmpty() && tabs != null) {
+                for (i in 0 until tabs.length()) {
+                    if (tabs.optJSONObject(i)?.optString("label", "") == want) {
+                        ts.set("", i)
+                        break
+                    }
+                }
+            }
+        }
         val view = renderNode(node)
         // 顶层 grid/label 内容超高时包滚动（tabs 内部已处理，避免双重滚动）；
         // 这是宿主通用能力，任何插件超长列表都能滚。
@@ -125,6 +159,11 @@ class PluginPanelRenderer(
                 // 点按提交 IMAGE_COMMIT_PREFIX + 绝对路径（宿主窗口层分流到 commitImage）。
                 val imageName = cell.optString("image", "")
                 if (imageName.isNotEmpty()) {
+                    // 可选高度（dp）：默认 WRAP_CONTENT 用图片原尺寸——
+                    // 贴纸缩略图本来就小，但「生成的二维码」原图 512~1024px，
+                    // 直接铺会把整块键盘区顶掉，用户只看得到一个角落。
+                    // 给格子一个显式高度，图按 FIT_CENTER 缩进去，整张码仍在可见区域内。
+                    val fixH = cell.optInt("imageHeight", 0)
                     val iv = ImageView(ctx).apply {
                         scaleType = ImageView.ScaleType.FIT_CENTER
                         setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -161,14 +200,30 @@ class PluginPanelRenderer(
                                     // 而 GIF 的解码是系统内置能力，代价只是每格一个 AnimatedImageDrawable。
                                     setAnimatedGif(this, path)
                                 } else {
-                                    // 主线程同步解码小图（面板已限尺寸）；大图解码慢的话考虑后续换异步
-                                    val bmp = BitmapFactory.decodeFile(path.absolutePath)
-                                    if (bmp != null) setImageBitmap(bmp)
+                                    // 位图（png/jpg/webp）：后台采样解码。
+                                    //
+                                    // 【为什么必须挪到后台】这条路径曾经是主线程同步
+                                    // `BitmapFactory.decodeFile`。贴纸包一屏 93 张 webp、
+                                    // 每张 512×512，全部 addView 进 LinearLayout 后
+                                    // 逐张解码：既卡住主线程（面板打开肉眼可见地顿），
+                                    // 又按原尺寸各占 1MB 像素内存（93 张约 93MB，能 OOM）。
+                                    // 旁边的 .tgs / .gif 两支早就做了后台处理，唯独位图漏了。
+                                    //
+                                    // 【采样目标必须跟着格子尺寸走，不能写死】
+                                    // 这里有两类格子，显示尺寸差三倍以上：
+                                    //   贴纸格   → 无 imageHeight，约 56dp 见方
+                                    //   码图预览 → imageHeight 190/210dp，长边约 570/630px（3x 屏）
+                                    // 早先一律按 56dp 采样，于是 190dp 的预览格把 512px 压到
+                                    // 128px 再放大 4 倍显示——这就是「预览图变糊」的直接原因。
+                                    // 采样率低于显示尺寸就是不可逆的细节丢失。
+                                    loadImageThumbnail(this, path, if (fixH > 0) dp(fixH) else dp(56))
                                 }
                             }
                         }
                     }
-                    row.addView(iv, tp)
+                    row.addView(iv, if (fixH > 0) LinearLayout.LayoutParams(0, dp(fixH)).apply {
+                        weight = span.toFloat()
+                    } else tp)
                     continue
                 }
                 // v1.2 内联图片数据格子（实验性，AI 生图用）：
@@ -200,6 +255,49 @@ class PluginPanelRenderer(
                 }
                 val text = cell.optString("text", "")
                 val commitText = cell.optString("commit", text)
+                // v1.4 色块格子：{color:"#RRGGBB", text, commit}
+                //
+                // 【为什么需要】样式面板里「#C62828」这种格子，只把十六进制串写上去
+                // 等于让用户盲调——看不出是红还是紫，只能一个个点过去试。
+                // 把颜色本身画成小方块，点之前就知道会变成什么。
+                // 色值由插件给，宿主只解析；解析失败退化成纯文字格子（不画假色块）。
+                val colorHex = cell.optString("color", "")
+                val parsedColor = if (colorHex.isNotEmpty()) {
+                    runCatching { android.graphics.Color.parseColor(colorHex) }.getOrNull()
+                } else null
+                if (parsedColor != null) {
+                    val box = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER
+                        setPadding(dp(6), dp(4), dp(6), dp(4))
+                        // 行高与文字格子对齐（View.minimumHeight；minHeight 只有 TextView 有）
+                        minimumHeight = cellHeightPx
+                        setOnClickListener { commit(commitText) }
+                    }
+                    // 色块：圆角 + 细描边。纯色块在浅色/深色键盘上都可能和背景融在一起，
+                    // 描边用主题文字色的半透明版本，两套主题下都能看出边界。
+                    val chip = View(ctx).apply {
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                            cornerRadius = dp(5).toFloat()
+                            setColor(parsedColor)
+                            setStroke(
+                                dp(1),
+                                (theme.keyTextColor and 0x00FFFFFF) or 0x55000000,
+                            )
+                        }
+                    }
+                    box.addView(chip, LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                        marginEnd = dp(5)
+                    })
+                    box.addView(Emoji17TextView(ctx).apply {
+                        this.text = preview?.invoke(text) ?: text
+                        textSize = if (span > 1) 14f else 16f
+                        setTextColor(theme.keyTextColor)
+                    })
+                    row.addView(box, tp)
+                    continue
+                }
                 // 展示文本：有 preview 回调则预求值（如 {count}→12），让用户一眼看到真实句子
                 val displayText = preview?.invoke(text) ?: text
                 val tv = Emoji17TextView(ctx).apply {
@@ -211,11 +309,15 @@ class PluginPanelRenderer(
                         span > 1 -> 14f
                         else -> 22f
                     }
-                    gravity = if (span > 1 || cols == 1) {
-                        Gravity.START or Gravity.CENTER_VERTICAL
-                    } else {
-                        Gravity.CENTER
-                    }
+                    // 一律居中：与其他插件保持同一视觉风格。
+                    //
+                    // 早先跨列格子刻意靠左，理由是「长说明文字居中后每行长短不一，
+                    // 找不到起始位置」。但同一个面板里一半格子居中、一半靠左，
+                    // 切换页签时会明显觉得「换了套 UI」——尤其 barcode/wanxiang 这种
+                    // 多页签插件，外观页渲染一个样、说明页渲染另一个样。
+                    // 跨列的说明文字通常独占一整行，居中时每行各自居中、左右对称，
+                    // 视觉上并不会散；而风格统一带来的收益大于对齐方式的细微得失。
+                    gravity = Gravity.CENTER
                     setPadding(dp(6), dp(4), dp(6), dp(4))
                     setTextColor(theme.keyTextColor)
                     // 行高保底：单行格子与旧行为一致（44dp），两行文本自动撑开
@@ -239,8 +341,11 @@ class PluginPanelRenderer(
         return root
     }
 
-    private fun renderTabs(node: JSONObject, embedBody: Boolean = false): View {
+    private fun renderTabs(node: JSONObject, embedBody: Boolean = false, path: String = ""): View {
         val tabs = node.optJSONArray("tabs") ?: JSONArray()
+        // 本层的选中下标：有记忆就沿用（跨重渲染），没有则默认第一页
+        val initial = tabState?.get(path) ?: 0
+        val sel = if (tabs.length() > 0) initial.coerceIn(0, tabs.length() - 1) else 0
         val outer = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(theme.keyboardColor)
@@ -263,11 +368,23 @@ class PluginPanelRenderer(
         bodyScroll?.addView(bodyContainer)
         val bodies = mutableListOf<View>()
         val tabViews = mutableListOf<TextView>()
+        // 只有一个页签时不做「选中态」着色。
+        //
+        // 【为什么要区分】高亮的意义是「在多页里指出当前在哪一页」——
+        // 只有一页时没有任何可对比的对象，那块激活色背景反而像是把标题
+        // 误标成了按钮。万象助手的二级页（开关列表、数据分组、数据条目）
+        // 全是「单页签 + 一个标题」的结构，标题被刷成高亮色看着就是错的。
+        // 所以单页签保留标题文字，但用普通文本色、普通底色。
+        val singleTab = tabs.length() == 1
         for (i in 0 until tabs.length()) {
             val t = tabs.getJSONObject(i)
             val label = t.optString("label", "")
-            val body = renderBody(t.optJSONObject("body") ?: JSONObject())
-            body.visibility = if (i == 0) View.VISIBLE else View.GONE
+            // 子级标签的记忆键：父路径 + 本级 label。用 label 而不是下标，
+            // 因为插件重渲染时页签数量/顺序可能变化（结果页会换顺序），
+            // 用下标会「点样式却停在生成」。
+            val childPath = if (path.isEmpty()) label else "$path/$label"
+            val body = renderBody(t.optJSONObject("body") ?: JSONObject(), childPath)
+            body.visibility = if (i == sel) View.VISIBLE else View.GONE
             bodies.add(body)
             bodyContainer.addView(body, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -281,18 +398,24 @@ class PluginPanelRenderer(
                 setOnClickListener {
                     bodies.forEachIndexed { j, b -> b.visibility = if (j == idx) View.VISIBLE else View.GONE }
                     // 当前 tab 高亮（激活色背景 + 主色文字），其余回退；一眼看出所在分区
-                    tabViews.forEachIndexed { j, tv ->
-                        if (j == idx) {
-                            tv.setTextColor(theme.genericActiveForegroundColor)
-                            tv.setBackgroundColor(theme.genericActiveBackgroundColor)
-                        } else {
-                            tv.setTextColor(theme.keyTextColor)
-                            tv.setBackgroundColor(theme.keyboardColor)
+                    // 单页签不高亮：没有别的页可作对比，高亮只会让人以为标题是个按钮
+                    if (!singleTab) {
+                        tabViews.forEachIndexed { j, tv ->
+                            if (j == idx) {
+                                tv.setTextColor(theme.genericActiveForegroundColor)
+                                tv.setBackgroundColor(theme.genericActiveBackgroundColor)
+                            } else {
+                                tv.setTextColor(theme.keyTextColor)
+                                tv.setBackgroundColor(theme.keyboardColor)
+                            }
                         }
                     }
+                    // 记住这次选择：下一次整树重渲染（写设置/生成/扫码）还停在这一页
+                    tabState?.set(path, idx)
                 }
-                // 初始：第一个 tab 高亮
-                if (i == 0) {
+                // 初始高亮：按记忆选中项，而不是写死第一个。
+                // 单页签不参与高亮（见 singleTab 的说明）。
+                if (i == sel && !singleTab) {
                     setTextColor(theme.genericActiveForegroundColor)
                     setBackgroundColor(theme.genericActiveBackgroundColor)
                 } else {
@@ -323,10 +446,10 @@ class PluginPanelRenderer(
     }
 
     /** tabs 的 body 支持 label/grid 顶层；嵌套 tabs（二级分类）也支持，避免过深时仍可展开。 */
-    private fun renderBody(node: JSONObject): View {
+    private fun renderBody(node: JSONObject, path: String = ""): View {
         return when (node.optString("type", "label")) {
             "grid" -> renderGrid(node)
-            "tabs" -> renderTabs(node, embedBody = true)
+            "tabs" -> renderTabs(node, embedBody = true, path = path)
             else -> renderLabel(node)
         }
     }
@@ -356,6 +479,69 @@ class PluginPanelRenderer(
         iv.tag = token
         Thread {
             val bmp = runCatching { decodeTgsFirstFrame(file) }.getOrNull() ?: return@Thread
+            iv.post {
+                if (iv.tag === token) iv.setImageBitmap(bmp)
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 位图缩略图：后台采样解码 + 主线程回填。
+     *
+     * 【为什么不直接 decodeFile】调用点在 renderGrid 里，而整个渲染跑在
+     * Dispatchers.Main.immediate 上——同步解码就是拿主线程去等 IO + 解码。
+     * 贴纸包 93 张 512×512 webp 时，这个代价从「略顿」直接变成「打开面板要等」。
+     *
+     * 【targetPx 从哪来、为什么不能写死】它是这个格子**实际会被画成多大**（像素）。
+     * 调用方按格子形态给：无 imageHeight 的贴纸格约 56dp，带 imageHeight 的
+     * 码图预览是 190/210dp。早先这里写死 56dp，结果 190dp 的预览格把 512px
+     * 的码图采样成 128px 再放大 4 倍显示——「预览图变糊」就是这么来的。
+     * 采样低于显示尺寸是不可逆的细节丢失，所以宁可多留像素也不肯欠。
+     *
+     * 【为什么必须采样】原尺寸 512×512 = 1MB/张，93 张 ≈ 93MB 常驻。
+     * 贴纸格子只有 56dp 见方，用原图是纯粹的浪费，且低端机必 OOM。
+     * inSampleSize 取 2 的幂（BitmapFactory 只认这个）。
+     *
+     * 【为什么先把尺寸读出来再算采样率】inJustDecodeBounds 只读文件头、
+     * 不分配像素内存，是拿到原始宽高最便宜的方式。
+     *
+     * 【token 是干什么的】面板每次点按都整棵重渲染，ImageView 是新建实例，
+     * 旧的后台任务可能比新的晚完成。回填前比一次 tag，防止旧图盖到新格子上——
+     * 与 [loadTgsThumbnail] 同一套做法，那边踩过一次。
+     */
+    private fun loadImageThumbnail(iv: ImageView, file: java.io.File, targetPx: Int) {
+        val token = Any()
+        iv.tag = token
+        Thread {
+            val bmp = runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                // 采样率只降不升：inSampleSize 是「除以几」，1 就是原图。
+                // 目标是「解码后仍不小于显示尺寸」——宁可多留一点像素，
+                // 也不能解码得比显示更小（那才是不可逆的模糊）。
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= targetPx &&
+                    bounds.outHeight / (sample * 2) >= targetPx
+                ) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeFile(
+                    file.absolutePath,
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        // 【什么时候必须 ARGB_8888】RGB_565 每像素 2 字节、省一半内存，
+                        // 对贴纸那种扁平色块图看不出差别。但二维码预览常带渐变，
+                        // 565 每通道只有 5~6 位，渐变色阶会出可见断层。
+                        // 所以按「是不是大图」分流：大图（预览、生成结果）走 8888 保画质，
+                        // 小图（贴纸格）继续 565 省内存——这类格子一屏可能有近百个。
+                        inPreferredConfig = if (targetPx >= dp(96)) {
+                            android.graphics.Bitmap.Config.ARGB_8888
+                        } else {
+                            android.graphics.Bitmap.Config.RGB_565
+                        }
+                    },
+                )
+            }.getOrNull() ?: return@Thread
             iv.post {
                 if (iv.tag === token) iv.setImageBitmap(bmp)
             }

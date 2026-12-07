@@ -80,24 +80,96 @@ class PluginPanelWindow(
      */
     private var renderJob: kotlinx.coroutines.Job? = null
 
+    /**
+     * 标签页选中记忆：整个面板窗口生命周期内有效（跨重渲染）。
+     *
+     * 面板每次点按都会整棵重渲染（写设置、生成码图、扫码结果都走这条路）。
+     * 没有这份记忆，用户在「样式」页调一个颜色就会被弹回第一页，
+     * 调第二项又要再点回样式页——设置类面板根本没法用。
+     * 键是标签路径（各级 label 用 / 连接），所以一级/三级分类各自独立。
+     */
+    private val panelTabState = PluginPanelRenderer.TabState()
+
     override val showTitle = false
     override val title: String = ""
     override fun enterAnimation(lastWindow: InputWindow): Transition? = null
     override fun exitAnimation(nextWindow: InputWindow): Transition? = null
 
     override fun onCreateView(): android.view.View {
-        // 先渲染「搜索中…」占位，词典搜索/脚本渲染在后台线程完成
-        val container = FrameLayout(context)
-        container.addView(TextView(context).apply {
-            text = "加载中…"
-            setTextColor(theme.keyTextColor)
-            gravity = android.view.Gravity.CENTER
-        })
-        loadPanelAsync(container)
+        // 先渲染加载占位，词典搜索/脚本渲染在后台线程完成。
+        //
+        // 【为什么要设背景】面板模型的形态是「一整棵界面树的一次性返回值」：
+        // 页签、网格、每格文字全在 renderPanel 返回的那个字符串里，宿主一次性
+        // 建好再挂上来。在它返回之前容器里没有内容——不设背景就是一层透明
+        // FrameLayout 盖在键盘区域上，浅色主题下露出的就是一片白（用户说的白屏）。
+        // 铺上键盘底色，用户看到的才是「面板正在加载」而不是「输入法坏了」，
+        // 窗口切换时的视觉连续性也更好。
+        val container = FrameLayout(context).apply {
+            setBackgroundColor(theme.keyboardColor)
+        }
+        // 加载占位延迟挂载：先排一个「过一会儿再显示」的任务，渲染若先完成就取消。
+        //
+        // 【为什么不能无条件 addView】面板模型是一整棵树的一次性返回值，宿主拿到
+        // 才能建 View——所以只要它没到，容器里就是空的，必须铺一层占位。但这里有个
+        // 量级问题：**大多数面板根本不需要等**。艺术字这类纯文本面板，脚本 renderPanel
+        // 只有几十毫秒，可无条件挂占位的结果是「每一帧都先闪一下『正在准备面板…』
+        // 再消失」——用户看到的是一次毫无信息量的闪烁，甚至会以为面板出了毛病。
+        //
+        // 真正的慢只出现在两类情况：首次打开带 rimeLua 的插件（扫词典、建 SQLite）、
+        // 贴纸包一屏几十张图。那两种情况都远超这个阈值，占位会如期出现。
+        //
+        // 【为什么用 120ms 而不是 0/16ms】主线程排队 + 布局 + 首帧合成本身就有
+        // 一两帧的耗时，阈值太短等于没延迟（照样闪）。120ms 大约是人开始察觉
+        // 「卡了一下」的下限，低于它的等待直接省掉占位反而更自然。
+        val loading = loadingView()
+        val showLoading = Runnable {
+            if (container.childCount == 0) {
+                container.addView(loading, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                ))
+            }
+        }
+        container.postDelayed(showLoading, LOADING_PLACEHOLDER_DELAY_MS)
+        loadPanelAsync(container) {
+            // 模型已到，占位不再需要（可能还没显示，也可能正显示着——统一摘掉）
+            container.removeCallbacks(showLoading)
+        }
         return container
     }
 
-    private fun loadPanelAsync(container: FrameLayout) {
+    /**
+     * 加载占位：说明「在等什么」。
+     *
+     * 【为什么不能只写「加载中」】首次打开一个带 rimeLua 的插件（万象助手），
+     * 宿主要先按 manifest 把万象的 tips_show.txt 扫成四份词典（车牌那条还要
+     * 逐行判方向），再建 SQLite 缓存、再起 QuickJS 引擎——数据量大时这段
+     * 在低端机上可能持续一两秒。只写「加载中…」的话，用户无法判断是
+     * 真在干活还是卡死了，常见反应是反复关开面板，反而每次都重新排一次队。
+     *
+     * 正常情况下宿主在安装/扫描阶段就预热完了（[PluginHost.prewarmPanel]），
+     * 这一段几乎一闪而过；能看到它，说明确实是首次，那就把原因说清楚。
+     */
+    private fun loadingView(): android.view.View = android.widget.LinearLayout(context).apply {
+        orientation = android.widget.LinearLayout.VERTICAL
+        gravity = android.view.Gravity.CENTER
+        addView(TextView(context).apply {
+            text = "正在准备面板…"
+            setTextColor(theme.keyTextColor)
+            gravity = android.view.Gravity.CENTER
+        })
+        addView(TextView(context).apply {
+            text = "首次打开要同步插件数据，稍等一下"
+            setTextColor(theme.keyTextColor.let {
+                android.graphics.Color.argb(140, android.graphics.Color.red(it),
+                    android.graphics.Color.green(it), android.graphics.Color.blue(it))
+            })
+            gravity = android.view.Gravity.CENTER
+            textSize = 12f
+        })
+    }
+
+    private fun loadPanelAsync(container: FrameLayout, onModel: () -> Unit = {}) {
         // 词典类面板：用当前输入框全文作为查询词（主线程只读一次输入框，很快）
         val query = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
         scope.launch {
@@ -105,6 +177,7 @@ class PluginPanelWindow(
             val model = withContext(Dispatchers.Default) {
                 PluginHost.panelModelOf(pluginId, query)
             }
+            onModel()
             renderModelInto(container, model)
         }
     }
@@ -225,6 +298,19 @@ class PluginPanelWindow(
                             }
                             return@PluginPanelRenderer
                         }
+                        // 原样上屏通道：RAW 前缀之后的全部字符**不做占位符求值**直接提交。
+                        // 为什么需要：普通点按内容会先过 PluginPanelEvaluator，
+                        // 把 {editor}/{count}/{time}/{rand}/{caret} 当成模板替换掉。
+                        // 二维码/条码的内容是「别人写好的数据」，可能是 JSON 模板、
+                        // 也可能是含 {count} 的文档片段——被求值就成了另一段文本，
+                        // 而这种错误不会报错、只会悄悄上屏错内容。
+                        if (raw.startsWith(RAW_PREFIX)) {
+                            commonKeyActionListener.listener.onKeyAction(
+                                KeyAction.CommitAction(raw.removePrefix(RAW_PREFIX)),
+                                KeyActionListener.Source.Keyboard
+                            )
+                            return@PluginPanelRenderer
+                        }
                         // ACTION 通道：JSON 参数回喂插件重渲染（AI 功能点按入口）
                         if (raw.startsWith(ACTION_PREFIX)) {
                             val params = raw.removePrefix(ACTION_PREFIX)
@@ -247,6 +333,35 @@ class PluginPanelWindow(
                         // 写入后以「无 action」重渲染，让插件能立刻读到最新数据。
                         if (raw.startsWith(STORE_PREFIX)) {
                             applyStore(raw.removePrefix(STORE_PREFIX), container)
+                            return@PluginPanelRenderer
+                        }
+                        // Rime Lua 数据 → 插件词典通道：LUADICT 前缀 + JSON
+                        // {"from":"data/tips_show.txt","prefix":"车牌：","out":"dict_car.txt",
+                        //  "reverse":true,"merge":true}
+                        // 读 Rime 的 lua/ 子树（白名单限定），转成 dict_*.txt 落进插件目录，
+                        // 之后由宿主现成的 searchDict 引擎（精确/前缀/子串/释义反查）服务，
+                        // 插件不再自己解析、不再自己建索引。
+                        if (raw.startsWith(LUADICT_PREFIX)) {
+                            applyLuaDict(raw.removePrefix(LUADICT_PREFIX), container)
+                            return@PluginPanelRenderer
+                        }
+                        // 引擎 action 通道：ACT 前缀 + 整数 id（JSON {"id":N}）
+                        // 用于激活 fcitx 已注册的状态条 action —— 万象 switches（表情/简繁/
+                        // 注释三态/字符集/提示/简码）全部由 updateActionsForSchema 注册成 Action，
+                        // 插件从 ctx.actions 拿到 id 后经此通道点一下即可，宿主不解释语义。
+                        // 三态开关（注释）点的是子菜单项的 id，同样走这里。
+                        if (raw.startsWith(ACT_PREFIX)) {
+                            applyAction(raw.removePrefix(ACT_PREFIX), container)
+                            return@PluginPanelRenderer
+                        }
+                        // 码制通道（生成/识别）：见 applyCode
+                        if (raw.startsWith(CODE_PREFIX)) {
+                            applyCode(raw.removePrefix(CODE_PREFIX), container)
+                            return@PluginPanelRenderer
+                        }
+                        // 素材导入通道：拉起系统选择器，选中后落进插件目录并把文件名写回设置项
+                        if (raw.startsWith(ASSET_PREFIX)) {
+                            launchAssetImport(raw.removePrefix(ASSET_PREFIX))
                             return@PluginPanelRenderer
                         }
                         // 图片导入通道（实验性）：拉起系统选择器，选中后存进剪贴板库
@@ -416,6 +531,7 @@ class PluginPanelWindow(
                         PluginPanelEvaluator.evaluate(raw)
                     },
                     pluginDir = pluginDir,
+                    tabState = panelTabState,
                 )
                 renderer.render(model)
                     ?: TextView(context).apply {
@@ -593,6 +709,356 @@ class PluginPanelWindow(
     }
 
     /**
+     * 引擎 action 激活通道：插件点「表情/简繁/注释/字符集」等开关时走这里。
+     *
+     * JSON 参数：{"id": 12}  —— fcitx 分配给该 Action 的 id（来自 ctx.actions）。
+     *
+     * 【为什么要通道】Action 只在 fcitx 进程内有效，插件沙箱拿不到对象，
+     * 只能把 id 交回来，由宿主在 fcitx 线程上调 activateAction(id)。
+     * 激活后 fcitx 会自己刷新状态并推新的 statusArea，
+     * 这里随后以「无 action」重渲染，插件读到的 ctx.actions 就是最新状态。
+     *
+     * 【安全】只接受整数 id，且只走 FcitxAPI.activateAction；
+     * 不存在的 id 由 fcitx 侧静默忽略（lookupActionById 返回空即 return），
+     * 插件无法借这个通道做 id 之外的任何事。
+     */
+    private fun applyAction(jsonParams: String, container: FrameLayout) {
+        val id = runCatching {
+            org.json.JSONObject(jsonParams).optInt("id", -1)
+        }.getOrDefault(-1)
+        if (id < 0) return
+        val conn = org.fcitx.fcitx5.android.daemon.FcitxDaemon.getFirstConnectionOrNull()
+            ?: return
+        // 激活要落在 fcitx 线程（runImmediately 内部用引擎自己的 coroutineContext）
+        runCatching { conn.runImmediately { activateAction(id) } }
+        // 让 fcitx 把新状态推回（statusArea 更新是异步的），稍等再重渲染
+        scope.launch {
+            kotlinx.coroutines.delay(80)
+            container.removeAllViews()
+            container.addView(TextView(context).apply {
+                text = "加载中…"
+                setTextColor(theme.keyTextColor)
+                gravity = android.view.Gravity.CENTER
+            })
+            loadPanelAsync(container)
+        }
+    }
+
+    /**
+     * Rime Lua 数据 → 插件词典通道：任意插件经 LUADICT_PREFIX + JSON 调用。
+     *
+     * JSON 参数：
+     *   from     lua/ 下的相对路径，如 "data/tips_show.txt"（必填）
+     *   prefix   只取以此开头的行，如 "车牌："（可选，空=全收）
+     *   out      输出文件名，必须 dict*.txt（可选，默认 dict_lua.txt）
+     *   reverse  true=右键当「词」、false=左键当「词」（默认 true）
+     *   merge    true=同词多释义合并成 "a / b"（默认 true）
+     *   autoOrient  逐行按内容判断哪侧是「码」（默认 false）。
+     *           万象 tips_show.txt 的方向并不统一：同是车牌，386 行写成
+     *           「城市<TAB>码」、364 行写成「码<TAB>城市」，固定 reverse
+     *           会把近一半写反，症状是「点赣B 上屏的还是赣B」。
+     *           开了它就逐行用 looksLikeCode 判，两种方向都能正确落成码→名。
+     *
+     * 【为什么这一步必须在宿主做】插件跑在 QuickJS 沙箱里，没有文件系统 API，
+     * 读不到 Rime 的 lua/data/ 目录下的 txt；而宿主侧本来就有完整的词典引擎
+     * （dict_*.txt → SQLite → 精确/前缀/子串/释义反查 → ctx.results）。
+     * 所以这里只做「搬运+改写格式」，转换完就把活交给现成引擎，
+     * 插件之后只调 searchDict 的入口，不再自己解析、不占 JS 内存。
+     *
+     * 写完立刻 invalidateDict：让下一次查询从新文件重建 dict.db。
+     * 转换结果回喂 ctx.luaDict，插件据此显示「已导入 N 条」。
+     */
+    private fun applyLuaDict(jsonParams: String, container: FrameLayout) {
+        val parsed = runCatching {
+            val o = org.json.JSONObject(jsonParams)
+            val from = o.optString("from", "").trim()
+            if (from.isEmpty()) return@runCatching null
+            Triple(
+                from,
+                o.optString("prefix", ""),
+                o.optString("out", "dict_lua.txt").ifEmpty { "dict_lua.txt" },
+            ) to Triple(
+                o.optBoolean("reverse", true),
+                o.optBoolean("merge", true),
+                o.optBoolean("autoOrient", false),
+            )
+        }.getOrNull()
+        if (parsed == null) {
+            Toast.makeText(context, R.string.plugin_file_missing, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (base, flags) = parsed
+        val (from, prefix, out) = base
+        val (reverse, merge, autoOrient) = flags
+        // 目录行前缀：转换时顺带写「有哪些分组」的索引行，
+        // 面板才能画出「先选省、再选号段」的两级页（插件无权遍历词典）。
+        val catalog = runCatching {
+            org.json.JSONObject(jsonParams).optString("catalog", "")
+        }.getOrDefault("")
+        // 转换含 192KB 文件读取 + 全文解析，别放主线程
+        container.removeAllViews()
+        container.addView(TextView(context).apply {
+            text = "导入中…"
+            setTextColor(theme.keyTextColor)
+            gravity = android.view.Gravity.CENTER
+        })
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                org.fcitx.fcitx5.android.plugin.RimeLuaDict.convert(
+                    pluginId = pluginId,
+                    from = from,
+                    prefix = prefix,
+                    out = out,
+                    reverse = reverse,
+                    merge = merge,
+                    autoOrient = autoOrient,
+                    catalog = catalog,
+                )
+            }
+            if (res.ok) {
+                // 必须显式失效：rename 覆盖时 mtime 可能与旧 dict.db 同毫秒，
+                // ScriptPlugin 的 mtime 判定不可靠，关库才能保证重建。
+                withContext(Dispatchers.IO) {
+                    org.fcitx.fcitx5.android.plugin.RimeLuaDict.invalidateDict(pluginId)
+                }
+            }
+            // 回喂插件重渲染：ctx.action.luaDict = {ok,out,lines,error}
+            val ctxJson = org.json.JSONObject()
+                .put("action", org.json.JSONObject().put("luaDict", org.json.JSONObject()
+                    .put("ok", res.ok)
+                    .put("from", from)
+                    .put("out", res.outName)
+                    .put("lines", res.lines)
+                    .put("skipped", res.skipped)
+                    .put("error", res.error)))
+                .toString()
+            // 与 applyCode 同理：重渲染必须带输入框全文，否则插件拿到的 query 变成空，
+            // 首屏会从「按当前输入渲染」退化成「按空输入渲染」。
+            val query = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
+            val model = withContext(Dispatchers.Default) {
+                PluginHost.panelModelOf(pluginId, query, ctxJson)
+            }
+            renderModelInto(container, model)
+        }
+    }
+    /**
+     * 码制通道：生成码图 / 识别图片里的码。见 [CODE_PREFIX]。
+     *
+     * 参数（JSON）：
+     *   op      "encode" | "decode"
+     *   —— encode ——
+     *   text    要编码的内容（必填）
+     *   format  码制 id（默认 qrcode；清单见 ctx.formats）
+     *   size    长边像素（可选，0=按内容长度自适应）
+     *   margin  静区模块数（可选，-1=默认 2）
+     *   ec      纠错等级 L/M/Q/H（仅二维码，可选）
+     *   —— 样式（全部可选；一个都不给就是传统黑白方块）——
+     *   fg      前景/模块色 "#RRGGBB"（默认黑）
+     *   bg      背景色（默认白；深底浅码要把 fg 设浅、bg 设深）
+     *   fg2     前景渐变第二色；bg2 背景渐变第二色
+     *   gradient  none（默认）/ linear / radial
+     *   angle   线性渐变角度，0=左→右，90=上→下
+     *   shape   模块形状 square / rounded / extra-rounded / dot / classy / classy-rounded
+     *   eyeFrame / eyeBall  定位角外框、内点造型
+     *   eyeColor 定位角颜色（可选，默认同前景）
+     *   logo    插件目录里的图片文件名（可选，自动留白）
+     *   logoScale logo 边长百分比 10~30（默认 22）
+     *   logoMargin logo 留白百分比（默认 8）
+     *   —— decode ——
+     *   source  "clipboard"（剪贴板最新图，默认）| "file"（插件目录里的图）
+     *   file    source=file 时的文件名
+     *
+     * 结果统一回喂 ctx.action.code，插件据此重渲染：
+     *   encode → {ok,file,format,bytes,error}
+     *   decode → {ok,items:[{text,format,x,y}],error}
+     */
+    private fun applyCode(jsonParams: String, container: FrameLayout) {
+        val o = runCatching { org.json.JSONObject(jsonParams) }.getOrNull() ?: return
+        val op = o.optString("op", "")
+        // save：把「改设置」和「画图」合成一次点按。
+        //
+        // 【为什么需要】样式页调一个选项要同时做两件事：记住这个选择、并按新外观重画预览。
+        // 而一次点按只有一个 commit 字符串，只能走一条通道——
+        // 走 SETTINGS 就画不了新预览（用户看到旧图），走 CODE 就存不下选择（下次进来还原）。
+        // 所以让 CODE 指令自带 save：这里先按白名单写设置，下面再用新值画图。
+        // 白名单规则与 SETTINGS 通道完全一致：只接受本插件 manifest 声明过的键。
+        val save = o.optJSONObject("save")
+        if (save != null) {
+            val allowed = PluginHost.settingKeysOf(pluginId)
+            val it2 = save.keys()
+            while (it2.hasNext()) {
+                val k = it2.next()
+                if (k in allowed) PluginHost.setSetting(pluginId, k, save.optString(k, ""))
+            }
+        }
+        // 生成/识别都是 CPU 密集（大图建 RGB 数组、矩阵运算），别放主线程
+        container.removeAllViews()
+        container.addView(TextView(context).apply {
+            text = if (op == "decode") "识别中…" else "生成中…"
+            setTextColor(theme.keyTextColor)
+            gravity = android.view.Gravity.CENTER
+        })
+        scope.launch {
+            val payload = withContext(Dispatchers.IO) {
+                when (op) {
+                    "encode" -> {
+                        val text = o.optString("text", "")
+                        // 样式（外观自定义）：全部可选，缺省即传统黑白方块。
+                        // 注意 logo 是插件目录里的文件名——插件自己放进来的
+                        // 贴纸/头像，宿主只按名字读，不接受路径。
+                        val st = org.json.JSONObject()
+                            .put("fg", o.optString("fg", ""))
+                            .put("bg", o.optString("bg", ""))
+                            .put("fg2", o.optString("fg2", ""))
+                            .put("bg2", o.optString("bg2", ""))
+                            .put("gradient", o.optString("gradient", "none"))
+                            .put("angle", o.optInt("angle", 0))
+                            .put("shape", o.optString("shape", "square"))
+                            .put("eyeFrame", o.optString("eyeFrame", "square"))
+                            .put("eyeBall", o.optString("eyeBall", "square"))
+                            .put("eyeColor", o.optString("eyeColor", ""))
+                            // 定位角白环不透明度（40~100）。宿主自己再做一次区间收口，
+                            // 插件传非法值也不会画出一张扫不动的码。
+                            .put("eyeRingAlpha", o.optInt("eyeRingAlpha", 100))
+                            .put("logo", o.optString("logo", ""))
+                            .put("logoScale", o.optInt("logoScale", 22))
+                            .put("logoMargin", o.optInt("logoMargin", 8))
+                            // ↓ 这几个键必须在这里重新落一份。
+                            //
+                            // 【为什么以前印不出来 / 背景图不生效】下面的 Style(...) 是从 st 里
+                            // 读值的，而 st 是这里**新建**的 JSONObject——不是传入的 o。漏掉的键
+                            // 就恒为缺省值：caption 永远是空串（所以一个字都不印）、bgImage 永远
+                            // 是空串（所以半色调背景一直没画出来）。插件明明发了，宿主自己丢了。
+                            //
+                            // 【为什么合并成一个 st 而不是两处各读一次】st 还会原样回传给插件
+                            // （见下方 .put("style", st)），插件靠它保存「本次实际用了什么样式」。
+                            // 两处各读一次必然出现「画的时候用了、回传的时候丢了」的不一致。
+                            .put("bgImage", o.optString("bgImage", ""))
+                            .put("bgStrength", o.optInt("bgStrength", 0))
+                            .put("caption", o.optString("caption", ""))
+                            .put("captionSize", o.optString("captionSize", "中"))
+                        val r = org.fcitx.fcitx5.android.plugin.CodeMaker.encode(
+                            pluginId = pluginId,
+                            text = text,
+                            formatId = o.optString("format", "qrcode"),
+                            size = o.optInt("size", 0),
+                            margin = o.optInt("margin", -1),
+                            ec = o.optString("ec", ""),
+                            style = org.fcitx.fcitx5.android.plugin.CodeMaker.Style(
+                                fg = st.optString("fg", ""),
+                                bg = st.optString("bg", ""),
+                                fg2 = st.optString("fg2", ""),
+                                bg2 = st.optString("bg2", ""),
+                                gradient = st.optString("gradient", "none"),
+                                angle = st.optInt("angle", 0),
+                                shape = st.optString("shape", "square"),
+                                eyeFrame = st.optString("eyeFrame", "square"),
+                                eyeBall = st.optString("eyeBall", "square"),
+                                eyeColor = st.optString("eyeColor", ""),
+                                eyeRingAlpha = st.optInt("eyeRingAlpha", 100),
+                                logo = st.optString("logo", ""),
+                                logoScale = st.optInt("logoScale", 22),
+                                logoMargin = st.optInt("logoMargin", 8),
+                                // 背景图（半色调）：插件给的是插件目录里的文件名，
+                                // 宿主自己拼目录，不接外部路径——与 logo 同一套约束。
+                                bgImage = st.optString("bgImage", ""),
+                                bgStrength = st.optInt("bgStrength", 0),
+                                // 码下文字：插件给的已是最终要印的字符串（含自己的
+                                // 截断策略）。宿主只排版，放不下就整条不画。
+                                caption = st.optString("caption", ""),
+                                captionSize = st.optString("captionSize", "中"),
+                            ),
+                        )
+                        org.json.JSONObject()
+                            .put("op", "encode")
+                            .put("ok", r.ok)
+                            .put("file", r.fileName)
+                            .put("format", r.format)
+                            .put("bytes", r.bytes)
+                            .put("error", r.error)
+                            // 非致命警告：图生成了，但自检解码没读回原内容。
+                            // 走独立字段而不是塞进 error——插件据此提示「调高强度」，
+                            // 而不是报「生成失败」（图其实已经在结果页上了）。
+                            .put("warning", r.warning)
+                            // 回传原文与样式：结果页要支持「换个码制重画 / 换套配色重画」，
+                            // 插件不必回读输入框（用户此时可能已经切换了 App），
+                            // 也让「预览样式」和「落盘样式」的事实都在插件手上。
+                            .put("text", text)
+                            .put("size", o.optInt("size", 0))
+                            .put("margin", o.optInt("margin", -1))
+                            .put("ec", o.optString("ec", ""))
+                            // preview=true：这是「样式页的预览」而不是「正式生成」。
+                            // 插件据此决定回哪一页——预览要留在样式页看效果，
+                            // 正式生成才跳去结果页。宿主不解释语义，只负责原样回传。
+                            .put("preview", o.optBoolean("preview", false))
+                            .put("style", st)
+                    }
+                    "decode" -> {
+                        val src = o.optString("source", "clipboard")
+                        val res = if (src == "file") {
+                            org.fcitx.fcitx5.android.plugin.CodeMaker.decode(
+                                pluginId, o.optString("file", ""),
+                            )
+                        } else {
+                            // 剪贴板最新一张图：与识图面板同源（ClipboardManager 图片库），
+                            // 但这里只需要文件路径，不走 base64 编码（省一次压缩）。
+                            val path = runCatching {
+                                val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+                                kotlinx.coroutines.runBlocking { mgr.getAllByTimeDesc() }
+                                    .firstOrNull { !it.sensitive && it.type.startsWith("image/") && !it.imagePath.isNullOrBlank() }
+                                    ?.imagePath
+                            }.getOrNull()
+                            if (path == null) {
+                                org.fcitx.fcitx5.android.plugin.CodeMaker.DecodeResult(
+                                    false, error = "剪贴板里没有图片",
+                                )
+                            } else {
+                                val f = java.io.File(path)
+                                if (!f.isFile) {
+                                    org.fcitx.fcitx5.android.plugin.CodeMaker.DecodeResult(
+                                        false, error = "剪贴板图片已失效",
+                                    )
+                                } else {
+                                    org.fcitx.fcitx5.android.plugin.CodeMaker.decodeFile(f)
+                                }
+                            }
+                        }
+                        val items = org.json.JSONArray()
+                        for (it2 in res.items) {
+                            items.put(org.json.JSONObject()
+                                .put("text", it2.text)
+                                .put("format", it2.format)
+                                .put("x", it2.x.toDouble())
+                                .put("y", it2.y.toDouble()))
+                        }
+                        org.json.JSONObject()
+                            .put("op", "decode")
+                            .put("ok", res.ok)
+                            .put("items", items)
+                            .put("error", res.error)
+                    }
+                    else -> org.json.JSONObject().put("op", op).put("ok", false).put("error", "unknown op")
+                }
+            }
+            val ctxJson = org.json.JSONObject()
+                .put("action", org.json.JSONObject().put("code", payload))
+                .toString()
+            // 重渲染必须带上输入框全文。
+            //
+            // 【为什么不能传 null】这是「点一下外观选项 → 重画预览」的必经之路。
+            // 传 null 时插件拿不到 query，只能回落到剪贴板或「示例串」，
+            // 于是用户明明在输入框里打了内容，调个颜色却发现预览变成了别的文字——
+            // 看起来像「预览文字优先级乱了」，实际是宿主把 query 丢了。
+            // 与 loadPanelAsync 保持同一来源：输入框全文。
+            val query = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
+            val model = withContext(Dispatchers.Default) {
+                PluginHost.panelModelOf(pluginId, query, ctxJson)
+            }
+            renderModelInto(container, model)
+        }
+    }
+
+    /**
      * 通用插件存储通道：任意插件经 STORE_PREFIX + JSON 调用。
      *
      * JSON 参数：{"op":"push"|"clear", "item"?:{...}, "limit"?:N}
@@ -746,12 +1212,92 @@ class PluginPanelWindow(
             Toast.makeText(context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT).show()
         }
     }
+
+    /**
+     * 【素材导入】选一张图 → 落进插件目录 → 把文件名写回本插件的一批设置项。
+     *
+     * 面板自己不能弹选择器（IME 没有 ActivityResult），所以和 [launchImageImport]
+     * 一样借道 MainActivity。区别在于回程要带回「写到哪些设置键」：
+     * 走 Intent extra [EXTRA_ASSET_KEYS]，MainActivity 收图后调
+     * [PluginHost.importAsset] 落盘 + 写设置，面板重开即读到新值。
+     *
+     * 参数（JSON）：
+     *   key   主设置键（决定默认文件名）；必须在本插件 manifest 声明过
+     *   also  附加键数组（可选）：同一文件名要一并写进去的其它键。
+     *         插件有「存档位」机制时，导入图需同时写进直连键与当前槽位键。
+     *
+     * 白名单在这里先校验一次：非法 key 直接吞掉，不去打扰用户。
+     * MainActivity 侧还会再校验一次（它拿到的是跨进程边界的字符串）。
+     */
+    private fun launchAssetImport(params: String) {
+        val o = runCatching { org.json.JSONObject(params) }.getOrNull() ?: return
+        val key = o.optString("key", "")
+        if (key.isEmpty()) return
+        val allowed = PluginHost.settingKeysOf(pluginId)
+        val keys = buildList {
+            add(key)
+            o.optJSONArray("also")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i, "").takeIf { it.isNotEmpty() && it != key }?.let { add(it) }
+                }
+            }
+        }
+        // 只接受本插件 manifest 声明过的设置键——否则任何插件都能改别人的设置项
+        if (keys.any { it !in allowed }) return
+        val intent = android.content.Intent(
+            context, org.fcitx.fcitx5.android.ui.main.MainActivity::class.java
+        ).apply {
+            action = INTENT_PICK_ASSET
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(EXTRA_ASSET_KEYS, keys.toTypedArray())
+            putExtra(EXTRA_ASSET_PLUGIN, pluginId)
+            o.optString("name", "").takeIf { it.isNotEmpty() }
+                ?.let { putExtra(EXTRA_ASSET_NAME, it) }
+        }
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT).show()
+        }
+    }
     companion object {
+        /**
+         * 「正在准备面板…」占位的显示延迟（毫秒）。
+         *
+         * 【为什么需要这个阈值】占位只在真的需要等的时候才有意义。绝大多数面板
+         * （艺术字、符号、词典）脚本 renderPanel 只有几十毫秒，无条件挂占位的结果
+         * 是每次打开都先闪一帧「正在准备面板…」再消失——纯噪音，用户还会以为坏了。
+         *
+         * 120ms 是「人开始觉得卡了一下」的下限。低于它的等待省掉占位更自然；
+         * 而首次扫词典（秒级）、贴纸包（几十张图解码）都远超这个值，占位会如期出现。
+         */
+        private const val LOADING_PLACEHOLDER_DELAY_MS = 120L
+
         /** 图片导入指令：面板 → MainActivity「帮我收一张图」的暗号。
          *  值等于 <applicationId>.PICK_IMAGE；MainActivity 按 action 匹配。 */
         const val INTENT_PICK_IMAGE = "com.meng.ime.PICK_IMAGE"
-        /** 点按 commit 前缀：以它开头的点按 = 完整替换输入框全文（词典词条点按用） */
+        /** 素材导入指令：面板 → MainActivity「帮我收一张素材图并设成某些设置项」。 */
+        const val INTENT_PICK_ASSET = "com.meng.ime.PICK_ASSET"
+        /** 素材导入回程：要写回的插件设置键（String[]，白名单由 PluginHost 校验） */
+        const val EXTRA_ASSET_KEYS = "com.meng.ime.extra.ASSET_KEYS"
+        /** 素材导入回程：归属插件 id（决定文件落哪个目录） */
+        const val EXTRA_ASSET_PLUGIN = "com.meng.ime.extra.ASSET_PLUGIN"
+        /** 素材导入回程：希望的落盘文件名（可选） */
+        const val EXTRA_ASSET_NAME = "com.meng.ime.extra.ASSET_NAME"
+        /** 点按 commit 前缀：以它开头 = 完整替换输入框全文（词典词条点按用） */
         const val REPLACE_PREFIX = "\uE000REPLACE\uE000"
+        /**
+         * 点按 commit 前缀：以它开头 = **原样**上屏（跳过占位符求值）。
+         *
+         * 【为什么必须单独一条】默认点按会先过 [PluginPanelEvaluator]，
+         * 把 {editor}/{count}/{time}/{rand}/{caret} 当模板换成实时值。
+         * 这对「模板类」插件是对的，但扫码结果是**别人写好的数据**：
+         * 一张码里完全可能就写着 `{"count": 3}` 或 `填入 {editor}` 这样的字面文本，
+         * 求值后上屏的就不是码里那句话了——而且不报错，用户只会以为码扫错了。
+         *
+         * 所以「外部数据回填输入框」一律走这条通道：字节即所见。
+         */
+        const val RAW_PREFIX = "\uE00CRAW\uE00C"
         /** 点按 commit 前缀：以它开头 = 通用导出（后面跟 JSON 参数，任意插件可用） */
         const val EXPORT_PREFIX = "\uE000EXPORT\uE000"
         /** 点按 commit 前缀：以它开头 = ACTION 重渲染（JSON 参数回喂插件重新渲染，AI 功能入口） */
@@ -785,5 +1331,60 @@ class PluginPanelWindow(
          *  插件经此持久化运行时数据（如 AI 历史记录），宿主只存不解释语义。
          *  数据落 files/plugins/<id>/store.json，随插件升级保值搬迁。 */
         const val STORE_PREFIX = "\uE008STORE\uE008"
+
+        /**
+         * 点按 commit 前缀：以它开头 = Rime Lua 数据搬运通道（JSON，见 applyLuaDict）。
+         *
+         * 【为什么需要】面板插件跑在 QuickJS 沙箱里，没有文件系统 API，
+         * 读不到 Rime 用户目录 lua/data/ 下的 txt（万象 tips、codex 符号都在那）。
+         * 宿主侧本来就有完整词典引擎（dict_*.txt → SQLite → 四级查询 → ctx.results），
+         * 所以这里只做「读一次 lua → 改写格式 → 落成 dict_*.txt」的搬运，
+         * 转换完即交棒给现成引擎，插件之后只走 searchDict，不再自己解析、不占 JS 内存。
+         *
+         * 白名单：只开放 lua/ 子树，其余 Rime 目录（词库、用户词典、会话状态）不开放。
+         */
+        const val LUADICT_PREFIX = "\uE009LUADICT\uE009"
+
+        /**
+         * 点按 commit 前缀：以它开头 = 激活 fcitx 状态条 action（JSON {"id":N}）。
+         *
+         * 万象 schema 的 switches（表情/简繁/注释三态/字符集/提示/简码）由
+         * rimeengine.cpp 的 updateActionsForSchema 注册成 fcitx Action，
+         * 经 ctx.actions 把 {id,name,shortText,isChecked,menu} 交给插件；
+         * 插件点一下就把 id 交回来，宿主调 activateAction(id) 让 fcitx 自己翻转。
+         * 插件不内置任何开关名/档位数据，万象改 switches 后自动跟随。
+         */
+        const val ACT_PREFIX = "\uE00AACT\uE00A"
+
+        /**
+         * 点按 commit 前缀：以它开头 = 码制通道（JSON，见 applyCode）。
+         *
+         * 两种操作：
+         *   {"op":"encode","text":"...","format":"qrcode","size":512,"ec":"M"}
+         *     → 生成码图落进插件目录，回喂 ctx.action.code = {ok,file,format,bytes}
+         *       插件拿到 file 就能用 {image:"hello.png"} 格子画出来。
+         *   {"op":"decode","source":"clipboard"|"file","file":"x.png"}
+         *     → 识别剪贴板最新图 / 插件目录里的图，回喂 ctx.action.code = {ok,items:[{text,format}]}
+         *
+         * 【为什么由宿主做】插件沙箱没有位图、没有 base64、没有文件系统；
+         * 生成与识别都要真实像素运算。插件只负责界面与点按。
+         */
+        const val CODE_PREFIX = "\uE00BCODE\uE00B"
+
+        /**
+         * 点按 commit 前缀：以它开头 = 素材导入通道（JSON，见 [launchAssetImport]）。
+         *
+         * 【与 IMPORT_PREFIX 的分工】IMPORT 是「给我一张要**识别**的图」——图进剪贴板库，
+         * 供识图面板读 `ctx.clipboardImages`；ASSET 是「给我一张要**当素材用**的图」——
+         * 图直接落进插件目录、并把文件名写回指定设置项（logo / bgImage），即选即生效。
+         *
+         * 两者不能合并：识图要的是「最新那张」，素材要的是「一个稳定文件名」。
+         * 素材若也进剪贴板库，插件下次开面板还得自己找文件名，而沙箱没有文件系统 API。
+         *
+         * 参数（JSON）：
+         *   key   要写回的设置键（必须是本插件 manifest 声明过的，白名单校验）
+         *   name  落盘文件名（可选；空则按 key + 时间戳自动生成）
+         */
+        const val ASSET_PREFIX = "\uE00DASSET\uE00D"
     }
 }

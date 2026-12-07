@@ -23,6 +23,7 @@ fun PluginManifest.iconRes(): Int = when (icon) {
     "content_paste" -> R.drawable.ic_baseline_content_paste_24
     "edit" -> R.drawable.ic_baseline_edit_24
     "code" -> R.drawable.ic_baseline_code_24
+    "qr_code" -> R.drawable.ic_baseline_qr_code_24
     "auto_awesome" -> R.drawable.ic_baseline_auto_awesome_24
     "extension" -> R.drawable.ic_baseline_extension_24
     "tune" -> R.drawable.ic_baseline_tune_24

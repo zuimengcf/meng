@@ -49,13 +49,58 @@ data class PluginManifest(
      */
     val dictDefSearch: Boolean = false,
     /**
+     * 面板词典查询一次最多返回多少条（`ctx.results` 的上限），默认 60。
+     *
+     * 【为什么要有】60 是按「车牌一个省的号段 24 条、省列表 31 条」估的。
+     * 但化学元素有 119 条、且元素名首字两两不同，没法像车牌那样按首字分层，
+     * 只能一次列全 —— 60 会把 59 个元素直接砍掉，用户看不到还不会报错。
+     * 由插件在 manifest 里按需声明（dict:{"panelMax":200}），宿主只夹取上限。
+     */
+    val dictPanelMax: Int = 60,
+    /**
      * 联网能力声明：true = 该插件可经宿主转发 HTTP 请求（见 NetForwarder）。
      * 未声明（false）→ 插件面板返回的 net 指令一律忽略，按普通模型渲染（安全默认）。
      * 请求 URL/头/体完全由插件脚本与插件自己的 settings 构造，宿主只转发不解析。
      * net 对象可含 timeoutMs（单请求超时毫秒，默认 15s，上限 60s）。
      */
     val netEnabled: Boolean = false,
-    val netTimeoutMs: Long = 0L,
+    /** 单请求超时（毫秒）；null/<=0 = 用 NetForwarder 默认值，超过上限则夹取 */
+    val netTimeoutMs: Long? = null,
+    /**
+     * 插件在 manifest 里声明的「Lua 数据 → 词典」同步规则（键名 `rimeLua`）。
+     *
+     * 宿主侧格式（JSON 数组，每项一个对象）：
+     *   [{"from":"data/tips_show.txt","prefix":"车牌：","out":"dict_car.txt",
+     *     "autoOrient":true,"catalog":"__cat_"}]
+     *
+     * 【为什么放在 manifest 而不是插件脚本里】manifest 在安装时被解析成
+     * [PluginManifest]，宿主在读插件之前就知道「这个插件要哪几份数据、怎么切」，
+     * 于是能在**打开面板之前**把数据同步好（[RimeLuaDict.syncDeclared]）。
+     * 插件脚本自己没法在渲染前做这件事：它没有文件系统 API，
+     * 而 LUADICT 通道是「点一下才跑一次」——那就变成依赖用户手动点了。
+     */
+    val rimeLua: List<RimeLuaDict.Spec> = emptyList(),
+    /**
+     * 「更多」面板里由本插件接管、要在外面隐去的引擎条目。
+     *
+     * 【为什么需要】万象这类方案会把 schema 的 switches（上下文重排、简码、
+     * 注释三态、简繁、字符集……）交给 fcitx 注册成 status action，于是「更多」
+     * 面板里凭空多出十几条引擎条目；而插件面板里的「方案开关」页列的正是
+     * 同一批 action（ctx.actions 与「更多」面板同源）。两处都画 = 同一个开关
+     * 出现在两个地方，用户无从判断该点哪个，也分不清哪一处才是当前状态。
+     *
+     * 【为什么由插件声明而不是宿主写死】宿主不认识 wanxiang / context_reorder
+     * 这些名字——那属于万象的 schema。谁接管、接管哪些，只有插件自己知道；
+     * 宿主只提供「按注册名匹配并隐藏」这一个通用能力。
+     *
+     * 匹配规则（对 action.name，即 registerAction 的注册名，例如
+     * fcitx-rime-wanxiang-context_reorder），大小写不敏感：
+     *   - 含 "*" → 通配（"*" 匹配任意长，"fcitx-rime-wanxiang*" 覆盖该方案全部条目）
+     *   - 不含 "*" → 全等，或按 "-<pattern>" 后缀匹配（因此可直接写 "context_reorder"）
+     * 只在插件处于 Enabled 状态时生效：插件被停用/不兼容时条目自动回到「更多」面板，
+     * 不会出现「两处都找不到」的悬空状态。
+     */
+    val statusAreaHide: List<String> = emptyList(),
 )
 
 /**

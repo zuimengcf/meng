@@ -159,18 +159,37 @@ object MengPackage {
         val firstInstall = !dir.exists()
         // 原子安装：先写临时目录再整体替换
         val tmpDir = File(context.cacheDir, "meng_install_${manifest.id}_${System.currentTimeMillis()}")
-        // 【升级保值】整体替换会删掉插件目录里的一切，包括「运行时产物」——
-        // 最典型的是 ScriptPlugin 的 dict.db：它由 dict_*.txt 现建（几万词条要跑十几秒），
-        // 每次升级都白扔一次重建。这里在删旧目录前把运行时产物挪到临时位置，
-        // 替换完成后再搬回来。
+        // 【升级保值】整体替换会删掉插件目录里的一切。要搬回的东西分两类：
         //
-        // 只搬白名单里的产物，绝不搬清单内资产（manifest.json/plugin.js/rules.json/
-        // pinyin.json/data.json/dict*.txt/图片）——否则旧资产会盖掉新版内容。
+        //   ① 运行时产物：dict.db（由 dict_*.txt 现建，几万词条要跑十几秒）、
+        //      store.json、码图缓存。
+        //   ② **用户资产**：logo.png / bgImage.png / 存档位图片。这些是用户
+        //      自己从相册选进来、由 ASSET 通道落盘的，包里根本没有，
+        //      删了就真的没了——重装一次插件等于把用户配好的外观清零。
+        //
+        // 【为什么不能只扩白名单字符串】用户资产的文件名由设置项决定
+        // （slot1Logo 可能是任意合法图片名），清单里写不全。这里按
+        // 「图片扩展名 + 不是本次包内资产」判断：包内资产下面会重新写进去，
+        // 不需要搬；其余图片一律当作要保住的东西。
+        //
+        // 【为什么不能搬清单内资产】manifest.json/plugin.js/rules.json/
+        // pinyin.json/data.json/dict*.txt 是包的内容，旧版搬回来会盖掉新版。
         val carryDir = File(context.cacheDir, "meng_carry_${manifest.id}_${System.currentTimeMillis()}")
-        val runtimeArtifacts = listOf("dict.db", "dict.db-wal", "dict.db-shm", "store.json")
+        val runtimeArtifacts = listOf(
+            "dict.db", "dict.db-wal", "dict.db-shm", "store.json",
+            // 同步指纹（RimeLuaDict.FINGERPRINT_FILE）。
+            // 【为什么必须一起搬】它记录「上次转换时源文件的内容哈希」，
+            // 是「App 升级重写同一份资源 ≠ 数据变了」这一判定的唯一依据。
+            // 若不搬，升级后指纹消失 → 所有声明退回「首次同步」→ 重转四份
+            // dict_*.txt → dict.db 全量重建。那正是本次要修的病。
+            "dictsync.json",
+        )
+        // 包内图片资产（贴纸包）：这些属于包内容，不搬
+        val packagedImages = imageEntries.toSet()
         val carried = ArrayList<String>()
         if (!firstInstall) {
             runCatching {
+                // 运行时产物（白名单）
                 for (name in runtimeArtifacts) {
                     val src = File(dir, name)
                     if (!src.isFile) continue
@@ -182,6 +201,31 @@ object MengPackage {
                         runCatching {
                             src.copyTo(File(carryDir, name), overwrite = true)
                             carried.add(name)
+                        }
+                    }
+                }
+                // 用户资产：由 ASSET 通道导入的图片（logo / 背景 / 存档位）。
+                //
+                // 【不搬 code_*.png】码图是「派生缓存」：内容与样式一变就重画，
+                // 哈希里也不含宿主版本号。搬回旧图反而危险——新版渲染改了
+                // （比如刚加的码下文字），旧文件名却可能撞上，面板上就会看到
+                // 一张「没印字」的旧图，像是改动没生效。宁可让它重画一次。
+                dir.listFiles()?.forEach { f ->
+                    if (!f.isFile) return@forEach
+                    val n = f.name
+                    if (n in packagedImages) return@forEach
+                    // code_*.png 虽然是合法图片名，但它是派生缓存，单独排掉。
+                    // 不能指望 IMAGE_ENTRY 拦它：这个名字（code_ + hex + _ + 高度）
+                    // 完全符合该正则，只按扩展名判会把它当用户资产搬回去。
+                    if (n.startsWith("code_")) return@forEach
+                    if (!IMAGE_ENTRY.matches(n)) return@forEach
+                    carryDir.mkdirs()
+                    if (f.renameTo(File(carryDir, n))) {
+                        carried.add(n)
+                    } else {
+                        runCatching {
+                            f.copyTo(File(carryDir, n), overwrite = true)
+                            carried.add(n)
                         }
                     }
                 }
@@ -460,11 +504,50 @@ object MengPackage {
                 }
             } ?: emptyList(),
             icon = o.optString("icon").ifEmpty { null },
+            // 接管的引擎条目：statusAreaHide:["context_reorder","abbrev"] →
+            // 「更多」面板里这些 fcitx action 隐去（插件面板已收纳同一批开关）。
+            // 只收字符串，去掉空白与空项；通配规则由 StatusAreaOrder 解释，宿主这里不校验。
+            statusAreaHide = o.optJSONArray("statusAreaHide")?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val pat = arr.optString(i, "").trim()
+                        if (pat.isNotEmpty()) add(pat)
+                    }
+                }
+            } ?: emptyList(),
             // 词典能力声明：dict:{"defSearch":true} → 释义列纳入宿主搜索（通用能力，插件自声明）
             dictDefSearch = o.optJSONObject("dict")?.optBoolean("defSearch", false) ?: false,
+            // 面板一次查询条数上限：dict:{"panelMax":200} → 覆盖默认 60（夹在 1..500）
+            dictPanelMax = o.optJSONObject("dict")?.let { d ->
+                if (d.has("panelMax")) d.optInt("panelMax", 60).coerceIn(1, 500) else 60
+            } ?: 60,
             // 联网能力声明：net:{"enabled":true,"timeoutMs":15000} → 宿主转发 HTTP（插件全权配置）
             netEnabled = o.optJSONObject("net")?.optBoolean("enabled", true) ?: false,
-            netTimeoutMs = o.optJSONObject("net")?.optLong("timeoutMs", 0L) ?: 0L,
+            netTimeoutMs = o.optJSONObject("net")?.let { n ->
+                if (n.has("timeoutMs")) n.optLong("timeoutMs", 0L) else null
+            },
+            // Lua 数据同步声明：rimeLua:[{from,prefix,out,...}] → 宿主开面板前自动搬运。
+            // 缺失/空数组 = 不需要同步（普通插件不受影响）。
+            rimeLua = o.optJSONArray("rimeLua")?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val so = arr.optJSONObject(i) ?: continue
+                        val from = so.optString("from").trim()
+                        if (from.isEmpty()) continue
+                        add(
+                            RimeLuaDict.Spec(
+                                from = from,
+                                prefix = so.optString("prefix", ""),
+                                out = so.optString("out", "dict_lua.txt").ifEmpty { "dict_lua.txt" },
+                                reverse = so.optBoolean("reverse", true),
+                                merge = so.optBoolean("merge", true),
+                                autoOrient = so.optBoolean("autoOrient", false),
+                                catalog = so.optString("catalog", ""),
+                            )
+                        )
+                    }
+                }
+            } ?: emptyList(),
         )
     }.getOrNull()
 }

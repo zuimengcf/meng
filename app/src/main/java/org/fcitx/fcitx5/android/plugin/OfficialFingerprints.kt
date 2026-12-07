@@ -22,42 +22,55 @@ object OfficialFingerprints {
      * 指纹表：key = "id:version"（version 为 manifest 解析后的整数值，
      * 与 PluginManifest.version 一致），value = 内容指纹 hex。
      *
+     * 版本号编码（唯一权威是 MengPackage.parsePluginVersion，三段各占 3 位十进制）：
+     *   "1.2"      → 1*1000^2 + 2*1000 + 0   = 1002000
+     *   "1.10"     → 1*1000^2 + 10*1000 + 0  = 1010000
+     *   "1.1.111"  → 1*1000^2 + 1*1000 + 111 = 1001111
+     *   表里的 key 必须用这个值，不是 "1.2"→1200 这种拼接。写错一位，装了也永远
+     *   命中不了，插件白白掉成「第三方」——且没有任何报错，静默失效。
+     *
      * 版本号规范（与插件仓库打包脚本一致）：
-     *   - x.x   = 正式版（major.minor，编码为 major*1000+minor）：需要官方认证，
-     *             发布时把指纹登记进本表 → 安装显示「官方」徽标。
+     *   - x.x   = 正式版（major.minor）：需要官方认证，发布时把指纹登记进本表 →
+     *             安装显示「官方」徽标。
      *   - x.x.x = 每夜版（major.minor.patch）：**不登记指纹**，直接装。
      *             新版本随发随装、无需发版 APK 更新本表；未命中指纹表 →
      *             显示「第三方」（免责语义，不代表不可信）。
      *   - 判断依据：PluginManifest.versionText 有第三段（patch）→ 每夜版，
      *             isOfficial 直接返回 false，不查表。
+     *
+     * 维护提醒：本表只放当前发布的版本。改插件内容 → 重打包 → 用
+     * tools/meng_fingerprint.py 算值 → 连 key 带指纹一起换掉旧行。
+     * 旧版本行留着没有意义：装旧包的人本来就该看到「第三方」。
      */
     private val Fingerprints: Map<String, String> = mapOf(
-        // ai-assistant v1.6
-        "ai-assistant:1006" to "67337039840951a197c1df0ab1ba0f0eaabab2bea47f9669fa070ffb4a4f193a",
+        // ai-assistant v1.10
+        "ai-assistant:1010000" to "271557fe35d40ac6089b2edadcc30662d0a0bbad2089d7ec79f81e5a961b6db3",
         // art-symbols v1.7
-        "art-symbols:1007" to "3d04be657037835c42ae17cdbe2c056d67ab5419edf414a2b343ee6faa0e388d",
+        "art-symbols:1007000" to "3d04be657037835c42ae17cdbe2c056d67ab5419edf414a2b343ee6faa0e388d",
         // auto-pair v1.3
-        "auto-pair:1003" to "42d546a9c3846579c288588e41fdcac71eaafdafd4f94dbd603e28a86baf6058",
-        // link-tools v1.3
-        "link-tools:1003" to "7e5ceaef7d54431864bbcd00f0b2becc6d671649c11da27085a34c09bfd54ca4",
+        "auto-pair:1003000" to "42d546a9c3846579c288588e41fdcac71eaafdafd4f94dbd603e28a86baf6058",
+        // barcode v1.10
+        "barcode:1010000" to "6f51ec580f5694eb9c6e6307e84a1f0f9990cc5ff4c5d1a66f055bef51dfb341",
+        // link-tools v1.6
+        "link-tools:1006000" to "3f8687554f2ebf00a9a3f4ea87ba51e793ff85e43c0bf5b5fe1206d6d670171b",
         // juxueli v1.0
-        "juxueli:1000" to "6b8d22dff44c13f37799ef8b8095012c9b0d00af7be0e74210a9beacee573eb2",
-        // repeater v1.1
-        "repeater:1001" to "4a2f9f7d00503c011bef26b85401760718eae3c780e521681e085f333348c878",
+        "juxueli:1000000" to "6b8d22dff44c13f37799ef8b8095012c9b0d00af7be0e74210a9beacee573eb2",
+        // repeater v1.2
+        "repeater:1002000" to "c47b27dce82343be8df27f897ccff784a2a1e323dc4d5b9ed423806b10ea6ce4",
         // smart-dict v1.2
-        "smart-dict:1002" to "05d716f055d3ecc6570bd5f7dcd2befd00c2f9f269873f2bd3bdcb4a6bf81ddc",
+        "smart-dict:1002000" to "05d716f055d3ecc6570bd5f7dcd2befd00c2f9f269873f2bd3bdcb4a6bf81ddc",
         // smart-phrases v1.14
-        "smart-phrases:1014" to "fd7093ab2d5a132ba8029b02d69f3ed8eef60b54fad0096a9d2d279851c52756",
-        // stickers-tieba v1.4
-        "stickers-tieba:1004" to "a50f9443c5360bbe680736e36aa85f1b2f3c3b7245007600ac10a02d5073bc9b",
+        "smart-phrases:1014000" to "fd7093ab2d5a132ba8029b02d69f3ed8eef60b54fad0096a9d2d279851c52756",
+        // stickers-tieba v1.5
+        "stickers-tieba:1005000" to "3e68397ebfb66ed86dcf7c73258efdbc7972f6ffe39ba9aafee06e8b2371c3c8",
         // text-to-file v1.2
-        "text-to-file:1002" to "d9bd849820eb38b7282a80cc77a589a1ee28ecf1221d8f116ee76881e49b7688",
+        "text-to-file:1002000" to "d9bd849820eb38b7282a80cc77a589a1ee28ecf1221d8f116ee76881e49b7688",
         // text-tools v1.2
-        "text-tools:1002" to "69cd665a277ba77c0d1421d6ee42babb9a469857a847431dbad5248cb49f839b",
-        // tts-voice v1.3
-        "tts-voice:1003" to "9275b368e3ba200a8f8f5e3e8fa28c22ec9e7aecb0b821e6098f98128823357d",
-        // wanxiang-assistant v1.5
-        "wanxiang-assistant:1005" to "611851bc22ed7c87a471152eee89e8461f39d430b880d6aebcbbc9da71efc37e",
+        "text-tools:1002000" to "69cd665a277ba77c0d1421d6ee42babb9a469857a847431dbad5248cb49f839b",
+        // tts-voice v1.4
+        "tts-voice:1004000" to "2357575d145cd3e8fb642dbcd1fedade9aaac8dfdc919af9359b59e7351f3eeb",
+        // wanxiang-assistant v1.11
+        "wanxiang-assistant:1011000" to "64e510d9f7eb60c4a38b96bffa2fc5554617ce28f294d8a704399d95fa8c6493",
     )
     /** 包指纹是否命中官方表（id + 版本 + 指纹三方一致；每夜版一律不查表） */
     fun isOfficial(pluginId: String, version: Int, fingerprint: String): Boolean =

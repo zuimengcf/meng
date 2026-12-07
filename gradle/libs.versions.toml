@@ -64,6 +64,9 @@ androidx-lifecycle-testing = { module = "androidx.lifecycle:lifecycle-runtime-te
 kotlinpoet-ksp = { module = "com.squareup:kotlinpoet-ksp", version = "2.3.0" }
 ksp = { module = "com.google.devtools.ksp:symbol-processing-api", version.ref = "ksp" }
 snakeyaml = { module = "org.yaml:snakeyaml", version = "2.4" }
+# ZXing（二维码/条形码编解码）以本地 jar 引入，见 app/build.gradle.kts 的
+# implementation(files("libs/zxing-core-3.5.3.jar"))。不放这里，避免
+# 「目录里有一条但没人用」的死配置。
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "androidGradlePlugin" }

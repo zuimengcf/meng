@@ -126,9 +126,11 @@ class StatusAreaOrderFragment : Fragment() {
                 super.clearView(recyclerView, viewHolder)
                 viewHolder.itemView.alpha = 1f
                 // 拖动结束：保存当前顺序（后台写盘）
-                val labels = items.map { it.label }
+                // 存稳定的 orderKey，不存 label——label 会随开关状态/语言变化，
+                // 存 label 会导致下次打开时键对不上、条目跳到最前。
+                val keys = items.map { it.orderKey }
                 lifecycleScope.launch(Dispatchers.IO) {
-                    StatusAreaOrder.save(requireContext(), labels)
+                    StatusAreaOrder.save(requireContext(), keys)
                 }
             }
         }).attachToRecyclerView(list)

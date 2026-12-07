@@ -479,6 +479,17 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
     /** 按时间倒序读取（最新在上，不做置顶优先）。 */
     suspend fun getAllByTimeDesc(): List<ClipboardEntry> = clbDao.getAllByTimeDesc()
 
+    /**
+     * 时间窗口内的最近文本条目（带 LIMIT，图片已排除）。
+     * 面板只关心最近 10 分钟，不该为此把整张表读进内存——见 [ClipboardDao.getRecentTextSince]。
+     */
+    suspend fun getRecentTextSince(cutoff: Long, now: Long, limit: Int): List<ClipboardEntry> =
+        clbDao.getRecentTextSince(cutoff, now, limit)
+
+    /** 时间窗口内的最近图片条目（带 LIMIT，类型条件下推到 SQL）。 */
+    suspend fun getRecentImagesSince(cutoff: Long, now: Long, limit: Int): List<ClipboardEntry> =
+        clbDao.getRecentImagesSince(cutoff, now, limit)
+
     /** 按时间正序读取（最旧在上）。 */
     suspend fun getAllByTimeAsc(): List<ClipboardEntry> = clbDao.getAllByTimeAsc()
 

@@ -59,6 +59,49 @@ class MainActivity : AppCompatActivity() {
         moveTaskToBack(false)
     }
 
+    /**
+     * 素材导入选择器：面板经 PICK_ASSET 动作拉起本 Activity 选图，
+     * 选中后落进插件目录并把文件名写回指定的那批设置项（logo / 背景图 / 存档槽位）。
+     *
+     * 与 [pickImageLauncher] 的区别见 PluginPanelWindow.ASSET_PREFIX 注释：
+     * 那条走剪贴板库供识图读，这条直接改插件设置，选完即生效。
+     *
+     * 待写回的 keys / pluginId 存在字段里而不是闭包里——launcher 的回调是本 Activity
+     * 生命周期内复用的，不能每次重建闭包。
+     */
+    private var pendingAssetKeys: List<String> = emptyList()
+    private var pendingAssetPlugin: String? = null
+    private var pendingAssetName: String = ""
+
+    private val pickAssetLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri ->
+        val keys = pendingAssetKeys
+        val pluginId = pendingAssetPlugin
+        pendingAssetKeys = emptyList()
+        pendingAssetPlugin = null
+        if (uri != null && keys.isNotEmpty() && pluginId != null) {
+            lifecycleScope.launch {
+                // IO 线程落盘：读图 + 写文件可能几 MB，不该占主线程
+                val written = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    org.fcitx.fcitx5.android.plugin.PluginHost
+                        .importAsset(pluginId, keys, uri, pendingAssetName)
+                }
+                pendingAssetName = ""
+                android.widget.Toast.makeText(
+                    this@MainActivity,
+                    if (written != null) "已设为 $written，回到面板即可看到"
+                    else "导入失败（不是图片或写入失败）",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            pendingAssetName = ""
+        }
+        // 回到原应用：面板重开后读到新设置值
+        moveTaskToBack(false)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -117,6 +160,28 @@ class MainActivity : AppCompatActivity() {
         // 插件面板的图片导入指令：本 Activity 代收选择结果后入库（见 pickImageLauncher）
         if (action == org.fcitx.fcitx5.android.input.picker.PluginPanelWindow.INTENT_PICK_IMAGE) {
             pickImageLauncher.launch("image/*")
+            return
+        }
+        // 插件面板的素材导入指令：选图后落进插件目录并写回设置项（见 pickAssetLauncher）
+        if (action == org.fcitx.fcitx5.android.input.picker.PluginPanelWindow.INTENT_PICK_ASSET) {
+            val keys = intent.getStringArrayExtra(
+                org.fcitx.fcitx5.android.input.picker.PluginPanelWindow.EXTRA_ASSET_KEYS
+            )?.filter { it.isNotEmpty() } ?: emptyList()
+            val pluginId = intent.getStringExtra(
+                org.fcitx.fcitx5.android.input.picker.PluginPanelWindow.EXTRA_ASSET_PLUGIN
+            )
+            // 跨进程边界拿到的是任意字符串，这里必须再校验一次（面板侧已校验，但 intent 可被伪造）
+            if (keys.isNotEmpty() && !pluginId.isNullOrEmpty()) {
+                val allowed = org.fcitx.fcitx5.android.plugin.PluginHost.settingKeysOf(pluginId)
+                if (keys.all { it in allowed }) {
+                    pendingAssetKeys = keys
+                    pendingAssetPlugin = pluginId
+                    pendingAssetName = intent.getStringExtra(
+                        org.fcitx.fcitx5.android.input.picker.PluginPanelWindow.EXTRA_ASSET_NAME
+                    ) ?: ""
+                    pickAssetLauncher.launch("image/*")
+                }
+            }
             return
         }
         when (action) {
@@ -181,8 +246,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        viewModel.fcitx.runIfReady {
-            save()
+        // 只在「本次确实用过 fcitx」时才去 save。
+        // 以前这里无条件 `viewModel.fcitx.runIfReady { save() }`——而 fcitx 的 getter
+        // 会按需 connect，于是每个纯浏览页面（插件列表/主题/关于）在退出时
+        // 反而把引擎拉起来跑一次 save + Rime 方案维护，跟「打开时别启动」正好抵消。
+        if (viewModel.hasFcitx) {
+            viewModel.fcitx.runIfReady {
+                save()
+            }
         }
         super.onStop()
     }

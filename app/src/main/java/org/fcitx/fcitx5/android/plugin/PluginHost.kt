@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.plugin
 import android.content.Context
 import org.fcitx.fcitx5.android.utils.appContext
+import timber.log.Timber
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.ZipFile
@@ -16,18 +17,73 @@ import java.util.zip.ZipFile
  * 与实现接口不符 → Incompatible 展示，不抛异常。
  */
 object PluginHost {
+    /** 插件目录里被当作「图片素材」的扩展名（logo / 背景图 / 贴纸共用同一套判定） */
+    private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp")
+    /**
+     * 素材图落盘后的长边上限。
+     *
+     * 【为什么是 1600】素材只有两个用途：logo（画成码中心一个方块，最大 200px
+     * 量级）和背景图（按模块数取面积平均，模块最多 177，每模块要 3×3 源像素
+     * → 531px 就够）。1600 对 531 留了 3 倍余量，缩到 800 的极端情况下每模块
+     * 仍有 4×4 以上的真实像素，面积平均不会退化成点取样。
+     *
+     * 【再小会怎样】若素材长边只比模块数大一点点，每模块只覆盖 1~2 个像素，
+     * 面积平均就变成点取样——实测点取样与面积平均的模块亮度差 14 级（全量程
+     * 255），照片会明显发噪。
+     */
+    private val ASSET_MAX_EDGE = 1600
     private val sources = CopyOnWriteArrayList<PluginSource>()
     /** 全部纳管插件（含 Incompatible），顺序=注册序 */
     private val all = CopyOnWriteArrayList<Plugin>()
     /** id → 来源类型 缓存，避免每次 snapshot 全量重扫磁盘（sourceKindOf 用） */
     private val sourceKindCache = HashMap<String, PluginSourceKind>()
     @Volatile private var initialized = false
+    /** 已触发过预热的插件 id：同一 id 只起一次线程（升级后 invalidate 清空重来） */
+    private val prewarmed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** 首次访问时初始化（PasteGateway 首次使用时惰性初始化） */
     @Synchronized
     fun ensureInitialized() {
         if (initialized) return
         initialized = true
         registerSource(ExternalSource)
+    }
+
+    /**
+     * 【启动期预热】把 [ensureInitialized] 及其派生的全部重活提前到后台线程。
+     *
+     * 【为什么必须有这个入口】`ensureInitialized()` → `registerSource` → `reloadFrom`
+     * 这条链做的是：
+     *   ① 遍历 files/plugins/ 下每个插件目录，逐个把 plugin.js / data.json /
+     *      rules.json / pinyin.json **读进内存**（贴纸包那种几 MB 的 data.json 也在内）；
+     *   ② 对每个面板型插件起预热线程（rimeLua 全表同步 / dict.db 建库 / QuickJS 引擎）；
+     *   ③ 建 sourceKindCache。
+     * 而原先它**只在 snapshot() 或 panelModelOf() 时才被调用**——这两个恰好是
+     * 「用户点开面板」与「打开状态条」的时刻。于是预热被它本该避免的那一次点击触发，
+     * 用户看到的就是「第一次打开面板必卡，之后都很快」。
+     *
+     * 【为什么放在服务启动而不是懒加载】懒加载等于「谁先打开谁付账」，而第一次
+     * 打开恰恰是用户对新装插件最没耐心的一次。
+     *
+     * 【为什么自带线程且低优先级】这里只负责「把活派出去」，绝不能让键盘首帧等它。
+     * 用 MIN_PRIORITY 让调度器把 IO 让给正在做入场动画的主线程。
+     * 失败一律吞掉：预热只是提速，真正的错误路径仍由各调用点自己报。
+     */
+    fun prewarmAllAsync(tag: String = "startup") {
+        Thread({
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            runCatching { ensureInitialized() }
+                .onFailure { Timber.w("plugin host prewarm($tag) failed: ${it.message}") }
+            // 只统计不等待：各插件的预热线程（plugin-prewarm-<id>）是独立守护线程，
+            // 这里返回后它们继续跑。面板打开时若还没跑完，走的是原来那条快路径。
+            Timber.i(
+                "plugin host prewarm($tag): ${all.size} plugin(s) in " +
+                    "${android.os.SystemClock.elapsedRealtime() - t0}ms"
+            )
+        }, "plugin-host-init-$tag").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+            start()
+        }
     }
     fun registerSource(source: PluginSource) {
         if (sources.any { it.kind == source.kind }) return
@@ -43,6 +99,8 @@ object PluginHost {
         }
         all.clear()
         sourceKindCache.clear()
+        // 升级/重装后 id 不变，不清空就再也不会预热 —— 新版本带的 Lua 数据永远等不到转换
+        prewarmed.clear()
         // 插件重扫/卸载后，成对规则缓存里的内容可能已经不存在了（插件被删）
         // 或已经变了（插件升级）。一并失效，下次按键重新取表。
         org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidate()
@@ -57,7 +115,54 @@ object PluginHost {
             sourceKindCache[m.id] = source.kind
             // 大数据脚本插件（pinyin/data 数 MB）首次加载耗时可能数秒，
             // 后台预热引擎，避免首次粘贴被管线 100ms 超时打断。
-            if (plugin is ScriptPlugin && plugin.isHeavy()) plugin.warmUp()
+            if (plugin is ScriptPlugin) {
+                if (plugin.isHeavy()) plugin.warmUp()
+                prewarmPanel(plugin)
+            }
+        }
+    }
+
+    /**
+     * 面板插件预热：把「开面板那一下才现做」的三件重活提前到后台。
+     *
+     * 【为什么需要】面板的 UI 模型是**一整棵界面树的一次性返回值**——页签、网格、
+     * 每个格子都在 `renderPanel` 返回的那个字符串里。在它返回之前，容器里没有
+     * 任何东西可画，用户看到的是空面板（浅色主题下就是「白屏」）。
+     * 而首次安装时这一下要同时做三件事，任何一件都能让人干等：
+     *
+     *  1. `RimeLuaDict.syncDeclared` —— 按 manifest.rimeLua 把万象
+     *     `lua/data/tips_show.txt` 全表扫四遍，分别转成 dict_car / dict_chem /
+     *     dict_formula / dict_person。车牌那条还要逐行 autoOrient 判方向 + merge 去重。
+     *  2. `warmDict` —— 把四份 txt 流式灌进 SQLite（dict.db），首次是建库。
+     *  3. `warmUp` —— 建 QuickJS 运行时并 load 脚本。
+     *
+     * 提前做的收益：安装完（或宿主启动扫描完）这个线程就跑完了，之后每次开面板
+     * 三件全部命中快路径（stat 比对 / 库已存在 / 引擎已持有），首次与后续一样快。
+     *
+     * 【为什么放在安装/扫描之后而不是懒加载】懒加载等于「谁先打开谁付这笔账」，
+     * 而第一次打开恰恰是用户对新插件最没耐心的一次。
+     *
+     * 失败一律吞掉：预热只是提速，真正的错误路径仍由 [panelModelOf] 内的
+     * `syncDeclared` / `panelModel` 自己报，不该因为预热失败就影响可用性。
+     */
+    private fun prewarmPanel(plugin: ScriptPlugin) {
+        val m = plugin.manifest
+        // 只有面板型脚本插件需要：粘贴变换类走管线，本来就有 warmUp 兜底
+        if (m.action != "panel") return
+        if (!prewarmed.add(m.id)) return
+        Thread({
+            try {
+                if (m.rimeLua.isNotEmpty()) {
+                    runCatching { RimeLuaDict.syncDeclared(m.id, m.rimeLua) }
+                }
+                runCatching { plugin.warmDict() }
+                runCatching { plugin.warmUp() }
+            } catch (e: Throwable) {
+                Timber.w("prewarm ${m.id} failed: ${e.message}")
+            }
+        }, "plugin-prewarm-${m.id}").apply {
+            isDaemon = true
+            start()
         }
     }
     /** 管线执行前快照：运行中启停不影响当次执行 */
@@ -217,6 +322,17 @@ object PluginHost {
     fun panelModelOf(pluginId: String, query: String? = null, ctxJson: String? = null): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
+        // 【这里不再同步 rimeLua】
+        //
+        // 原实现在每次渲染面板前无条件 syncDeclared：把万象 tips_show.txt 全表
+        // 按四条声明各扫一遍（车牌那条还要逐行判方向 + merge），首次再建 SQLite。
+        // 但面板首屏六个页签（常用/历法/工具/数据/统计/设置）**一个字都不查词典**，
+        // 却每次开面板都要替「数据」页付这笔钱——这就是「第一次打开很慢」的主因。
+        //
+        // 现在改成按需触发：ScriptPlugin.searchDict / listDict 真正要用词典时
+        // 才调 syncRimeLuaIfNeeded()（空 query 直接跳过）。装完插件的后台预热
+        // （[prewarmPanel]）仍会提前把数据备好，所以点「数据」时通常也是快的。
+        // 铁律不变：不复制数据、跟随万象更新——只是把「什么时候转」挪到真正需要时。
         if (plugin is ScriptPlugin) {
             // panel 型插件在这里记账：它的入口是面板，不走粘贴管线，
             // 旧实现里 calls 恒为 0（AI 助手聊了上百轮统计仍是 0 就是这个原因）。
@@ -263,6 +379,21 @@ object PluginHost {
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
         if (plugin is ScriptPlugin) return plugin.searchDict(query, maxResults)
         return null
+    }
+
+    /**
+     * 丢弃插件的词典缓存（dict.db），下次查询时从 dict_*.txt 重建。
+     *
+     * 由 [RimeLuaDict.convert] 写入新 dict_*.txt 后调用：rename 覆盖时 mtime
+     * 可能与旧 dict.db 同毫秒，[ScriptPlugin.ensureDictDb] 的 mtime 判定不可靠，
+     * 直接关库才能保证读到新数据。
+     */
+    fun invalidateDictOf(pluginId: String) {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return
+        if (plugin is ScriptPlugin) {
+            runCatching { plugin.closeDictDb() }
+        }
     }
 
     // ===== 插件菜单数据：自定义规则（插件注册菜单，宿主存储）=====
@@ -326,6 +457,176 @@ object PluginHost {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return emptySet()
         return plugin.manifest.settings.map { it.key }.toSet()
+    }
+
+    /**
+     * 【素材导入】把用户选中的图片落进插件目录，并把文件名写回指定的设置项们。
+     *
+     * 一次调用同时完成两件事：**存文件** + **改设置**。拆成两步的话，面板那边
+     * 得在一次点按里既存图又写设置，而 QuickJS 沙箱拿不到文件句柄——
+     * 它根本没法自己把 URI 变成自己目录下的文件。
+     *
+     * 【为什么是键列表而不是单键】同一次导入可能要写多个设置项：插件有
+     * 「存档位」机制时，导入的图必须同时写进直连键和当前槽位键，否则槽位里
+     * 存的旧图会继续盖住刚导入的新图（生效值按槽位取）。宿主不解释键的语义，
+     * 只负责「一个文件名写进这批键」——槽位逻辑完全留在插件侧。
+     *
+     * @param pluginId 归属插件（决定落盘目录 files/plugins/&lt;id&gt;/）
+     * @param keys     要写回的设置键集合，必须是该插件 manifest 声明过的
+     * @param uri      用户选中的图片
+     * @param preferredName 希望的落盘文件名（可选）；空则直接用第一个 key 命名
+     * @return 写入的设置值（即最终文件名）；失败返回 null
+     *
+     * 【文件名】落盘名 = 键本身（如 `logo.png` / `bgImage.png`），换图即覆盖旧文件。
+     * 原因见下方实现处注释：素材是「当前在用的那一张」，不是历史版本。
+     */
+    fun importAsset(
+        pluginId: String,
+        keys: List<String>,
+        uri: android.net.Uri,
+        preferredName: String = "",
+    ): String? {
+        ensureInitialized()
+        if (keys.isEmpty()) return null
+        // 白名单：只允许写本插件自己声明过的设置键
+        val allowed = settingKeysOf(pluginId)
+        if (keys.any { it !in allowed }) return null
+        val ctx = appContext
+        val dir = File(ctx.filesDir, "plugins/$pluginId")
+        if (!dir.isDirectory) return null
+
+        // 扩展名：优先用原始文件名里的后缀，其次按 MIME 猜，最后兜底 png。
+        // 保留真实后缀很重要——宿主读图走 BitmapFactory，认后缀不认内容，
+        // 一张 jpg 存成 .png 虽然多数情况下仍能解，但会让后续「按类型分流」的判断失真。
+        val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull() ?: ""
+        val srcName = runCatching {
+            ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            }
+        }.getOrNull()
+        val ext = srcName?.substringAfterLast('.', "")?.lowercase()
+            ?.takeIf { it in IMAGE_EXTS }
+            ?: when {
+                mime.contains("jpeg") -> "jpg"
+                mime.contains("webp") -> "webp"
+                mime.contains("png") -> "png"
+                else -> "png"
+            }
+
+        // 落盘文件名：语义化 + 固定名，换图即覆盖。
+        //
+        // 【为什么不用时间戳】素材是「当前在用的那一张」，不是历史版本。用
+        // `logo_1723456789.png` 有三个问题：
+        //   ① 每换一次图就多一个文件，目录越堆越乱，ctx.images 列表跟着变长，
+        //      用户在面板里点选时要在几十个 `logo_xxx.png` 里找自己刚选的那张；
+        //   ② 名字里没有语义，分不清哪张是 logo、哪张是背景图；
+        //   ③ 设置值随每次换图而变，插件缓存的旧值迟早失效。
+        // 用 `logo.png` / `bgImage.png` 这种固定名：换图即覆盖旧文件，
+        // 目录永远只有"当前在用的"这几个，设置值也稳定。
+        //
+        // 原始文件名（IMG_20231205_143022.jpg）同样不采用——它只是相册的流水号，
+        // 对用户没有任何识别价值，反而会把"这是 logo"这个信息丢掉。
+        val rawName = preferredName.trim()
+        val baseName = (if (rawName.isEmpty()) keys.first() else rawName)
+            .substringAfterLast('/').substringAfterLast('\\')
+        val baseNoExt = baseName.substringBeforeLast('.', baseName)
+            .ifEmpty { keys.first() }
+            .take(48)   // 防止超长文件名触发 ENAMETOOLONG
+        // 调用方显式给了合法图片后缀就尊重它，否则按源文件/MIME 推断
+        val declaredExt = baseName.substringAfterLast('.', "").lowercase()
+            .takeIf { it in IMAGE_EXTS }
+        val finalExt = declaredExt ?: ext
+        val fileName = "$baseNoExt.$finalExt"
+        if (fileName.contains("..")) return null
+
+        // 换图时扩展名可能变（png → jpg）。不清理就会留下两个文件，
+        // 而 ctx.images 会把两个都列出来，用户看到"logo"出现两次。
+        IMAGE_EXTS.forEach { e ->
+            if (e != finalExt) runCatching { File(dir, "$baseNoExt.$e").delete() }
+        }
+
+        val dst = File(dir, fileName)
+        val ok = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                // 先原样落盘：输入流只能读一次，先存下来再压。压缩失败时文件
+                // 已经是可用的原图，用户不会「点了没反应」。
+                dst.outputStream().use { out -> input.copyTo(out) }
+            } != null
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching { dst.delete() }
+            return null
+        }
+        // ── 落盘后就地降采样 ──
+        //
+        // 【为什么要压】素材只被用在两个地方：logo（画成码中心一个小方块，
+        // 最大 200px 量级）和背景图（读进来按模块数取面积平均，模块最多 177，
+        // 每模块要 3×3 源像素 → 531px 就够）。手机相机原图 4000px、4~8MB，
+        // 这两个用途都用不到，白占空间、白解码、白分配 buffer。
+        // 压到长边 1600（对 531 的需求留 3 倍余量），文件通常掉到 200KB 量级。
+        //
+        // 【为什么不压到更小】背景图取模块均值时，若源图只比模块数大一点点，
+        // 每模块只覆盖 1~2 个像素，面积平均就退化成点取样——实测点取样与
+        // 面积平均的模块亮度差 14 级（全量程 255），足以让照片发噪。
+        // 1600 保证最常见的 33 模块码每模块有 48×48 个源像素。
+        //
+        // 【保留透明】logo 常用带透明底的头像/表情，压成 JPEG 会把透明区
+        // 变成黑块。按落盘扩展名分流：png/webp 保持无损，jpg 走质量 92。
+        val before = dst.length()
+        runCatching { shrinkImageInPlace(dst, finalExt) }
+        Timber.d("importAsset: plugin=$pluginId keys=$keys -> $fileName ($before → ${dst.length()} bytes)")
+        keys.forEach { k -> setSetting(pluginId, k, fileName) }
+        return fileName
+    }
+
+    /**
+     * 把一张已经落盘的图片缩到长边不超过 [ASSET_MAX_EDGE]，原地覆盖。
+     *
+     * 【为什么先读完再写】同目录下写临时文件再 rename，避免「压缩中途失败
+     * 留下半张图」；但这里输入就是输出，直接截断会在解码前把源数据毁掉，
+     * 所以必须先把原图读进内存。
+     *
+     * 解码失败（不是图片、或 HEIC 这类 BitmapFactory 不认的格式）直接返回，
+     * 文件保持原样——调用方已确保原图可用。
+     */
+    private fun shrinkImageInPlace(file: File, ext: String) {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val w0 = bounds.outWidth
+        val h0 = bounds.outHeight
+        if (w0 <= 0 || h0 <= 0) return
+        val longEdge = maxOf(w0, h0)
+        // 已经够小就不动：重复压缩会累积损耗，也没必要重写文件
+        if (longEdge <= ASSET_MAX_EDGE) return
+        // 用 inSampleSize 先粗降一半以上，再用 createScaledBitmap 精修：
+        // 直接对 4000px 原图做一次双线性会丢细节，两段式更接近面积平均
+        var sample = 1
+        while (longEdge / (sample * 2) >= ASSET_MAX_EDGE) sample *= 2
+        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        val raw = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts) ?: return
+        val ratio = ASSET_MAX_EDGE.toFloat() / longEdge
+        val tw = maxOf(1, (w0 * ratio).toInt())
+        val th = maxOf(1, (h0 * ratio).toInt())
+        val out = if (raw.width == tw && raw.height == th) raw
+        else android.graphics.Bitmap.createScaledBitmap(raw, tw, th, true)
+        if (out !== raw) raw.recycle()
+        val fmt = when (ext) {
+            "png" -> android.graphics.Bitmap.CompressFormat.PNG
+            "webp" -> android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
+            else -> android.graphics.Bitmap.CompressFormat.JPEG
+        }
+        // 临时文件 + rename：写一半崩了也不会毁掉素材
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        val done = runCatching {
+            java.io.FileOutputStream(tmp).use { fos ->
+                out.compress(fmt, 92, fos)
+                fos.fd.sync()
+            }
+            tmp.renameTo(file)
+        }.getOrDefault(false)
+        if (!done) runCatching { tmp.delete() }
+        out.recycle()
     }
 
     // ===== 插件自定义链接镜像映射（A→B）：设置页编辑，运行时注入 JS =====

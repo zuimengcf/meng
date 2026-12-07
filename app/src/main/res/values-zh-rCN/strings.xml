@@ -231,6 +231,8 @@
     <string name="restarting_fcitx">正在重新启动 Fcitx</string>
     <string name="plugin_needs_reload">检测到插件更改，点此重新加载</string>
     <string name="no_plugins">无可用插件</string>
+    <string name="plugin_loading_title">正在加载插件列表…</string>
+    <string name="plugin_loading_summary">正在扫描已安装的插件，仅首次需要等待</string>
     <string name="removed_n_items">已移除 %1$d 个项目</string>
     <string name="whether_reset_switch_preference">是否要将此设置重置为默认值？</string>
     <string name="enabled">启用</string>

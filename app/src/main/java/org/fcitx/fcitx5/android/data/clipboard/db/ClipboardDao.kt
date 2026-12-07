@@ -86,6 +86,48 @@ interface ClipboardDao {
     @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE deleted=0 ORDER BY timestamp DESC")
     suspend fun getAllByTimeDesc(): List<ClipboardEntry>
 
+    /**
+     * 时间窗口内的最近**文本**条目（带 LIMIT，排除图片）。
+     *
+     * 【为什么把窗口和类型都下推到 SQL】原来的消费方式是
+     * `getAllByTimeDesc()` 全表读进内存，再在 Kotlin 里 filter 掉窗口外的、
+     * 图片的、敏感的、空的。面板每次渲染都要走一遍，于是「打开面板」的耗时
+     * 随剪贴板历史线性增长——而窗口外的行一条都用不上。
+     *
+     * 若只把窗口下推、仍把「排除图片」留在内存里，就会出现新的偏差：
+     * 窗口内图片一多，[limit] 会先把文本条目挤出去，表现为「刚复制的文字没进面板」。
+     * 所以类型条件也一并放进 WHERE，让 LIMIT 作用在「文本集合」上。
+     *
+     * 窗口两端都要卡：[now] 是上界。跨设备同步可能带来未来时间戳的条目，
+     * 只写 `timestamp>=cutoff` 会把它们当成「最近」排到最前面注入——
+     * 原实现用 `(now - timestamp) in 0..WINDOW` 排除掉了这类行，这里保持一致。
+     *
+     * 【为什么传 cutoff 而不是传 now 与 windowMs】写成 `timestamp>=:now-:windowMs`
+     * 虽然 Room 也能解析（参数名到 `-` 为止），但它依赖参数名边界规则，
+     * 读代码的人第一眼容易误以为是个叫 `now-` 的参数。两个显式边界更直白。
+     */
+    @Query(
+        "SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE deleted=0 " +
+            "AND timestamp>=:cutoff AND timestamp<=:now " +
+            "AND type NOT LIKE 'image/%' ORDER BY timestamp DESC LIMIT :limit"
+    )
+    suspend fun getRecentTextSince(cutoff: Long, now: Long, limit: Int): List<ClipboardEntry>
+
+    /**
+     * 时间窗口内的最近**图片**条目（带 LIMIT，类型条件下推到 SQL）。
+     *
+     * 【为什么要单独一条】图片消费方只要最近 1~2 张，而窗口内可能绝大部分是文本条目。
+     * 若先按时间取一批再在 Kotlin 里筛 `type LIKE 'image/%'`，文本一多就会把真正的图片
+     * 挤出 LIMIT 范围——表现为「刚复制的图却没进面板」。把类型条件下推，LIMIT 直接
+     * 作用在图片集合上，语义才正确。窗口两端的原因同 [getRecentTextSince]。
+     */
+    @Query(
+        "SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE deleted=0 " +
+            "AND timestamp>=:cutoff AND timestamp<=:now " +
+            "AND type LIKE 'image/%' ORDER BY timestamp DESC LIMIT :limit"
+    )
+    suspend fun getRecentImagesSince(cutoff: Long, now: Long, limit: Int): List<ClipboardEntry>
+
     /** 按时间正序读取（最旧在上）。 */
     @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE deleted=0 ORDER BY timestamp ASC")
     suspend fun getAllByTimeAsc(): List<ClipboardEntry>

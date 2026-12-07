@@ -335,6 +335,17 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         decorView = window.window!!.decorView
         contentView = decorView.findViewById(android.R.id.content)
         lastKnownConfig = resources.configuration
+        // ── 插件宿主：键盘一起来就开始扫，不等用户点面板 ──
+        //
+        // 【为什么必须在这里】插件宿主的初始化（扫 files/plugins/ 目录、把每个
+        // plugin.js / data.json / rules.json 读进内存、为面板型插件派生预热线程）
+        // 原先**只在 snapshot() 或 panelModelOf() 时才触发**——而这两个恰好就是
+        // 「用户打开面板 / 打开状态条」的那一刻。于是预热被它本该避免的那次点击
+        // 触发，表现就是「第一次打开必卡，之后都很快」。
+        //
+        // 【为什么不阻塞 onCreate】只把活派给后台低优先级线程，键盘首帧不等它。
+        // 从键盘弹出到用户真去点面板，中间通常有数秒（打字、找按钮），足够扫完。
+        org.fcitx.fcitx5.android.plugin.PluginHost.prewarmAllAsync("ime-oncreate")
     }
 
     /**

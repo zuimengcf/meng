@@ -78,9 +78,13 @@ object DataManager {
 
     /**
      * Will be cleared after each sync
+     *
+     * CopyOnWriteArrayList：注册在主线程（PluginFragment 等 UI 方）、消费在
+     * fcitx-main 线程（sync() 末尾 forEach）。普通 MutableList 在 forEach
+     * 进行中 add 会抛 ConcurrentModificationException；这里写的少、读更少，
+     * COW 的拷贝开销可以忽略。
      */
-    private val callbacks = mutableListOf<() -> Unit>()
-
+    private val callbacks = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
     fun addOnNextSyncedCallback(block: () -> Unit) =
         callbacks.add(block)
 
@@ -111,7 +115,10 @@ object DataManager {
             val resId = res.getIdentifier("plugin", "xml", packageName)
             if (resId == 0) {
                 Timber.w("Failed to get the plugin descriptor of $packageName")
-                failedPlugins[packageName] = PluginLoadFailed.MissingPluginDescriptor
+                // 只写局部 map：detectPlugins 现在也会在后台线程被调用，
+                // 直接往全局 failedPlugins 里塞会和 sync() 抢同一个 HashMap。
+                // 全局那份由 sync() 末尾的 putAll(failed) 统一合并。
+                preloadFailed[packageName] = PluginLoadFailed.MissingPluginDescriptor
                 continue
             }
             val parser = res.getXml(resId)

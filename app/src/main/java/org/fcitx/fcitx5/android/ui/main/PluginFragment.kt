@@ -19,6 +19,11 @@ import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceScreen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import org.fcitx.fcitx5.android.plugin.PluginInfo
+import kotlin.coroutines.resume
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.data.DataManager
 import org.fcitx.fcitx5.android.core.data.FileSource
@@ -57,7 +62,7 @@ class PluginFragment : PaddingPreferenceFragment() {
                 else -> R.string.plugin_install_ok_new
             }
             requireContext().toast(getString(msg) + " $names")
-            preferenceScreen = createPreferenceScreen()
+            loadPluginList(force = true)
         } else {
             val err = r.results.firstOrNull()?.error
             requireContext().toast(getString(R.string.plugin_install_invalid) + (err?.let { ": $it" } ?: ""))
@@ -65,8 +70,8 @@ class PluginFragment : PaddingPreferenceFragment() {
     }
     private var firstRun = true
 
-    private lateinit var synced: DataManager.PluginSet
-    private lateinit var detected: DataManager.PluginSet
+    /** 最近一次探测到的插件集；与「已 sync 的那份」不一致时列表会出现「点此重新加载」 */
+    private var detected: DataManager.PluginSet? = null
 
     /**
      * 上一次渲染的应用级（.meng）插件签名快照，用于检测变化后重建列表。
@@ -77,59 +82,127 @@ class PluginFragment : PaddingPreferenceFragment() {
      */
     private var lastAppPluginSig: List<String>? = null
 
+    /** 当前正在跑的装载任务：重入时先取消上一条，避免两次扫描互相覆盖列表 */
+    private var loadJob: Job? = null
+
+    /** 是否已挂「sync 完成后刷新一次」的回调：只挂一次，避免反复装载时重复挂 */
+    private var syncWatcherArmed = false
+
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             refreshPreferencesWhenNeeded()
         }
     }
 
-    private fun DataManager.whenSynced(block: () -> Unit) {
-        lifecycleScope.launch {
-            if (!synced) {
-                suspendCancellableCoroutine {
-                    if (synced) {
-                        it.resumeWith(Result.success(Unit))
-                    } else {
-                        addOnNextSyncedCallback {
-                            it.resumeWith(Result.success(Unit))
-                        }
-                    }
-                }
+    /**
+     * 等 fcitx 侧 [DataManager] 完成一次 sync；若引擎尚未启动，先挂回调等它。
+     *
+     * `synced` 只在 fcitx 的 nativeStartup（fcitx-main 线程）里被置位，所以本进程
+     * 若还没拉起过引擎，这里就没得等。回调恰好对这种场景免疫：
+     * `addOnNextSyncedCallback` 的注册永远发生在 sync() 末尾 `callbacks.forEach`
+     * 之前——因为 fcitx.start() 之前必然先有人 connect，connect 之后我们才挂回调，
+     * 时序上不存在「注册晚于消费」的窗口。
+     */
+    private suspend fun awaitDataSynced() {
+        if (DataManager.synced) return
+        suspendCancellableCoroutine<Unit> { cont ->
+            DataManager.addOnNextSyncedCallback {
+                if (cont.isActive) cont.resume(Unit)
             }
-            block.invoke()
-        }
-    }
-
-    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-        DataManager.whenSynced {
-            synced = DataManager.getSyncedPluginSet()
-            detected = DataManager.detectPlugins()
-            lastAppPluginSig = appPluginSig()
-            preferenceScreen = createPreferenceScreen()
         }
     }
 
     /**
-     * 当前 Host 纳管的应用级（.meng）插件签名：id + 版本 + 运行状态。
+     * 【sync 追赶刷新】引擎此刻可能尚未启动/尚未完成首次 sync，插件列表按
+     * 「上一次 sync 的旧数据」先画出来；等下一次 sync 完成后，再静默刷一版。
      *
-     * 只比 id 会漏掉「同一插件被启用/禁用/熔断/升级」这类变化——这些变化不改集合，
-     * 但列表行上的状态文字会变，所以必须一起进签名。
+     * 【为什么不反过来——先等 sync 再画】等 sync 意味着等引擎启动（可能几秒），
+     * 页面会一直停在占位屏。而「先画后补」没有任何副作用：旧数据画的列表与
+     * sync 完成后的差别只是少了刚安装的引擎插件条目，刷新一次就一致了。
+     * 用户第一时间看到完整界面，远比「保证第一屏绝对最新」重要。
      */
-    private fun appPluginSig(): List<String> =
-        org.fcitx.fcitx5.android.plugin.PluginHost.snapshot().map {
-            "${it.manifest.id}:${it.manifest.version}:${it.state}"
+    private fun armSyncWatcher() {
+        if (syncWatcherArmed || DataManager.synced) return
+        syncWatcherArmed = true
+        lifecycleScope.launch {
+            awaitDataSynced()
+            // sync 完成后重扫一次；loadPluginList 内部会先取消当前任务
+            loadPluginList(force = true)
+        }
+    }
+
+    /**
+     * 在后台装载插件列表，装完回主线程整体替换 [preferenceScreen]。
+     *
+     * 【为什么必须离开主线程】这条链路上有三件重活：
+     *  1. `detectPlugins()`——`PackageManager.queryIntentActivities` 加逐个解析
+     *     命中 APK 里的 plugin.xml；
+     *  2. `PluginHost.snapshot()`——首次调用触发 `ensureInitialized()`，
+     *     全量扫描 `files/plugins/`，每个插件目录都要读 manifest.json、
+     *     plugin.js、规则表与数据表。
+     * 这些原来全挤在 `onCreatePreferences` 的主线程里连着跑（`whenSynced`
+     * 内部虽然用了 `lifecycleScope.launch`，块内代码仍在 Main），合起来就是
+     * 「全新安装后第一次进插件页卡一下」。
+     *
+     * 【不等 sync】进页面时如果引擎还没起来，`synced` 是 false——等它等于等
+     * 引擎启动，可能好几秒。不等：先按上一次 sync 的旧数据把列表画出来，
+     * 另由 [armSyncWatcher] 在 sync 完成后静默刷一版。
+     *
+     * @param force true = 无条件重建（安装完成、点了重新加载、sync 追赶）；
+     *              false = 只有检测结果变化才重建（onResume、安装广播）。
+     */
+    private fun loadPluginList(force: Boolean) {
+        loadJob?.cancel()
+        loadJob = lifecycleScope.launch {
+            val (newSynced, newDetected, appPlugins) = withContext(Dispatchers.IO) {
+                // PackageManager 查询与插件目录扫描都不该占主线程
+                // getSyncedPluginSet() 返回的是 DataManager 内部那两个**可变集合本身**，
+                // 拿回主线程画列表时 fcitx 线程可能正在 sync() 里改它。这里拷一份带走。
+                val s = DataManager.getSyncedPluginSet()
+                Triple(
+                    DataManager.PluginSet(s.loaded.toSet(), s.failed.toMap()),
+                    DataManager.detectPlugins(),
+                    org.fcitx.fcitx5.android.plugin.PluginHost.snapshot()
+                )
+            }
+            val newSig = appPluginSig(appPlugins)
+            if (!force && detected == newDetected && lastAppPluginSig == newSig) return@launch
+            detected = newDetected
+            lastAppPluginSig = newSig
+            preferenceScreen = createPreferenceScreen(newSynced, appPlugins)
+            // 引擎若尚未完成本次 sync，挂上追赶刷新；已 sync 则无操作
+            armSyncWatcher()
+        }
+    }
+
+    /**
+     * 首帧占位屏。
+     *
+     * `onCreatePreferences` 返回前必须已经 set 过 preferenceScreen，否则列表区
+     * 一片空白——用户分不清是在加载还是坏了。先摆一屏「正在加载」，
+     * 真正的列表由 [loadPluginList] 扫完后替换。
+     */
+    private fun createLoadingScreen(): PreferenceScreen =
+        preferenceManager.createPreferenceScreen(requireContext()).apply {
+            addPreference(
+                R.string.plugin_loading_title,
+                getString(R.string.plugin_loading_summary),
+                icon = R.drawable.ic_baseline_extension_24
+            )
         }
 
+    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+        // 先出占位屏，再让后台去付扫描的账
+        preferenceScreen = createLoadingScreen()
+        loadPluginList(force = true)
+    }
+
+    /** 应用级（.meng）插件签名：id + 版本 + 运行状态 */
+    private fun appPluginSig(appPlugins: List<PluginInfo>): List<String> =
+        appPlugins.map { "${it.manifest.id}:${it.manifest.version}:${it.state}" }
+
     private fun refreshPreferencesWhenNeeded() {
-        DataManager.whenSynced {
-            val newDetected = DataManager.detectPlugins()
-            val newAppPluginSig = appPluginSig()
-            if (detected != newDetected || lastAppPluginSig != newAppPluginSig) {
-                detected = newDetected
-                lastAppPluginSig = newAppPluginSig
-                preferenceScreen = createPreferenceScreen()
-            }
-        }
+        loadPluginList(force = false)
     }
 
     override fun onResume() {
@@ -157,21 +230,22 @@ class PluginFragment : PaddingPreferenceFragment() {
         requireContext().unregisterReceiver(packageChangeReceiver)
     }
 
-    private fun createPreferenceScreen(): PreferenceScreen =
+    private fun createPreferenceScreen(
+        syncedSet: DataManager.PluginSet,
+        appPlugins: List<PluginInfo>
+    ): PreferenceScreen =
         preferenceManager.createPreferenceScreen(requireContext()).apply {
-            if (synced != detected) {
+            if (syncedSet != detected) {
                 addPreference(R.string.plugin_needs_reload, icon = R.drawable.ic_baseline_info_24) {
+                    // 先挂回调再重启引擎：反过来的话可能错过这次 sync，列表就停在旧数据上
                     DataManager.addOnNextSyncedCallback {
-                        synced = DataManager.getSyncedPluginSet()
-                        detected = DataManager.detectPlugins()
-                        preferenceScreen = createPreferenceScreen()
+                        lifecycleScope.launch { loadPluginList(force = true) }
                     }
                     // DataManager.sync and and restart fcitx
                     FcitxDaemon.restartFcitx()
                 }
             }
-            val (loaded, failed) = synced
-            val appPlugins = org.fcitx.fcitx5.android.plugin.PluginHost.snapshot()
+            val (loaded, failed) = syncedSet
             val hasEnginePlugins = loaded.isNotEmpty() || failed.isNotEmpty()
             if (!hasEnginePlugins && appPlugins.isEmpty()) {
                 // use PreferenceCategory to show a divider below the "reload" preference

@@ -170,6 +170,31 @@ object FcitxDaemon {
      */
     fun getFirstConnectionOrNull() = clients.firstNotNullOfOrNull { it.value }
 
+    /**
+     * 引擎状态条 action 的**缓存快照**（不跨线程、不排引擎队列）。
+     *
+     * 【为什么需要这条通路】
+     * [FcitxConnection.runImmediately] 的实现是 `runBlocking(lifeCycleScope.coroutineContext)`，
+     * 它会把**调用线程原地挂住**，等被调度的协程跑完才返回——接口注释也明确限定了用途：
+     * 「Use this function only for non-blocking operations like accessing eventFlow」。
+     * 而 `statusArea()` 内部是 `withContext(dispatcher)` 切到 fcitx-main 执行 JNI，
+     * 属于「要排队等引擎」的操作。插件面板跑在 Dispatchers.Default 上，
+     * 于是每开一次面板就要跨线程排一次引擎队列。
+     *
+     * 但状态条内容是引擎**主动推**过来的：`FcitxEvent.StatusAreaEvent` 到达时
+     * `statusAreaActionsCached` 已经更新，与 `statusArea()` 现算的完全同源
+     * （前者就是后者的推送版本）。候选栏 InputView 也是直接读这个字段。
+     * 所以面板侧只需要一个能读到它的入口，不需要走 runImmediately。
+     *
+     * 无客户端连接（引擎未起/主应用侧冷启）时返回 null，调用方按「拿不到」降级。
+     * 这里用 [clients] 非空做前置判断：只要有过连接，[realFcitx] 必然已构造，
+     * 不会因为读缓存而反过来触发 Fcitx 对象创建。
+     */
+    fun cachedStatusAreaActionsOrNull(): Array<org.fcitx.fcitx5.android.core.Action>? =
+        lock.withLock {
+            if (clients.isEmpty()) null else realFcitx.statusAreaActionsCached
+        }
+
 
     private const val CHANNEL_ID = "fcitx-daemon"
     private var RESTART_ID = 0

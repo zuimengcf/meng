@@ -42,8 +42,16 @@ class ScriptPlugin private constructor(
     private val pinyinJson: String?,
     /** 可选 data.json 转换数据（拼接为全局 __DATA__；null 则不含） */
     private val dataJson: String?,
-    /** 可选词典分类文件（dict.txt / dict_*.txt，宿主侧流式按需查询，不整读进堆；空则无词典） */
-    private val dictFiles: List<File>,
+    /** 可选词典分类文件（dict.txt / dict_*.txt，宿主侧流式按需查询，不整读进堆；空则无词典）
+     *
+     * 【为什么是 var 且带目录】词典文件可能在插件加载**之后**才出现：
+     * LUADICT 通道会在运行时把 Rime lua 数据转成 dict_*.txt 落进插件目录
+     * （如万象车牌 → dict_car.txt）。若把加载时的 listFiles 结果存成 val 快照，
+     * 之后新写的文件永远查不到——车牌导入成功但搜不出东西，就是这个原因。
+     * 这里保留目录 + 加载时快照，查询前用 [refreshDictFiles] 现扫一次。 */
+    private var dictFiles: List<File>,
+    /** 词典所在目录（插件自己的目录）；运行时重扫文件用 */
+    private val dictDir: File?,
 ) : Plugin, PasteTransformHook, KeyCommitHook {
 
     /** 懒创建且复用的 QuickJS 引擎：数据随 load 一次常驻 */
@@ -134,6 +142,53 @@ class ScriptPlugin private constructor(
         val r = rulesJson?.length ?: 0
         val dict = dictFiles.sumOf { it.length() }
         return d + p + r + dict > 256 * 1024
+    }
+
+    /**
+     * 按 manifest.rimeLua 把万象 lua 数据同步成 dict_*.txt —— **按需触发**。
+     *
+     * 【为什么不再放在 panelModelOf 里无条件执行】那里是「每次渲染面板」的必经之路，
+     * 而它扫的是万象 tips_show.txt 全表，按四条声明各扫一遍（车牌那条还要逐行
+     * 判方向 + merge 去重），首次还要建 SQLite 库。首屏六页完全不查词典，
+     * 却被迫等这笔账付完——这就是白屏/慢的直接来源。
+     *
+     * 挪到这里之后的行为：
+     *   - 首屏：不触发，面板秒开；
+     *   - 点「数据」类目：第一次触发，生成四份 txt + 建库，之后永远命中快路径；
+     *   - 装完插件的后台预热（[PluginHost.prewarmPanel]）已经把这一步跑掉，
+     *     所以真到点「数据」时通常也是快的。
+     *
+     * 【为什么每次查询都调也不怕】syncDeclared 对每份产物先 stat 比对，
+     * 源不比产物新就直接 continue，N 次 stat 而已。
+     */
+    private fun syncRimeLuaIfNeeded() {
+        val specs = manifest.rimeLua
+        if (specs.isEmpty()) return
+        runCatching { RimeLuaDict.syncDeclared(manifest.id, specs) }
+            .onFailure { Timber.w("sync rimeLua ${manifest.id}: ${it.message}") }
+    }
+
+    /**
+     * 预热词典库：把 dict_*.txt 灌进 dict.db（首次是建库）。
+     *
+     * 【为什么单独于 [warmUp]】两者建的是完全不同的东西：warmUp 建的是
+     * QuickJS 运行时（执行插件脚本），本方法建的是 SQLite 缓存（查询词条）。
+     * 面板一打开就要查词典（数据页首屏、分组下钻），而建库是「读全部 txt +
+     * 事务批量插入 + 建索引」，四份数据加起来是秒级——懒到第一次查询才做，
+     * 用户点「车牌」后要盯着空面板等。
+     *
+     * 【为什么可以在后台随便建】[ensureDictDb] 内部有 [dictDbLock] 与
+     * [dictDbBuilding] 双重保护：这里正在建时，并发的查询会拿到 null 走
+     * 「稍后重试」分支，不会读到半成品，也不会重复建库。
+     *
+     * 失败吞掉：建库失败时 ensureDictDb 下次仍会重试，且查询会退化成空数组，
+     * 与不预热时的行为一致，不应因此影响插件可用性。
+     */
+    fun warmDict() {
+        if (dictDir == null) return
+        refreshDictFiles()
+        if (dictFiles.isEmpty()) return
+        runCatching { ensureDictDb() }
     }
 
     /**
@@ -331,8 +386,16 @@ class ScriptPlugin private constructor(
     fun panelModel(query: String? = null, ctxJson: String? = null): String? {
         if (manifest.action != "panel") return null
         if (manifest.ui == "free") return null // 自由绘制需另行申请许可，见 PluginStatus.kt
+        // 【分段计时】面板首屏卡顿曾因「ctx 注入里混进一次跨线程同步」而无法定位：
+        // release 包日志里既没有插件侧耗时，也没有 fcitx 排队告警，只能靠读代码猜。
+        // 这里按阶段打一条 INFO（ConciseTree 放行 INFO，且带线程名），
+        // 下次再从日志就能直接看出钱花在「加载引擎 / 攒 ctx / 跑脚本」哪一段。
+        val tStart = android.os.SystemClock.elapsedRealtime()
+        // engine 阶段耗时：必须在 try 外声明，finally 里才读得到
+        var tEngine = tStart
         return try {
             val qjs = engine()
+            tEngine = android.os.SystemClock.elapsedRealtime()
             // ctx 构建：每一步独立兜底，**绝不让某个可选字段的异常拖垮 settings**。
             // 历史教训：早先用一个 runCatching 包住全部注入，searchDict 返回 null 导致
             // JSONArray(null) 抛 NPE，整块回退到原始 ctxJson（ACTION 路径下只有
@@ -341,8 +404,43 @@ class ScriptPlugin private constructor(
                 val o = if (ctxJson != null) org.json.JSONObject(ctxJson) else org.json.JSONObject()
                 if (!o.has("query")) o.put("query", query ?: "")
                 if (!o.has("results")) {
+                    // ACTION 点按参数里的 q 优先于输入框全文。
+                    //
+                    // 【为什么必须分两个来源】二级页下钻（点「赣」→ 列出该省号段）
+                    // 靠的是点击参数，而不是输入框：用户点面板时输入框往往是空的，
+                    // 用 query 去查只会返回空数组，二级页永远一片空白。
+                    // 反过来首屏（AI 助手那类）要的是输入框全文，没有 action 时仍走 query。
+                    val actionQ = runCatching {
+                        o.optJSONObject("action")?.optString("q", "") ?: ""
+                    }.getOrDefault("")
+                    // action.all = true：不要查询结果，要「整个词表」。
+                    //
+                    // 【为什么单开一条】有些类目无法分组（化学元素 118 条，元素名首字
+                    // 两两不同），只能一次列全；而按 q 查询必须有查询词，面板里没有输入时
+                    // 拿不到任何东西。这里直接扫表，是通用能力，宿主不判断业务。
+                    val wantAll = runCatching {
+                        o.optJSONObject("action")?.optBoolean("all", false) ?: false
+                    }.getOrDefault(false)
+                    // action.src：只列来自该词典文件的条目（如 "dict_chem.txt"）。
+                    // 四类数据共用一张 dict 表，不限来源会把车牌/人物一起倒出来。
+                    val allSrc = runCatching {
+                        o.optJSONObject("action")?.optString("src", "") ?: ""
+                    }.getOrDefault("")
+                    val searchQ = if (actionQ.isNotEmpty()) actionQ else (query ?: "")
                     // searchDict 对无词典文件的插件返回 null；JSONArray(null) 会抛 NPE
-                    o.put("results", org.json.JSONArray(searchDict(query ?: "") ?: "[]"))
+                    //
+                    // 上限放宽到 60：默认 20 条是按「输入法候选」估的，
+                    // 而面板是要把一批数据**摊开成按钮列表**——
+                    // 车牌有 31 个省级分组（首屏目录）、单个省最多 24 个号段，
+                    // 用 20 会把省份列表砍掉 11 个（用户看到「怎么少了几个省」），
+                    // 把「粤」的 24 个号段砍掉 4 个。
+                    // 60 覆盖「一个分组的全部号段」且不会把面板撑爆。
+                    o.put(
+                        "results",
+                        org.json.JSONArray(
+                            (if (wantAll) listDict(panelDictMax, allSrc) else searchDict(searchQ, panelDictMax, allSrc)) ?: "[]"
+                        ),
+                    )
                 }
                 o
             }.getOrElse {
@@ -358,6 +456,17 @@ class ScriptPlugin private constructor(
             if (!effCtx.has("clipboard")) {
                 runCatching { recentClipboardForPanel() }.getOrNull()?.let { effCtx.put("clipboard", it) }
             }
+            // 引擎状态条 action（万象 switches 等）：注入 ctx.actions
+            //
+            // 【为什么不给插件自己读】插件沙箱没有 fcitx 连接，也拿不到 Action 结构。
+            // 而宿主侧早已把万象 schema 的 switches 注册成 fcitx5 Action
+            // （updateActionsForSchema → fcitx-rime-<schema>-<option>），
+            // 插件要做「一键切注释/繁简/字符集」，唯一需要的就是这张表 + 一个能激活它的通道。
+            // 这里只搬运，不做任何业务判断：开关是开是关、有几个子项（注释三态），
+            // 全由 fcitx 现算，万象改了 switches 插件自动跟着变。
+            if (!effCtx.has("actions")) {
+                runCatching { statusAreaActionsForPanel() }.getOrNull()?.let { effCtx.put("actions", it) }
+            }
             // 实验性：剪贴板图片（data URL，最多两张）。仅在插件设置了 clipboardImage 键时注入——
             // 读图要额外做解码+编码，没这个需求的插件（绝大多数）不该为它付延迟代价。
             if (!effCtx.has("clipboardImages") && PluginHost.settingOf(manifest.id, "clipboardImage", "false") == "true") {
@@ -367,6 +476,52 @@ class ScriptPlugin private constructor(
                         // 单值兼容：老脚本按字符串读 ctx.clipboardImage（取最新一张）
                         effCtx.put("clipboardImage", list[0])
                     }
+            }
+            // 码制清单（ctx.formats）：插件「生成/识别」页的码制选项来自这里，
+            // 插件不硬编码任何码制名——宿主升级 ZXing 后新增的码制自动出现。
+            // 体积很小（十几个对象），无条件注入。
+            if (!effCtx.has("formats")) {
+                runCatching {
+                    val arr = org.json.JSONArray()
+                    for (f in org.fcitx.fcitx5.android.plugin.CodeMaker.FORMATS) {
+                        arr.put(org.json.JSONObject()
+                            .put("id", f.id)
+                            .put("label", f.label)
+                            .put("encode", f.canEncode)
+                            .put("decode", f.canDecode))
+                    }
+                    effCtx.put("formats", arr)
+                }
+            }
+            // 插件目录里的图片文件名（ctx.images）：让插件能把「可选素材」列出来。
+            //
+            // 【为什么需要】像中心 logo 这类参数，值是「插件目录里的一个文件名」——
+            // 用户看不到目录里有什么，只能去设置里手打，打错一个字母就静默不加 logo。
+            // 把清单交给插件，它就能把这些文件排成可点的选项。
+            //
+            // 排除 code_*.png：那是码图生成器的产出（每调一次样式就多一张），
+            // 不是用户素材，列为 logo 候选只会把真正的头像挤满屏。
+            if (!effCtx.has("images")) {
+                runCatching {
+                    val dir = java.io.File(
+                        org.fcitx.fcitx5.android.utils.appContext.filesDir,
+                        "plugins/${manifest.id}",
+                    )
+                    val arr = org.json.JSONArray()
+                    dir.listFiles()
+                        ?.filter { it.isFile && it.canRead() }
+                        ?.map { it.name }
+                        ?.filter { n ->
+                            val low = n.lowercase()
+                            (low.endsWith(".png") || low.endsWith(".jpg") ||
+                                low.endsWith(".jpeg") || low.endsWith(".webp"))
+                        }
+                        ?.filter { !it.startsWith("code_") }
+                        ?.sorted()
+                        ?.take(PLUGIN_IMAGES_MAX)
+                        ?.forEach { arr.put(it) }
+                    effCtx.put("images", arr)
+                }
             }
             var ctx = effCtx.toString()
             var model: String? = null
@@ -403,8 +558,12 @@ class ScriptPlugin private constructor(
                 ctx = runCatching {
                     mergeNetResponses(ctx, netResponses)
                 }.getOrElse { e ->
-                    lastError = "回喂网络结果失败：" + (e.message ?: e.javaClass.simpleName)
-                    return panelError(lastError!!)
+                    // 这里不再写 lastError!!：上一行刚赋了非空字符串，
+                    // 编译器已把它收窄成 String，再断言一次是空操作，
+                    // 只会留下「Unnecessary non-null assertion」的噪声。
+                    val msg = "回喂网络结果失败：" + (e.message ?: e.javaClass.simpleName)
+                    lastError = msg
+                    return panelError(msg)
                 }
                 // 【容量守卫】引擎单次调用有输入上限，而每个响应体各自可到 1MB：
                 // 三阶链路累积 3 个响应时会超限，qjs.call 直接抛 TOO_LARGE，
@@ -432,6 +591,15 @@ class ScriptPlugin private constructor(
         } catch (e: Exception) {
             Timber.w("ScriptPlugin ${manifest.id} renderPanel failed: ${e.message}")
             null
+        } finally {
+            // 一行看到全景：engine=建/取引擎耗时，ctx=攒上下文（含词典查询、剪贴板、
+            // 状态条），total=整次渲染。卡在哪一段一眼可判，不必再读代码猜。
+            // 只在面板路径打（粘贴管线高频，不适合每次留痕）。
+            val now = android.os.SystemClock.elapsedRealtime()
+            Timber.i(
+                "panel ${manifest.id}: engine=${tEngine - tStart}ms " +
+                    "ctx=${now - tEngine}ms total=${now - tStart}ms"
+            )
         }
     }
 
@@ -602,6 +770,64 @@ class ScriptPlugin private constructor(
     }
 
     /**
+     * 引擎状态条 action 表（面板 ctx.actions 用）：把 fcitx 现算的 action 转成 JSON。
+     *
+     * 【用途】万象把 schema 的 switches（表情 / 简繁 / 注释三态 / 字符集 / 提示 / 简码……）
+     * 交给 fcitx 注册成 Action（见 rimeengine.cpp updateActionsForSchema）。
+     * 插件要「一键切」只需要这张表和一个激活通道，不需要任何内置数据：
+     * 开关叫什么、有几档、当前是哪一档，全部由 fcitx 现算，万象更新后自动跟随。
+     *
+     * 输出结构（与服务端 Action 一一对应，插件侧只读这几个字段就够画 UI）：
+     *   [{ id, name, shortText, isChecked, menu?: [{ id, shortText, isChecked }] }]
+     *   - name：注册名 fcitx-rime-<schema>-<option>，**稳定**，适合做去重/筛选键；
+     *   - shortText：显示文本，会随状态翻转（"表情关 → 表情开"），只用来给用户看；
+     *   - menu：三态/多态开关的子项（注释 = 注释关/有声调/无声调），点击用子项 id。
+     *
+     * 【降级】无 fcitx 连接（引擎未起/主应用侧冷启）时返回 null，
+     * 插件读到 ctx.actions 缺失就不显示开关页——不做假数据兜底。
+     */
+    private fun statusAreaActionsForPanel(): org.json.JSONArray? {
+        // 【必须读缓存字段，不能调 statusArea()】
+        //
+        // runImmediately 的实现是 runBlocking(lifeCycleScope.coroutineContext)：它会把
+        // 当前线程原地挂住，直到 fcitx 引擎线程把活干完。接口注释写得很清楚——
+        // 「Use this function only for non-blocking operations like accessing eventFlow」。
+        //
+        // 而 statusArea() 内部是 withFcitxContext { getFcitxStatusAreaActions() }，
+        // 即 withContext(dispatcher) 切到 fcitx-main（引擎事件循环的单线程）再回来。
+        // 面板首屏跑在 Dispatchers.Default 上，于是「每打开一次面板」都要跨线程排一次
+        // 引擎队列 —— 引擎正在处理输入/候选时这笔等待会放大到肉眼可见，
+        // 表现为所有面板型插件首屏都卡在「正在准备面板…」。这是本注入引入的回归。
+        //
+        // 状态条内容是引擎主动推的：FcitxEvent.StatusAreaEvent 到达时
+        // statusAreaActionsCached 已更新，与 statusArea() 现算的同源。
+        // 直接读缓存，不跨线程、不排队（候选栏 InputView 也是这么取的）。
+        val actions = runCatching {
+            org.fcitx.fcitx5.android.daemon.FcitxDaemon.cachedStatusAreaActionsOrNull()
+        }.getOrNull() ?: return null
+        if (actions.isEmpty()) return null
+        val arr = org.json.JSONArray()
+        actions.forEach { arr.put(actionToJson(it)) }
+        return arr
+    }
+
+    /** 单个 Action → JSON（递归带菜单）；跳过分隔符——插件不需要画子菜单分割线 */
+    private fun actionToJson(a: org.fcitx.fcitx5.android.core.Action): org.json.JSONObject {
+        val o = org.json.JSONObject()
+            .put("id", a.id)
+            .put("name", a.name)
+            .put("shortText", a.shortText)
+            .put("isChecked", a.isChecked)
+        val menu = a.menu
+        if (!menu.isNullOrEmpty()) {
+            val sub = org.json.JSONArray()
+            menu.forEach { m -> if (!m.isSeparator) sub.put(actionToJson(m)) }
+            if (sub.length() > 0) o.put("menu", sub)
+        }
+        return o
+    }
+
+    /**
      * 最近 10 分钟内的剪贴板文本（面板 ctx.clipboard 用）：**按时间顺序、全部**，不只最新一条。
      * - 时间顺序：从早到晚用 "\n" 连接，让 AI 看到「先复制了什么、后复制了什么」的先后关系；
      * - 全部：只要在 [CLIPBOARD_WINDOW_MS] 窗口内就带上，不按条数截断——
@@ -614,10 +840,15 @@ class ScriptPlugin private constructor(
     private fun recentClipboardForPanel(): String? = runCatching {
         val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
         val now = System.currentTimeMillis()
-        // getAllByTimeDesc() 是「新→旧」；取窗口内全部后 reverse 成「旧→新」
-        val items = kotlinx.coroutines.runBlocking { mgr.getAllByTimeDesc() }
-            .filter { !it.sensitive && !it.type.startsWith("image/") && it.text.isNotBlank() }
-            .filter { (now - it.timestamp) in 0..CLIPBOARD_WINDOW_MS }
+        // 【窗口条件下推到 SQL】原来取 getAllByTimeDesc() 全表再在内存里筛窗口，
+        // 面板每次渲染都要把整张剪贴板表读一遍——历史越多越慢，而窗口外的行一条都用不上。
+        // CLIPBOARD_ENTRY_SCAN_LIMIT 只兜极端情况（10 分钟内真刷了上千条），
+        // 正常使用时这一步是「索引上取十几行」。
+        // 返回已是「新→旧」，下面 reverse 成「旧→新」。
+        val items = kotlinx.coroutines.runBlocking {
+            mgr.getRecentTextSince(now - CLIPBOARD_WINDOW_MS, now, CLIPBOARD_ENTRY_SCAN_LIMIT)
+        }
+            .filter { !it.sensitive && it.text.isNotBlank() }
             .asReversed()
         if (items.isNotEmpty()) {
             // 从最新往回收，保证超长时丢的是最旧的那条（当前要处理的通常是最后复制的）
@@ -658,12 +889,12 @@ class ScriptPlugin private constructor(
     private fun clipboardImagesForPanel(): List<String> = runCatching {
         val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
         val now = System.currentTimeMillis()
-        val entries = kotlinx.coroutines.runBlocking { mgr.getAllByTimeDesc() }
-            .filter {
-                !it.sensitive && it.type.startsWith("image/") &&
-                    !it.imagePath.isNullOrBlank() &&
-                    (now - it.timestamp) in 0..CLIPBOARD_WINDOW_MS
-            }
+        // 同 recentClipboardForPanel：窗口 + 类型条件下推到 SQL，LIMIT 直接作用在图片集合上。
+        // 否则文本条目一多，就会把真正的图片挤出 LIMIT 范围（刚复制的图反而不进面板）。
+        val entries = kotlinx.coroutines.runBlocking {
+            mgr.getRecentImagesSince(now - CLIPBOARD_WINDOW_MS, now, CLIPBOARD_IMAGE_MAX_COUNT)
+        }
+            .filter { !it.sensitive && !it.imagePath.isNullOrBlank() }
             .take(CLIPBOARD_IMAGE_MAX_COUNT)
         entries.mapNotNull { e ->
             val f = java.io.File(e.imagePath!!)
@@ -747,9 +978,24 @@ class ScriptPlugin private constructor(
      *
      * 返回 JSON 数组 [{word, def}]。query 为空 → 空数组。无 dict.txt → null。
      */
-    fun searchDict(query: String, maxResults: Int = 20): String? {
+    fun searchDict(query: String, maxResults: Int = 20, srcFilter: String = ""): String? {
+        // 【空查询直接返回，且**不同步数据**】
+        //
+        // 面板首屏（常用/历法/工具/统计/设置/说明）的 ctx.results 就是拿空 query
+        // 查出来的，宿主每次渲染都会走这个方法。若在这里同步 rimeLua，等于
+        // 「只点开面板看一眼」就要把万象 tips_show.txt 扫四遍 + 建 dict.db——
+        // 而首屏一个字都不需要词典。这正是「第一次打开很慢」的主因：
+        // 用户想快速点个日期，却先替「数据」页付了全量建库的钱。
+        if (query.isBlank()) {
+            refreshDictFiles()
+            return if (dictFiles.isEmpty()) null else "[]"
+        }
+        // 真要用词典了（数据页首屏点类目、二级下钻、输入框全文匹配）才同步。
+        // syncDeclared 内部对每份产物只做一次 stat，已是最新就直接跳过。
+        syncRimeLuaIfNeeded()
+        // 现扫一次：上面可能刚写出新的 dict_*.txt（如 dict_car.txt）
+        refreshDictFiles()
         if (dictFiles.isEmpty()) return null
-        if (query.isBlank()) return "[]"
         val db = ensureDictDb() ?: return "[]"
         val q = query.trim()
         return runCatching {
@@ -757,17 +1003,68 @@ class ScriptPlugin private constructor(
             val seen = java.util.HashSet<String>()
             // 长文本（输入框全文）：最大正向匹配找词条
             if (q.length > 8) {
-                scanTextMatches(db, q, out, seen, maxResults)
+                scanTextMatches(db, q, out, seen, maxResults, srcFilter)
                 return@runCatching out.toString()
             }
             // 短 query：精确 → 前缀 → 子串 → 释义反查
-            addExact(db, q, out, seen, maxResults)
-            if (out.length() < maxResults) addPrefix(db, q, out, seen, maxResults)
+            addExact(db, q, out, seen, maxResults, srcFilter)
+            if (out.length() < maxResults) addPrefix(db, q, out, seen, maxResults, srcFilter)
             if (out.length() < maxResults && q.length <= 6) {
-                addSubstring(db, q, out, seen, maxResults)
+                addSubstring(db, q, out, seen, maxResults, srcFilter)
             }
             if (out.length() < maxResults && manifest.dictDefSearch) {
-                addDefReverse(db, q, out, seen, maxResults)
+                addDefReverse(db, q, out, seen, maxResults, srcFilter)
+            }
+            out.toString()
+        }.getOrNull() ?: "[]"
+    }
+
+    /**
+     * 列出词典里的全部条目（最多 [maxResults] 条，按 word 排序）。
+     *
+     * 【为什么需要】有些数据类目天生无法分组：万象的化学元素 118 条，
+     * 元素名首字两两不同（氢/氦/锂/铍…），按首字分出来的组每组只有 1 条，
+     * 画成「先选分组再选条目」两级页反而多一次点击、还看不出顺序。
+     * 这类数据只能一次性列全。
+     *
+     * 【和 searchDict 的分工】searchDict 是「查一个词得一批结果」；
+     * 本方法是「把词表摊开」。前者靠 q 驱动（q 为空宿主就不查），
+     * 面板里没有任何输入时拿不到东西——这正是分组首屏的困境。
+     * 这里直接扫表，不依赖查询词，是宿主提供的通用能力（不判断业务）。
+     *
+     * @param srcFilter 只列来自指定词典文件（如 "dict_chem.txt"）的条目；空则全表。
+     *                  【为什么要按来源过滤】四类数据共用一张 dict 表，一次列全
+     *                  若不限定来源，会把车牌、人物、化学式一起倒出来——
+     *                  用户点「化学元素」却看到粤B。src 是文件事实，不含业务语义。
+     *
+     * 【排序为什么分两种】指定 src 时按 seq（源文件顺序）：
+     * 化学元素在 tips_show.txt 里就是按原子序数排的（氢氦锂铍硼碳氮氧…），
+     * 而 ORDER BY word 会排成「氖 氙 氟 氡 氢 氦 氧」，用户按周期表找元素根本对不上。
+     * 未指定 src（全表列全）时按 word：跨文件没有统一的时间顺序，字典序更好找。
+     *
+     * 返回格式与 [searchDict] 一致（JSON 数组，元素为 {word,def}），
+     * 插件侧不需要写两套解析。
+     */
+    fun listDict(maxResults: Int = 200, srcFilter: String = ""): String? {
+        // 列全表是「数据」页的特征用法（化学元素/化学式一次列全），必然需要词典
+        syncRimeLuaIfNeeded()
+        refreshDictFiles()
+        if (dictFiles.isEmpty()) return null
+        val db = ensureDictDb() ?: return "[]"
+        val max = maxResults.coerceIn(1, 2000)
+        return runCatching {
+            val out = org.json.JSONArray()
+            val (sql, args) = if (srcFilter.isNotEmpty()) {
+                // 按类目列全：保留源文件顺序（元素周期表序、号段自然序）
+                "SELECT word, def FROM dict WHERE src = ? ORDER BY seq LIMIT ?" to
+                    arrayOf(srcFilter, max.toString())
+            } else {
+                "SELECT word, def FROM dict ORDER BY word LIMIT ?" to arrayOf(max.toString())
+            }
+            db.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    out.put(org.json.JSONObject().put("word", c.getString(0)).put("def", c.getString(1)))
+                }
             }
             out.toString()
         }.getOrNull() ?: "[]"
@@ -813,17 +1110,45 @@ class ScriptPlugin private constructor(
         }
     }
 
-    /** 从全部 dict_*.txt 流式构建 dict.db（TEXT 列 + 主键 B-tree，事务批量插入） */
+    /**
+     * 从全部 dict_*.txt 流式构建 dict.db（TEXT 列 + 主键 B-tree，事务批量插入）。
+     *
+     * 【为什么多一列 src】四类数据（车牌 / 化学 / 化学式 / 人物）各写一个 dict_*.txt，
+     * 全部汇进同一张表。而面板有「把某一类一次列全」的需求（化学元素 119 条无法分组），
+     * 只看 word 分不出这条属于哪一类。src 记来源文件名（dict_car.txt 等），
+     * 是**事实而非业务判断**：宿主不知道「化学」是什么，只知道它来自哪个文件。
+     *
+     * 【为什么多一列 seq】ORDER BY word 是按 Unicode 码位排的，化学元素会被排成
+     * 「氖 氙 氟 氡 氢 氦 氧」——完全不是周期表顺序（氢氦锂铍硼碳氮氧…），
+     * 而成表顺序是源文件顺序，恰好就是万象给的顺序（元素按原子序数）。
+     * seq 记插入序号，[listDict] 按类目列全时用它还原源顺序。
+     * 这不是业务判断，只是「别把作者排好的顺序打乱」。
+     *
+     * 【主键仍是 word】已核对四类的 word 两两不重叠（化学/化学式/人物 0 交集），
+     * 同名在词典语义上本就该合并，所以不加复合主键、不破坏现有点查索引。
+     */
     private fun buildDictDb(srcs: List<File>, dst: File): SQLiteDatabase? {
         Timber.i("ScriptPlugin ${manifest.id} building dict.db from ${srcs.size} file(s)...")
         val write = SQLiteDatabase.openOrCreateDatabase(dst, null)
         try {
-            write.execSQL("CREATE TABLE IF NOT EXISTS dict(word TEXT PRIMARY KEY, def TEXT) WITHOUT ROWID")
-            val stmt = write.compileStatement("INSERT OR IGNORE INTO dict VALUES (?,?)")
+            // 先删后建：本方法只在「删库重建」路径被调用（ensureDictDb 已 delete 过
+            // dbFile），此处理论上永远没有旧表。但 CREATE TABLE IF NOT EXISTS 对
+            // 「表已存在、列不同」是静默跳过——一旦目录里残留旧结构的 dict.db
+            // （如手工拷贝、异常中断后留的半成品），ORDER BY seq 会抛 no such column，
+            // 被 runCatching 吞成空数组，表现为「面板某页永远空白」且没有任何报错。
+            // 一行 DROP 换掉这类看不见的故障。
+            write.execSQL("DROP TABLE IF EXISTS dict")
+            write.execSQL(
+                "CREATE TABLE IF NOT EXISTS dict(" +
+                    "word TEXT PRIMARY KEY, def TEXT, src TEXT, seq INTEGER) WITHOUT ROWID"
+            )
+            write.execSQL("CREATE INDEX IF NOT EXISTS idx_dict_src ON dict(src, seq)")
+            val stmt = write.compileStatement("INSERT OR IGNORE INTO dict VALUES (?,?,?,?)")
             var count = 0
             write.beginTransaction()
             try {
                 for (src in srcs) {
+                    val srcName = src.name
                     src.bufferedReader(Charsets.UTF_8).use { r ->
                         while (true) {
                             val line = r.readLine() ?: break
@@ -832,6 +1157,8 @@ class ScriptPlugin private constructor(
                             if (tab <= 0) continue
                             stmt.bindString(1, line.substring(0, tab))
                             stmt.bindString(2, line.substring(tab + 1))
+                            stmt.bindString(3, srcName)
+                            stmt.bindLong(4, count.toLong())
                             stmt.executeInsert()
                             count++
                             if (count % 5000 == 0) {
@@ -861,20 +1188,49 @@ class ScriptPlugin private constructor(
         }.getOrNull()
     }
 
+    /** 运行时重扫词典文件：插件加载后可能新增 dict_*.txt（LUADICT 通道搬运 Lua 数据）。 */
+    private fun refreshDictFiles() {
+        val dir = dictDir ?: return
+        val now = runCatching {
+            dir.listFiles { f -> f.isFile && f.name.matches(DICT_FILE_NAME) }
+                ?.sortedBy { it.name } ?: emptyList()
+        }.getOrDefault(emptyList())
+        // 名单不变就不动，避免无谓的 volatile 写入
+        if (now.map { it.name } == dictFiles.map { it.name }) return
+        dictFiles = now
+    }
+
     fun closeDictDb() {
         synchronized(dictDbLock) {
             dictDb?.close()
             dictDb = null
+            // 关库同时重扫文件：调用方（LUADICT 通道）刚写完新的 dict_*.txt，
+            // 这里顺手把 dictFiles 快照刷新，否则下一条查询仍按旧名单走，
+            // 新文件查不到（表现为「导入成功但搜不出内容」）。
+            refreshDictFiles()
         }
     }
+
+    /**
+     * 来源过滤条件拼装：srcFilter 非空时追加 `AND src = ?`。
+     *
+     * 【为什么每个查询函数都要带】四类数据共用一张 dict 表。分组下钻（点「粤」）
+     * 若不限定来源，子串匹配 + 释义反查会把其它类目的同字条目一起捞出来，
+     * 用户点车牌却看到化学元素。src 是词典文件名，是落盘事实，不含业务语义。
+     */
+    private fun srcClause(srcFilter: String): Pair<String, Array<String>> =
+        if (srcFilter.isEmpty()) "" to emptyArray() else " AND src = ?" to arrayOf(srcFilter)
 
     /** 精确点查 */
     private fun addExact(
         db: SQLiteDatabase, q: String,
         out: org.json.JSONArray, seen: java.util.HashSet<String>, max: Int,
+        srcFilter: String = "",
     ) {
         if (out.length() >= max) return
-        db.rawQuery("SELECT word, def FROM dict WHERE word = ?", arrayOf(q)).use { c ->
+        val (extra, extraArgs) = srcClause(srcFilter)
+        db.rawQuery("SELECT word, def FROM dict WHERE word = ?$extra",
+            arrayOf(q) + extraArgs).use { c ->
             if (c.moveToFirst() && !seen.contains(c.getString(0))) {
                 seen.add(c.getString(0))
                 out.put(org.json.JSONObject().put("word", c.getString(0)).put("def", c.getString(1)))
@@ -886,11 +1242,13 @@ class ScriptPlugin private constructor(
     private fun addPrefix(
         db: SQLiteDatabase, q: String,
         out: org.json.JSONArray, seen: java.util.HashSet<String>, max: Int,
+        srcFilter: String = "",
     ) {
         if (out.length() >= max) return
         val pat = escapeLike(q) + "%"
-        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\' LIMIT ?",
-            arrayOf(pat, max.toString())).use { c ->
+        val (extra, extraArgs) = srcClause(srcFilter)
+        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra LIMIT ?",
+            arrayOf(pat) + extraArgs + max.toString()).use { c ->
             while (c.moveToNext() && out.length() < max) {
                 val w = c.getString(0)
                 if (seen.add(w)) {
@@ -904,11 +1262,13 @@ class ScriptPlugin private constructor(
     private fun addSubstring(
         db: SQLiteDatabase, q: String,
         out: org.json.JSONArray, seen: java.util.HashSet<String>, max: Int,
+        srcFilter: String = "",
     ) {
         if (out.length() >= max) return
         val pat = "%" + escapeLike(q) + "%"
-        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\' LIMIT ?",
-            arrayOf(pat, max.toString())).use { c ->
+        val (extra, extraArgs) = srcClause(srcFilter)
+        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra LIMIT ?",
+            arrayOf(pat) + extraArgs + max.toString()).use { c ->
             while (c.moveToNext() && out.length() < max) {
                 val w = c.getString(0)
                 if (seen.add(w)) {
@@ -922,12 +1282,15 @@ class ScriptPlugin private constructor(
     private fun addDefReverse(
         db: SQLiteDatabase, q: String,
         out: org.json.JSONArray, seen: java.util.HashSet<String>, max: Int,
+        srcFilter: String = "",
     ) {
         if (out.length() >= max) return
         val pat = "%" + escapeLike(q) + "%"
+        val (extra, extraArgs) = srcClause(srcFilter)
         // 逐行过滤：跳过纯拼音/纯 ASCII 释义（frost 词库大量词条 def 仅为拼音串），
         // 放宽扫描上限为 max*5 行，凑满 max 条含中文释义即停
-        db.rawQuery("SELECT word, def FROM dict WHERE def LIKE ? ESCAPE '\\'", arrayOf(pat)).use { c ->
+        db.rawQuery("SELECT word, def FROM dict WHERE def LIKE ? ESCAPE '\\'$extra",
+            arrayOf(pat) + extraArgs).use { c ->
             var scanned = 0
             while (c.moveToNext() && out.length() < max && scanned < max * 5) {
                 scanned++
@@ -947,10 +1310,13 @@ class ScriptPlugin private constructor(
     private fun scanTextMatches(
         db: SQLiteDatabase, text: String,
         out: org.json.JSONArray, seen: java.util.HashSet<String>, max: Int,
+        srcFilter: String = "",
     ) {
         val n = text.length
         // 限制扫描长度：全文过长只取前 300 字符，避免点查过多
         val limit = minOf(n, 300)
+        val (extra, extraArgs) = srcClause(srcFilter)
+        val sql = "SELECT word, def FROM dict WHERE word = ?$extra"
         var i = 0
         while (i < limit && out.length() < max) {
             var matched = false
@@ -959,7 +1325,7 @@ class ScriptPlugin private constructor(
             while (l >= 1 && !matched) {
                 val sub = text.substring(i, i + l)
                 if (!seen.contains(sub)) {
-                    db.rawQuery("SELECT word, def FROM dict WHERE word = ?", arrayOf(sub)).use { c ->
+                    db.rawQuery(sql, arrayOf(sub) + extraArgs).use { c ->
                         if (c.moveToFirst()) {
                             val w = c.getString(0)
                             if (seen.add(w)) {
@@ -987,12 +1353,30 @@ class ScriptPlugin private constructor(
         return sb.toString()
     }
 
+    /**
+     * 面板查询实际使用的条数上限（插件可在 manifest 里用 `dict:{"panelMax":N}` 覆盖）。
+     *
+     * 默认 [PANEL_DICT_MAX] 的 60 是按车牌的规模估的（31 个省级分组、单省最多 24 个号段）。
+     * 但化学元素有 119 条，且元素名首字两两不同——没法像车牌那样按首字分组下钻，
+     * 只能一次列全，60 会把 59 个元素直接砍掉，而且不报错，用户只看到「怎么少了一半」。
+     *
+     * 这是通用能力：宿主不判断业务，只把插件声明的值夹在 1..500 之间，
+     * 防止某个插件把几万行数据一次塞进 ctx 把面板撑爆。
+     */
+    private val panelDictMax: Int
+        get() = manifest.dictPanelMax.coerceIn(1, 500)
+
     companion object {
         // 数据全局变量随源码一次 load：687KB pinyin + 1.19MB data 解析耗时较长，
         // 首次加载放宽到 8s（仅一次，后续 call 复用引擎不再 load）。
         private const val SCRIPT_LOAD_TIMEOUT_MS = 8000
         private const val SCRIPT_CALL_TIMEOUT_MS = 50
         private const val PANEL_CALL_TIMEOUT_MS = 50
+        /** 面板注入 ctx.results 时的词典命中上限。
+         *  20 是「输入法候选栏」的尺度；面板要把结果摊成按钮列表，尺度不同：
+         *  车牌 31 个省级分组、单省最多 24 个号段，20 会砍掉 11 个省。
+         *  60 够覆盖最大分组，又不至于把 ctx 撑大（60 条 JSON 约 4KB）。 */
+        private const val PANEL_DICT_MAX = 60
         /** 面板插件单次调用的**输入**上限（UTF-8 字节）。
          *  引擎默认 2MB 是按「粘贴一段剪贴板」估的；面板联网插件不同——
          *  它要把搜索响应体、AI 响应体一起当 ctx 传进去，单个响应体本身就能
@@ -1026,6 +1410,19 @@ class ScriptPlugin private constructor(
         private const val NET_STALE_BODY_KEEP = 2000
         /** 面板剪贴板注入：只收 10 分钟内复制的文本（更新的才可能是当前处理对象） */
         private const val CLIPBOARD_WINDOW_MS = 10L * 60 * 1000
+
+        /**
+         * 面板注入剪贴板时，最多从库里取多少行（窗口内）。
+         *
+         * 【为什么需要】查询已经把窗口条件下推到 SQL，但「10 分钟内刷了几千条」
+         * 仍然可能发生（批量复制/脚本灌数据）。没有上限时这一下会把整段都读进内存
+         * 再逐条拼字符串，面板首屏被拖住。
+         *
+         * 取 200：正常用户 10 分钟内不会复制这么多条；真到了这个量级，
+         * 较旧的那些也早就被 [CLIPBOARD_MAX_CHARS] 的总量上限丢掉了，
+         * 多读只是白费。它只是**扫描上限**，不代表注入条数。
+         */
+        private const val CLIPBOARD_ENTRY_SCAN_LIMIT = 200
         /** 面板剪贴板注入：10 分钟内全部文本的**总量**上限。
          *  原来 4K 是按「只取最新一条」设的，现在要带多段上下文，4K 太紧；
          *  放到 32K（AI 请求体上限 2MB，32K 字符约 96KB UTF-8，安全）。
@@ -1046,10 +1443,22 @@ class ScriptPlugin private constructor(
 
         /** JPEG 编码质量：80 是视觉无损与体积的常用折中。 */
         private const val CLIPBOARD_IMAGE_QUALITY = 80
+
+        /**
+         * ctx.images 最多列多少个图片文件名。
+         *
+         * 只影响「把插件目录里的素材排成选项」这类展示用途，不是文件系统能力；
+         * 30 足够覆盖用户放几张头像/贴纸当 logo 的场景，再多面板也摆不下。
+         */
+        private const val PLUGIN_IMAGES_MAX = 30
         /** 脚本出口函数名（固定约定，见 meng-qjs README） */
         const val ENTRY_FUNCTION = "transform"
         /** 面板自绘出口函数名（action=panel 时宿主调用） */
         const val PANEL_FUNCTION = "renderPanel"
+
+        /** 词典分类文件名白名单：dict.txt / dict_cn.txt / dict_car.txt ……
+         *  与 MengPackage.DICT_ENTRY 同口径（那边管解压白名单，这里管运行时重扫）。 */
+        private val DICT_FILE_NAME = Regex("^dict[^/]*\\.txt$")
 
         /** 从目录加载脚本插件；缺 manifest.json 或 plugin.js、type!=script 返回 null */
         fun from(dir: File): ScriptPlugin? {
@@ -1069,7 +1478,7 @@ class ScriptPlugin private constructor(
             // 词典分类文件不整读：ScriptPlugin 只持 File 引用，宿主侧按需查询。
             // 支持 dict.txt + dict_*.txt 多分类文件（用户「分类储存，不单文件」需求），
             // 排序保证构建顺序稳定（dict.txt 优先，其余按名序）。
-            val dictFiles = dir.listFiles { f -> f.isFile && f.name.matches(Regex("^dict[^/]*\\.txt$")) }
+            val dictFiles = dir.listFiles { f -> f.isFile && DICT_FILE_NAME.matches(f.name) }
                 ?.sortedBy { it.name } ?: emptyList()
             return ScriptPlugin(
                 manifest = manifest,
@@ -1078,6 +1487,7 @@ class ScriptPlugin private constructor(
                 pinyinJson = pinyinText,
                 dataJson = dataText,
                 dictFiles = dictFiles,
+                dictDir = dir,
             )
         }
     }
