@@ -38,10 +38,18 @@ jobs:
         with:
           name: meng-release-apk
           path: app/build/outputs/apk/release/*.apk
+      - name: Fetch plugin bundle of matching version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          curl -fL --retry 3 -o meng-plugins-all.zip \
+            "https://github.com/zuimengcf/meng-plugins/releases/download/${GITHUB_REF_NAME}/meng-plugins-all.zip"
+          ls -la meng-plugins-all.zip
       - name: Create GitHub Release and upload APK
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/*.apk
+          files: |
+            app/build/outputs/apk/release/*.apk
+            meng-plugins-all.zip
           generate_release_notes: true
           prerelease: false
