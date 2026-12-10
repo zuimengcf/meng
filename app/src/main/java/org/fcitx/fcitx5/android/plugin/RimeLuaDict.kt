@@ -47,8 +47,29 @@ object RimeLuaDict {
      */
     private const val FINGERPRINT_FILE = "dictsync.json"
 
+    /**
+     * 转换器版本：产物格式/生成逻辑变更时递增。
+     *
+     * 【为什么必须有】指纹记的是「源文件 + 产物还在」，它回答不了
+     * 「产物是按哪一版规则生成的」。一旦改了生成逻辑（比如分组索引行从
+     * `京` 改成 `京 · 京A`），源文件没动、产物也还在，三级判定全都会说
+     * 「不用转」—— 用户装了新版 APK，面板上看到的仍是旧格式的产物。
+     * 这种「改了代码却要用户自己清数据才生效」的坑，只能靠版本号堵住：
+     * 指纹里带上版本，版本不符即视为「产物已过时」，重转一次。
+     *
+     * 递增时机：转换产物的**内容格式**变化。
+     *   v1 → 初始
+     *   v2 → 分组索引行的释义从「组字」改为「组字 · 该组首词」
+     */
+    private const val CONVERTER_VERSION = 2
+
     /** 源文件特征：两级判定的依据 */
-    private data class SrcStat(val len: Long, val mtime: Long, val sha: String)
+    private data class SrcStat(
+        val len: Long,
+        val mtime: Long,
+        val sha: String,
+        val ver: Int = 0,
+    )
 
 
     /** 转换结果：要么成功（带落盘行数），要么失败（带可读原因） */
@@ -118,17 +139,34 @@ object RimeLuaDict {
             val curMtime = src.lastModified()
             val prev = known[sp.out]
             val stat: SrcStat
-            if (prev != null && prev.len == curLen && prev.mtime == curMtime) {
-                // ① 长度与时间都没动：最快路径，连文件头都不碰
+            // 【快路径也必须确认产物还在】
+            //
+            // 旧实现只比源文件的长度与时间，产物缺了照样跳过——于是出现一个
+            // 永久空面板：插件升级时 [MengPackage] 只搬 dict.db / dictsync.json，
+            // dict_*.txt 作为「包内内容」被清掉；指纹还在、源文件又没变，
+            // 这一级直接 continue，产物永远不会再生成。之后 refreshDictFiles()
+            // 拿到空名单 → ensureDictDb() 第一句就 return null → searchDict 返回
+            // []，面板永远显示「没有取到数据」，重开面板也无济于事。
+            //
+            // 产物判据必须与下面第 ② 级一致（那里本来就查了 dst.isFile）。
+            // 长度 > 0 一并要求：写一半中断留下的空文件同样是坏产物。
+            //
+            // 【版本也在这里比】产物「在」不等于「对」：生成规则改过后，
+            // 旧产物照样躺在那里。版本不符时必须落到第 ③ 级重转，
+            // 否则改了代码却要用户手动清数据才生效。
+            val dstOk = dst.isFile && dst.length() > 0
+            val verOk = prev != null && prev.ver == CONVERTER_VERSION
+            if (prev != null && prev.len == curLen && prev.mtime == curMtime && dstOk && verOk) {
+                // ① 长度与时间都没动、产物健在且由当前版本生成：最快路径
                 next[sp.out] = prev
                 continue
             }
             // ② mtime 变了（或首次）：算内容哈希，只有内容也变了才真去转
-            stat = SrcStat(curLen, curMtime, sha256Of(src) ?: "")
+            stat = SrcStat(curLen, curMtime, sha256Of(src) ?: "", CONVERTER_VERSION)
             if (prev != null && prev.sha.isNotEmpty() && prev.sha == stat.sha &&
-                dst.isFile
+                dstOk && verOk
             ) {
-                // 内容一致、产物也还在 → 只更新指纹里的 mtime，不碰产物
+                // 内容一致、产物健在、版本也对 → 只更新指纹里的 mtime，不碰产物
                 next[sp.out] = stat
                 continue
             }
@@ -187,6 +225,9 @@ object RimeLuaDict {
                     len = v.optLong("len", -1),
                     mtime = v.optLong("mtime", -1),
                     sha = v.optString("sha", ""),
+                    // 旧版指纹里没有这个字段 → 读到 0，与 CONVERTER_VERSION 不等，
+                    // 自然走重转。这正是我们要的效果：老用户的旧产物会被自动刷新一次。
+                    ver = v.optInt("ver", 0),
                 )
             }
             out
@@ -202,7 +243,8 @@ object RimeLuaDict {
                 o.put(k, org.json.JSONObject()
                     .put("len", v.len)
                     .put("mtime", v.mtime)
-                    .put("sha", v.sha))
+                    .put("sha", v.sha)
+                    .put("ver", v.ver))
             }
             val f = File(dir, FINGERPRINT_FILE)
             val tmp = File(dir, "$FINGERPRINT_FILE.tmp")
@@ -361,13 +403,31 @@ object RimeLuaDict {
         // 目录行先写：插件查 catalog 词时，前缀匹配命中这一批，
         // 得到「有哪些分组」的完整清单（顺序 = 源文件出现顺序）。
         if (catalog.isNotEmpty()) {
-            val groups = LinkedHashSet<String>()
-            for (word in merged.keys) {
-                val g = word.firstOrNull() ?: continue
-                groups.add(g.toString())
+            // 分组索引行。`词` 是哨兵（__cat_京），`释义` 是插件要显示的标签。
+            //
+            // 【为什么不能只写组字】旧实现写 `__cat_京 \t 京`，插件照着渲染，
+            // 面板上就是一排孤零零的「京」「沪」「冀」——用户看不出这一组是什么。
+            //
+            // 【为什么不是「组字 · 该组首词」】试过，产出「京 · 京A」，一样没用：
+            // 首词只是组里随机一条，本来就在二级页里，提到首屏不增加任何信息。
+            // 用户要的是「京是哪儿的」——那正是该组所有条目共享的那个地名前缀。
+            //
+            // 【前缀从哪来】不内置任何「京→北京」的映射表（那是业务知识，宿主不该有）。
+            // 而是取该组全部释义的**最长公共前缀**：车牌的释义是「北京市」「上海崇明区」
+            // 「河北石家庄」，公共前缀自然就是「北京」「上海」「河北」。
+            // 这是纯粹的字符串事实，换个插件的分组也能算对。
+            //
+            // 【只在公共前缀够长时才用】人物类的释义是别名（赵胜 / 嬴稷），
+            // 公共前缀往往是空的或只有一个字，硬拼会得到「赵-赵胜」这种噪音。
+            // 所以前缀不足 2 字就退回只显示组字——宁可少一层信息，不说废话。
+            val groupDefs = LinkedHashMap<String, MutableList<String>>()
+            for ((word, defs) in merged) {
+                val g = word.firstOrNull()?.toString() ?: continue
+                val list = groupDefs.getOrPut(g) { mutableListOf() }
+                for (d in defs) if (d !in list) list.add(d)
             }
-            for (g in groups) {
-                sb.append(catalog).append(g).append('\t').append(g).append('\n')
+            for ((g, defs) in groupDefs) {
+                sb.append(catalog).append(g).append('\t').append(groupLabel(g, defs)).append('\n')
                 lines++
             }
         }
@@ -419,5 +479,55 @@ object RimeLuaDict {
         if (first.code !in 0x4E00..0x9FFF) return false
         // 第 2 位起必须是大写字母或连字符
         return s.drop(1).all { it in 'A'..'Z' || it == '-' || it == '/' }
+    }
+
+    /**
+     * 分组索引行的标签：`京-北京`、`沪-上海`、`冀-河北`。
+     *
+     * 【用途】它就是二级菜单的**跳转按钮**，不是内容——所以越短越好，
+     * 只要能让用户认出「这一组是什么」就够。
+     *
+     * 【为什么不内置映射表】「京→北京」是业务知识，宿主不该有。
+     * 该组释义共享的公共前缀就是现成来源。
+     *
+     * 【什么时候**不**加前缀】这是本条的关键判据，别想当然：
+     * 公共前缀只有在「这组释义确实属于同一个集合」时才有意义——车牌是地名，
+     * 京→[北京市] 前缀「北京」成立。而人物的释义是**别名**，
+     * 华→[芈戎]、春→[黄歇]、帝→[商纣王]，前缀只有一两个字，
+     * 拼出「华-芈戎」「帝-商纣王」——比不写还糟：它看着像信息，其实什么都不是。
+     *
+     * 所以判据不是「前缀够不够长」，而是「这组够不够格叫一组」：
+     *   · 组内至少 2 条不同释义 —— 只有一条时「该组共享的前缀」等于它自己，
+     *     没有归纳可言，加了就是把别名重抄一遍；
+     *   · 前缀 ≥2 字 —— 一个字的前缀（几乎都是姓氏首字）不承载信息。
+     * 两条同时满足才加前缀，否则退回裸组字。宁可少说，不说废话。
+     *
+     * 【剥行政后缀】京→「北京市」、津→「天津市」，按钮上多这两个字纯占地方，
+     * 剥掉即成「北京」「天津」。只剥市/省，不碰「区」——「上海崇明区」
+     * 剥成「上海崇明」反倒是错的。
+     */
+    private fun groupLabel(group: String, defs: List<String>): String {
+        // 只有一条释义：没有「共同点」可言，别硬拼
+        if (defs.size < 2) return group
+        var prefix = defs[0]
+        for (d in defs) {
+            if (prefix.isEmpty()) break
+            var i = 0
+            val n = minOf(prefix.length, d.length)
+            while (i < n && prefix[i] == d[i]) i++
+            prefix = prefix.substring(0, i)
+        }
+        // 行政后缀：只在前面还剩字时剥，避免前缀被剥成空
+        for (suf in listOf("市", "省")) {
+            if (prefix.length > suf.length && prefix.endsWith(suf)) {
+                prefix = prefix.dropLast(suf.length)
+                break
+            }
+        }
+        if (prefix.length < 2) return group
+        if (prefix.length > 4) prefix = prefix.take(4)
+        // 前缀与组字完全重合 → 不重复写
+        if (prefix == group) return group
+        return "$group-$prefix"
     }
 }

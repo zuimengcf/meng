@@ -25,6 +25,7 @@ import org.fcitx.fcitx5.android.ui.main.MainFragment
 import org.fcitx.fcitx5.android.ui.main.PluginDetailFragment
 import org.fcitx.fcitx5.android.ui.main.PluginFragment
 import org.fcitx.fcitx5.android.ui.main.PluginNetworkFragment
+import org.fcitx.fcitx5.android.ui.main.PluginSettingsFragment
 import org.fcitx.fcitx5.android.ui.main.settings.addon.AddonConfigFragment
 import org.fcitx.fcitx5.android.ui.main.settings.addon.AddonListFragment
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.AdvancedSettingsFragment
@@ -99,6 +100,9 @@ sealed class SettingsRoute : Parcelable {
     data object Plugin : SettingsRoute()
     @Serializable
     data class PluginDetail(val pluginId: String) : SettingsRoute()
+    /** 插件设置的分组子页：详情页设置太多时，每组折叠成入口行，点按进入这里 */
+    @Serializable
+    data class PluginSettings(val pluginId: String, val group: String) : SettingsRoute()
     @Serializable
     data object StatusAreaOrder : SettingsRoute()
     @Serializable
@@ -259,6 +263,9 @@ sealed class SettingsRoute : Parcelable {
                 label = ctx.getString(R.string.plugins)
             }
             fragment<PluginDetailFragment, PluginDetail> {
+                label = ctx.getString(R.string.plugins)
+            }
+            fragment<PluginSettingsFragment, PluginSettings> {
                 label = ctx.getString(R.string.plugins)
             }
             fragment<org.fcitx.fcitx5.android.ui.main.StatusAreaOrderFragment, StatusAreaOrder> {

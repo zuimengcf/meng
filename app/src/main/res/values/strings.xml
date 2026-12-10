@@ -393,6 +393,7 @@
     <string name="plugin_image_unsupported">This input field does not accept images</string>
     <string name="plugin_text_to_file_empty">Input field empty and clipboard has no content</string>
     <string name="plugin_text_to_file_failed">Text export failed</string>
+    <string name="plugin_text_to_file_truncated">Text is long; the image keeps only the readable leading part</string>
     <string name="plugin_setting_rejected">Plugin setting key not declared in its manifest</string>
     <string name="tts_audio_sent">Voice sent</string>
     <string name="tts_read_failed">Nothing to read from input field</string>

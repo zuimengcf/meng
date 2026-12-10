@@ -184,13 +184,28 @@ object MengPackage {
             // dict_*.txt → dict.db 全量重建。那正是本次要修的病。
             "dictsync.json",
         )
+        // dict_*.txt 也算运行时产物，必须和 dict.db / dictsync.json 同生共死。
+        //
+        // 【为什么不能只搬 db】三者是一套：dict_*.txt 是源文件转换的产物，
+        // dict.db 是 txt 建出来的索引，dictsync.json 记录「这份 txt 对应哪个源版本」。
+        // 只搬其一就会被另一处的前提判据卡死：
+        //   · 只搬 db 不搬 txt → ensureDictDb 第一句 `if (dictFiles.isEmpty()) return null`，
+        //     名单来自 refreshDictFiles 扫目录，txt 没了直接返回 null，满库的 db 轮不到打开；
+        //   · 指纹还在、源文件又没变 → syncDeclared 的快路径判定「不用转」，产物永不重建。
+        // 两条撞在一起就是「面板永远没有取到数据，重开也没用」。
+        //
+        // 按正则收而不写死名字：文件名由插件自己声明（dict_car / dict_person …），
+        // 枚举不全会漏。包里自带的 dict*.txt 会在解压时覆盖同名文件，搬回来不会盖掉新版。
+        val runtimeDictFiles = dir.listFiles { f ->
+            f.isFile && DICT_ENTRY.matches(f.name)
+        }?.map { it.name } ?: emptyList()
         // 包内图片资产（贴纸包）：这些属于包内容，不搬
         val packagedImages = imageEntries.toSet()
         val carried = ArrayList<String>()
         if (!firstInstall) {
             runCatching {
-                // 运行时产物（白名单）
-                for (name in runtimeArtifacts) {
+                // 运行时产物：固定白名单 + 插件声明的 dict_*.txt
+                for (name in runtimeArtifacts + runtimeDictFiles) {
                     val src = File(dir, name)
                     if (!src.isFile) continue
                     carryDir.mkdirs()
@@ -460,6 +475,12 @@ object MengPackage {
                                 key = key,
                                 label = so.optString("label", key),
                                 type = so.optString("type", "switch"),
+                                // number 型的区间：缺省为 null（不限制）。
+                                // 用 has() 判断而不是 optDouble 默认值，才能区分「没写」和「写了 0」。
+                                min = if (so.has("min")) so.optDouble("min") else null,
+                                max = if (so.has("max")) so.optDouble("max") else null,
+                                step = if (so.has("step")) so.optDouble("step") else null,
+                                float = so.optBoolean("float", false),
                                 options = so.optJSONArray("options")?.let { oa ->
                                     buildList {
                                         for (j in 0 until oa.length()) add(oa.getString(j))

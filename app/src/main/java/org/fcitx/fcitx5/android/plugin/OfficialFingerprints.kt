@@ -43,16 +43,19 @@ object OfficialFingerprints {
      * 旧版本行留着没有意义：装旧包的人本来就该看到「第三方」。
      */
     private val Fingerprints: Map<String, String> = mapOf(
-        // ai-assistant v1.10
-        "ai-assistant:1010000" to "271557fe35d40ac6089b2edadcc30662d0a0bbad2089d7ec79f81e5a961b6db3",
-        // art-symbols v1.7
-        "art-symbols:1007000" to "3d04be657037835c42ae17cdbe2c056d67ab5419edf414a2b343ee6faa0e388d",
+        // ai-assistant v1.14：新增 Tavily/Brave/Serper/Exa/Firecrawl/Jina 搜索与
+        // OpenAI/Claude/Gemini/Grok/Mistral/Groq/OpenRouter/Together 模型；
+        // 每家认证头/入参/响应逐一对齐；降级只在 408/429/5xx/传输层换家
+        "ai-assistant:1014000" to "5bc0fbaa13dbc2fd526b5b0a5ab63ee563bf98644c0de737ce95cbc12bd080d6",
+        // art-symbols v2.1：标签压到 ≤4 字（宿主页签平分屏宽，第 5 字起被裁）、
+        // 中文题签并入花体题签、链纹纹章并入分隔链纹、删掉与网名装饰重复的一条模板
+        "art-symbols:2001000" to "fd556f936900fb7ae250093b42784cfdefde3cf75d465a3db9e80ab314d79fb0",
         // auto-pair v1.3
         "auto-pair:1003000" to "42d546a9c3846579c288588e41fdcac71eaafdafd4f94dbd603e28a86baf6058",
         // barcode v1.10
         "barcode:1010000" to "6f51ec580f5694eb9c6e6307e84a1f0f9990cc5ff4c5d1a66f055bef51dfb341",
-        // link-tools v1.6
-        "link-tools:1006000" to "3f8687554f2ebf00a9a3f4ea87ba51e793ff85e43c0bf5b5fe1206d6d670171b",
+        // link-tools v1.7：v1.6.1/1.6.2 两个每夜版合并入正式版
+        "link-tools:1007000" to "b3227f59802aa74cbfd8db7f45a2098ad4d8a6182c14e0a10d532361024128ba",
         // juxueli v1.0
         "juxueli:1000000" to "6b8d22dff44c13f37799ef8b8095012c9b0d00af7be0e74210a9beacee573eb2",
         // repeater v1.2
@@ -63,14 +66,14 @@ object OfficialFingerprints {
         "smart-phrases:1014000" to "fd7093ab2d5a132ba8029b02d69f3ed8eef60b54fad0096a9d2d279851c52756",
         // stickers-tieba v1.5
         "stickers-tieba:1005000" to "3e68397ebfb66ed86dcf7c73258efdbc7972f6ffe39ba9aafee06e8b2371c3c8",
-        // text-to-file v1.2
-        "text-to-file:1002000" to "d9bd849820eb38b7282a80cc77a589a1ee28ecf1221d8f116ee76881e49b7688",
+        // text-to-file v1.7：首行颜色指令/渐变(含角度)/背景图；v1.7.1 修句尾颜色词被当背景色
+        "text-to-file:1007000" to "5169336d5c3089d83b95bf91b8848ad8b1a91b27b181f8edd1a1858ffe503eca",
         // text-tools v1.2
         "text-tools:1002000" to "69cd665a277ba77c0d1421d6ee42babb9a469857a847431dbad5248cb49f839b",
         // tts-voice v1.4
         "tts-voice:1004000" to "2357575d145cd3e8fb642dbcd1fedade9aaac8dfdc919af9359b59e7351f3eeb",
-        // wanxiang-assistant v1.11
-        "wanxiang-assistant:1011000" to "64e510d9f7eb60c4a38b96bffa2fc5554617ce28f294d8a704399d95fa8c6493",
+        // wanxiang-assistant v1.14：v1.12/1.13/1.13.1 累积后合入正式版
+        "wanxiang-assistant:1014000" to "8631ec5c15291c9bf912846c9baa454cc6bc8b0c732b6543184391e444d004c5",
     )
     /** 包指纹是否命中官方表（id + 版本 + 指纹三方一致；每夜版一律不查表） */
     fun isOfficial(pluginId: String, version: Int, fingerprint: String): Boolean =

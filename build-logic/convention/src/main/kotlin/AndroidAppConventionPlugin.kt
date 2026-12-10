@@ -41,10 +41,13 @@ class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
             }
             buildTypes {
                 release {
-                    // 本地编译默认跳过 R8（minify 极耗时间与内存）；需要正式压缩时
-                    // 显式传 -Pmeng.withR8 开启（CI/发版用）。
-                    isMinifyEnabled = target.providers.gradleProperty("meng.withR8").orNull == "true"
-                    isShrinkResources = target.providers.gradleProperty("meng.withR8").orNull == "true"
+                    // R8 不在这里配置。开关只有一处：app/build.gradle.kts 的
+                    // release { isMinifyEnabled }。
+                    //
+                    // 为什么不能两处都写：本插件在 plugins {} 阶段先执行，app 脚本体
+                    // 后执行，后写的值会静默覆盖前面的。以前这里按
+                    // gradleProperty("meng.withR8") 判断，而 app 里写死 false，
+                    // 结果 -Pmeng.withR8=true 永远不生效，且没有任何报错。
                     signingConfig = signingConfigs.fromProjectEnv(target)
                     proguardFile(getDefaultProguardFile("proguard-android-optimize.txt"))
                 }

@@ -383,7 +383,11 @@ class ScriptPlugin private constructor(
      *
      * 完全自由绘制属于预留许可（manifest 声明 ui:"free"），本轮不开放，返回 null。
      */
-    fun panelModel(query: String? = null, ctxJson: String? = null): String? {
+    fun panelModel(
+        query: String? = null,
+        ctxJson: String? = null,
+        onNetStart: ((hint: String?) -> Unit)? = null,
+    ): String? {
         if (manifest.action != "panel") return null
         if (manifest.ui == "free") return null // 自由绘制需另行申请许可，见 PluginStatus.kt
         // 【分段计时】面板首屏卡顿曾因「ctx 注入里混进一次跨线程同步」而无法定位：
@@ -543,6 +547,16 @@ class ScriptPlugin private constructor(
                 if (!manifest.netEnabled) { model = out; break }
                 val directive = NetForwarder.parseDirective(out)
                 if (directive == null) { model = out; break } // 正常 UI 树，收工
+                // 【告诉调用方「现在真的在等网络了」】
+                //
+                // 这一步之前只有插件知道，宿主完全看不见：它只知道「panelModel 还没返回」。
+                // 于是宿主只能用一句猜出来的话（「首次打开要同步插件数据」）去填那段空白，
+                // 而实测的慢几乎全是这一行之后的事——改写→检索→问答，十几秒、多次请求。
+                //
+                // 文案由插件在这次 net 指令里自己声明（`"waiting":"…"`），宿主不猜业务。
+                // 插件没写就传 null，宿主退回中性提示。
+                // 回调允许为空：probe() 与其他同步调用点不关心 UI 时序。
+                runCatching { onNetStart?.invoke(NetForwarder.parseWaitingHint(out)) }
                 // net 指令：转发执行 → netResponses 回喂 ctx → 下一轮渲染
                 // 取消判定用「线程是否被中断」而不是协程 Job：
                 // panelModel 是同步函数，跑在 withContext(Dispatchers.Default) 里，

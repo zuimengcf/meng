@@ -4,6 +4,12 @@
  */
 package org.fcitx.fcitx5.android.input.picker
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -107,66 +113,24 @@ class PluginPanelWindow(
         val container = FrameLayout(context).apply {
             setBackgroundColor(theme.keyboardColor)
         }
-        // 加载占位延迟挂载：先排一个「过一会儿再显示」的任务，渲染若先完成就取消。
+        // 首屏不铺任何占位。
         //
-        // 【为什么不能无条件 addView】面板模型是一整棵树的一次性返回值，宿主拿到
-        // 才能建 View——所以只要它没到，容器里就是空的，必须铺一层占位。但这里有个
-        // 量级问题：**大多数面板根本不需要等**。艺术字这类纯文本面板，脚本 renderPanel
-        // 只有几十毫秒，可无条件挂占位的结果是「每一帧都先闪一下『正在准备面板…』
-        // 再消失」——用户看到的是一次毫无信息量的闪烁，甚至会以为面板出了毛病。
+        // 【为什么把这层占位删掉】它曾经写着「正在准备面板…／首次打开要同步插件数据」，
+        // 但这句话在绝大多数场景下是**错的**：面板慢，通常不是宿主在同步数据，
+        // 而是插件自己正在发网络请求（`ai ` / `ss ` 前缀会直接跑完改写→检索→问答
+        // 整条链路，十几秒）。用户看到的是一句与事实相反的说明，而且它会把插件
+        // 真正该显示的等待动画盖住 —— 等于用一句假话替换一份真信息。
         //
-        // 真正的慢只出现在两类情况：首次打开带 rimeLua 的插件（扫词典、建 SQLite）、
-        // 贴纸包一屏几十张图。那两种情况都远超这个阈值，占位会如期出现。
+        // 现在的分工很干净：
+        //   - 纯本地面板（艺术字、符号、词典快速命中）几十毫秒就出内容，
+        //     中间**一帧都不该有东西可看**，铺占位只会闪一下。
+        //   - 真的要等网络的插件，由它自己在发出请求的那一刻通知宿主
+        //     （[loadPanelAsync] 的 onNetStart），宿主再挂带秒表的等待动画。
+        //     谁在等、等多久，都由实际动作决定，不靠猜。
         //
-        // 【为什么用 120ms 而不是 0/16ms】主线程排队 + 布局 + 首帧合成本身就有
-        // 一两帧的耗时，阈值太短等于没延迟（照样闪）。120ms 大约是人开始察觉
-        // 「卡了一下」的下限，低于它的等待直接省掉占位反而更自然。
-        val loading = loadingView()
-        val showLoading = Runnable {
-            if (container.childCount == 0) {
-                container.addView(loading, FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                ))
-            }
-        }
-        container.postDelayed(showLoading, LOADING_PLACEHOLDER_DELAY_MS)
-        loadPanelAsync(container) {
-            // 模型已到，占位不再需要（可能还没显示，也可能正显示着——统一摘掉）
-            container.removeCallbacks(showLoading)
-        }
+        // 容器仍保留键盘底色，避免空 FrameLayout 在浅色主题下露出一片白。
+        loadPanelAsync(container)
         return container
-    }
-
-    /**
-     * 加载占位：说明「在等什么」。
-     *
-     * 【为什么不能只写「加载中」】首次打开一个带 rimeLua 的插件（万象助手），
-     * 宿主要先按 manifest 把万象的 tips_show.txt 扫成四份词典（车牌那条还要
-     * 逐行判方向），再建 SQLite 缓存、再起 QuickJS 引擎——数据量大时这段
-     * 在低端机上可能持续一两秒。只写「加载中…」的话，用户无法判断是
-     * 真在干活还是卡死了，常见反应是反复关开面板，反而每次都重新排一次队。
-     *
-     * 正常情况下宿主在安装/扫描阶段就预热完了（[PluginHost.prewarmPanel]），
-     * 这一段几乎一闪而过；能看到它，说明确实是首次，那就把原因说清楚。
-     */
-    private fun loadingView(): android.view.View = android.widget.LinearLayout(context).apply {
-        orientation = android.widget.LinearLayout.VERTICAL
-        gravity = android.view.Gravity.CENTER
-        addView(TextView(context).apply {
-            text = "正在准备面板…"
-            setTextColor(theme.keyTextColor)
-            gravity = android.view.Gravity.CENTER
-        })
-        addView(TextView(context).apply {
-            text = "首次打开要同步插件数据，稍等一下"
-            setTextColor(theme.keyTextColor.let {
-                android.graphics.Color.argb(140, android.graphics.Color.red(it),
-                    android.graphics.Color.green(it), android.graphics.Color.blue(it))
-            })
-            gravity = android.view.Gravity.CENTER
-            textSize = 12f
-        })
     }
 
     private fun loadPanelAsync(container: FrameLayout, onModel: () -> Unit = {}) {
@@ -175,11 +139,63 @@ class PluginPanelWindow(
         scope.launch {
             // 后台线程：宿主侧词典搜索 + 脚本 renderPanel（53MB dict 流式扫描，不碰主线程）
             val model = withContext(Dispatchers.Default) {
-                PluginHost.panelModelOf(pluginId, query)
+                PluginHost.panelModelOf(pluginId, query, onNetStart = { hint ->
+                    // 插件要发请求了：此后十几秒不会有任何内容可渲染，把等待动画挂上。
+                    // 文案来自插件自己（net 指令的 "waiting" 字段）；没写就用中性提示。
+                    // 这个回调在后台线程触发，换 UI 必须回主线程。
+                    scope.launch { showWaitingIn(container, hint) }
+                })
             }
             onModel()
             renderModelInto(container, model)
         }
+    }
+
+    /**
+     * 真实等待动画：说清「在等什么」，并带秒表。
+     *
+     * 文案全部由插件给（net 指令的 `waiting` 字段）。宿主不知道哪个插件在等什么、
+     * 等的是模型还是图包还是词表——一旦写死，在其余场景下说的都是错话。
+     * 只有插件自己不发文案时，宿主管才兜一句中性的话。
+     *
+     * 【为什么要带秒表】等网络的面板一次要十几二十秒，期间界面上一个像素都不变。
+     * 没有秒表，用户到四十秒就会怀疑卡死、反复关面板重来——而重来只是把漫长的
+     * 等待重新开始一遍。数字在走，是「仍在进行」唯一的可见证据。
+     *
+     * 幂等：容器里已有等待视图时不重复挂（多轮请求会多次触发 onNetStart）。
+     */
+    private fun showWaitingIn(container: FrameLayout, hint: String?) {
+        val tag = WAITING_TAG
+        if (container.findViewWithTag<android.view.View>(tag) != null) return
+        // 文案由插件给（net 指令的 "waiting" 字段）。宿主只兜一句中性的话——
+        // 不写「AI 思考中」，因为宿主不知道是哪个插件、在等什么，写死就是替插件说谎。
+        val title = hint?.takeIf { it.isNotBlank() } ?: "正在等待插件响应…"
+        val waiting = TextView(context).apply {
+            setTag(tag)
+            setTextColor(theme.keyTextColor)
+            gravity = android.view.Gravity.CENTER
+        }
+        val startedAt = System.currentTimeMillis()
+        val ticker = object : Runnable {
+            override fun run() {
+                // 面板已被替换（容器不再持有该 View）→ 结束计时，避免泄漏
+                if (waiting.parent !== container) return
+                val sec = (System.currentTimeMillis() - startedAt) / 1000
+                waiting.text = buildString {
+                    append(title).append("  ").append(sec).append(" 秒")
+                    // 秒数是对抗「以为卡死」的唯一手段：用户看到数字在走，就知道还在跑。
+                    // 不在这里写「还要多久」——插件没声明耗时，宿主编不出来。
+                    if (sec >= LONG_WAIT_SECONDS) {
+                        append("\n\n仍在进行，可继续等，也可以关掉面板重来")
+                    }
+                }
+                waiting.postDelayed(this, 1000)
+            }
+        }
+        waiting.text = title
+        container.removeAllViews()
+        container.addView(waiting)
+        waiting.postDelayed(ticker, 1000)
     }
 
     /**
@@ -190,42 +206,9 @@ class PluginPanelWindow(
      */
     private fun handleAction(container: FrameLayout, jsonParams: String) {
         container.removeAllViews()
-        // 等待态必须说明「在等什么、大概多久」：
-        // 推理型模型（如 intern-latest）单次问答就要 15~20 秒，且这个时间与
-        // max_tokens 无关、也无法用参数关闭思维链（thinking:disabled 实测无效）。
-        // 只写「请求中…」会让用户以为卡死而反复点按/关面板，反而更慢。
-        // 带秒表让「仍在进行」可见——这是不换模型的前提下唯一能改善体验的手段。
-        val waiting = TextView(context).apply {
-            setTextColor(theme.keyTextColor)
-            gravity = android.view.Gravity.CENTER
-        }
-        val startedAt = System.currentTimeMillis()
-        val ticker = object : Runnable {
-            override fun run() {
-                // 面板已被替换（container 不再持有该 View）→ 结束计时，避免泄漏
-                if (waiting.parent !== container) return
-                val sec = (System.currentTimeMillis() - startedAt) / 1000
-                waiting.text = buildString {
-                    append("AI 思考中…  ").append(sec).append(" 秒\n\n")
-                    // 分档提示：推理模型耗时波动很大（搜索上下文会显著拉长 prefill），
-                    // 只写死「15~20 秒」的话，到 40 秒时用户会以为卡死而关面板——
-                    // 而超时上限已经放宽到分钟级，关掉反而白等一场。
-                    when {
-                        sec < 25 -> append("推理型模型通常需要 15~20 秒\n（联网搜索会再多一次检索）")
-                        sec < 70 -> append("仍在生成，推理模型带搜索上下文会慢一些\n最长可等 120 秒")
-                        else -> append("已经比较久了，但仍可能是在生成长回答\n最长可等 120 秒，可继续等或关面板")
-                    }
-                }
-                waiting.postDelayed(this, 1000)
-            }
-        }
-        waiting.text = buildString {
-            append("AI 思考中…\n\n")
-            append("推理型模型通常需要 15~20 秒\n")
-            append("（联网搜索会再多一次检索）")
-        }
-        container.addView(waiting)
-        waiting.postDelayed(ticker, 1000)
+        // 点按后先不挂占位：多数动作是本地重渲染（切页、翻分组），几十毫秒就出新内容。
+        // 真正要等网络的时候，插件会在发出请求的那一刻回调 onNetStart，
+        // 由 [showWaitingIn] 挂带秒表的等待动画——不猜、不等错。
         val query = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
         // 新动作开始：取消上一条还在跑的渲染链（它可能正卡在网络请求上）。
         // 不取消的话，两条链会同时占用连接池并各自计费，见 renderJob 的注释。
@@ -236,7 +219,9 @@ class PluginPanelWindow(
                 .put("action", org.json.JSONObject(jsonParams))
                 .toString()
             val model = withContext(Dispatchers.Default) {
-                PluginHost.panelModelOf(pluginId, query, ctxJson)
+                PluginHost.panelModelOf(pluginId, query, ctxJson, onNetStart = { hint ->
+                    scope.launch { showWaitingIn(container, hint) }
+                })
             }
             // 被取消（用户又点了别的）→ 丢弃这次结果：
             // 否则后到的旧结果会覆盖用户最新一次点按的内容。
@@ -319,7 +304,7 @@ class PluginPanelWindow(
                         }
                         // 通用导出通道：EXPORT 前缀 + JSON 参数（任意插件可用，非 text-to-file 专属）
                         if (raw.startsWith(EXPORT_PREFIX)) {
-                            exportVia(raw.removePrefix(EXPORT_PREFIX))
+                            exportVia(raw.removePrefix(EXPORT_PREFIX), container)
                             return@PluginPanelRenderer
                         }
                         // 通用写设置通道：SETTINGS 前缀 + JSON {"set":[{key,value}]}
@@ -1122,20 +1107,47 @@ class PluginPanelWindow(
         }
     }
 
-    /** 通用文本导出通道：任意插件经 EXPORT_PREFIX + JSON 调用。
-     *  JSON 参数：{"format":"txt|md|html", "name?": "可选文件名（不含扩展名）"}
-     *  读输入框全文（空则系统剪贴板最新文本），写 files/documents/ 并弹系统分享。 */
-    private fun exportVia(jsonParams: String) {
-        // 解析 JSON 参数：{"format":"txt|md|html", "name?":"可选文件名"}
+    /** 通用导出通道：任意插件经 EXPORT_PREFIX + JSON 调用。
+     *  JSON 参数：{"format":"txt|md|html|png", "name?": "可选标题（不含扩展名）"}
+     *  读输入框全文（空则系统剪贴板最新文本），写 files/documents/ 并弹系统分享。
+     *  未给 name 时用正文首句当标题（见 [deriveFileName]）；format=png 时正文排成图片。 */
+    private fun exportVia(jsonParams: String, container: FrameLayout? = null) {
+        // 解析 JSON 参数：{"format":"txt|md|html|png", "name?":"可选标题", "text?":"可选正文"}
         val parsed = runCatching {
             val o = org.json.JSONObject(jsonParams)
-            o.optString("format", "txt").lowercase() to o.optString("name", "")
-        }.getOrDefault("txt" to "")
-        val format = parsed.first
-        val name = parsed.second.takeIf { it.isNotBlank() }
+            Triple(
+                o.optString("format", "txt").lowercase(),
+                o.optString("name", ""),
+                o
+            )
+        }.getOrNull()
+        val format = parsed?.first ?: "txt"
+        val name = parsed?.second?.takeIf { it.isNotBlank() }
+        // 【图片样式由插件决定，宿主只做范围钳制】
+        // 之前这套参数是 private const，插件传什么都改不了：想出一张窄边长图、
+        // 或者深色底白字，只能改宿主源码重编译。但「排成什么样」本来就是内容
+        // 呈现的一部分，与具体插件强相关，不该写死在宿主里。
+        // 宿主保留的是安全边界：尺寸上限、字号下限、白名单取值。
+        val pngStyle = PngStyle.fromJson(
+            parsed?.third,
+            // 插件目录：背景图只能从这里读（白名单见 PngStyle.fromJson 的 imageFile）
+            java.io.File(context.filesDir, "plugins/$pluginId")
+        )
+        // 【正文可由插件指定】插件可能对原文做过处理再导出：
+        // 文本转图片的「首行颜色指令」（`red 你好 blue` → 红底蓝字，正文「你好」）
+        // 就是这一类——指令词不该出现在图里。
+        // 但只在插件**显式**给了非空 text 时才采用：text 留空仍走「输入框优先、
+        // 剪贴板兜底」的旧路径，否则插件少传一个字段就会导出空文件。
+        // 【用 isNotEmpty 而不是 isNotBlank】空白也是内容：用户可能就要一张
+        // 带缩进、甚至全是空格的图。isNotBlank 会把 "   " 判成「没内容」，
+        // 转而回退读输入框/剪贴板，正文就被换掉了。
+        val pluginText = parsed?.third?.optString("text", "")?.takeIf { it.isNotEmpty() }
         // 输入框优先；空则读系统剪贴板最新文本（复制内容常为待导出源）
-        val source = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
-            ?.takeIf { it.isNotBlank() }
+        // 【isNotEmpty 而不是 isNotBlank】输入框里可能就是一串空格（用户在用空白排版），
+        // 那不是「没内容」——用 isNotBlank 会把它判成空，转去读剪贴板，正文被换掉。
+        val source = pluginText
+            ?: FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
+                ?.takeIf { it.isNotEmpty() }
             ?: runCatching {
                 val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
@@ -1144,27 +1156,83 @@ class PluginPanelWindow(
                 Toast.makeText(context, R.string.plugin_text_to_file_empty, Toast.LENGTH_SHORT).show()
                 return
             }
-        // 扩展名 + MIME + 文件名前缀
+        // 扩展名 + MIME + 文件名兜底前缀
+        val isImage = format == "png"
         val (ext, mime, defPrefix) = when (format) {
             "md" -> Triple("md", "text/markdown", "笔记")
             "html" -> Triple("html", "text/html", "页面")
+            "png" -> Triple("png", "image/png", "文字")
             else -> Triple("txt", "text/plain", "文本")
         }
         val dir = java.io.File(context.filesDir, "documents").apply { mkdirs() }
-        val base = (name?.takeIf { it.isNotBlank() } ?: defPrefix)
-            .replace(Regex("[\\\\/:*?\"<>|]"), "_") // 文件名非法字符清洗
-            .take(60)
-        val file = java.io.File(dir, "${base}_${System.currentTimeMillis()}.$ext")
-        // 内容按格式包装（html 套最小文档骨架，md/txt 原文）
-        val content = when (format) {
-            "html" -> "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"></head>\n<body>\n${source}\n</body>\n</html>\n"
-            else -> source
-        }
-        runCatching { file.writeText(content, Charsets.UTF_8) }
-            .onFailure {
+        // 【文件名从正文里长出来，而不是叫「文本_1732...」】
+        // 导出的文件会出现在分享面板、文件管理器、聊天记录里，那时正文已经看不见了，
+        // 只剩文件名能说明这是什么。所以默认取正文首句（≤16 字，遇到 20 字内的标点/空格
+        // 断点则收在断点处），插件显式给了 name 才用 name。
+        val base = (name?.let { sanitizeFileName(it).take(40) } ?: deriveFileName(source))
+            .ifBlank { defPrefix }
+        // 【不再拼毫秒时间戳】名字本身就是用户要的东西（正文首句），后面挂 13 位数字
+        // 会让它在分享面板、文件列表里被截断成一串无意义的数字。
+        // 重名才加序号：同一天导两次「今天天气」，得到「今天天气.png」「今天天气_2.png」。
+        val file = uniqueFile(dir, base, ext)
+        // 【图片先出预览，再决定发不发】
+        //
+        // 以前点「发成图片」是「一步到位」：生成 → 直插输入框。问题是用户在这之前
+        // 完全看不到会得到什么——字号合不合适、换行断在哪里、配色在深色聊天背景里
+        // 看不看得清，全凭设置页那几个下拉框猜。图片一旦插进输入框就得先删再重来，
+        // 而重来要先回去改设置、再点一次。参数越多，这个来回越烦。
+        //
+        // 所以这里把位图先画进面板：用户看到的就是最终会发出去的那张图，
+        // 点「发出」才落盘并直插，点「取消」就什么都没有发生。
+        // 预览同时显示实际像素尺寸——自适应宽度后这个值每次都可能不同，
+        // 用户需要知道「我这次得到的是一张 420×180 的小卡片还是整宽长图」。
+        if (isImage && container != null) {
+            val bmp = runCatching { renderTextToPng(source, pngStyle) }.getOrNull()
+            if (bmp == null) {
                 Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
                 return
             }
+            showPngPreview(container, bmp) {
+                writePngAndCommit(bmp, file, mime)
+            }
+            return
+        }
+        val written = if (isImage) {
+            val bmp = runCatching { renderTextToPng(source, pngStyle) }.getOrNull()
+            if (bmp == null) false else {
+                runCatching {
+                    java.io.FileOutputStream(file).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                }.also { bmp.recycle() }.isSuccess
+            }
+        } else {
+            // 内容按格式包装（html 套最小文档骨架，md/txt 原文）
+            val content = when (format) {
+                "html" -> "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"></head>\n<body>\n${source}\n</body>\n</html>\n"
+                else -> source
+            }
+            runCatching { file.writeText(content, Charsets.UTF_8) }.isSuccess
+        }
+        if (!written) {
+            runCatching { file.delete() }
+            Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 【图片优先直插，失败才弹分享】
+        // 用户点「存成图片」的意图是「把这段文字作为图片发出去」——聊天窗口、朋友圈、
+        // 笔记的编辑框里都能直接接收图片。以前这里不管目标是谁都弹系统分享面板，
+        // 于是最常见的场景（在聊天输入框里点一下）反而要多走一步：分享面板 → 选中
+        // 「图片」→ 再回到原应用。而宿主早就有 commitImage()，剪贴板图片和贴纸包
+        // 一直在用它，图片插进当前输入框就是一次点按的事。
+        //
+        // 文本格式（txt/md/html）不能直插——输入框收不了文件，那个分享面板是必要的。
+        if (isImage) {
+            val ok = FcitxInputMethodService.instance?.commitImage(file.absolutePath, mime) == true
+            if (ok) return
+            // 直插失败（目标输入框没声明图片 MIME、或 commitContent 被拒）就落回分享面板。
+            // 文件这时不能删——下面还要用它弹分享；分享失败时那个分支才删。
+        }
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 context, "${context.packageName}.fileprovider", file
@@ -1184,6 +1252,618 @@ class PluginPanelWindow(
             Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
         }
     }
+
+    /** 把 dp 换成像素。本类没有 splitties 的 dp 扩展，统一走这里，避免各处重复写 density 计算。 */
+    private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density + 0.5f).toInt()
+
+    /**
+     * 把生成的图片画进面板供用户确认。
+     *
+     * 布局从下往上：取消/发出按钮固定底部，图片在上方居中并等比缩放。
+     * 缩放用 fitCenter 而不是铺满——预览的意义是「看排版对不对」，
+     * 拉伸变形会让人误判行距和字距。
+     *
+     * 图片本体用 ImageView 直接显示 Bitmap，不落盘：用户点取消时磁盘上
+     * 什么都没发生。这也是预览相对「先存再删」的好处。
+     *
+     * @param onConfirm 点「发出」时回调；回调里负责落盘与直插
+     */
+    private fun showPngPreview(container: FrameLayout, bmp: Bitmap, onConfirm: () -> Unit) {
+        container.removeAllViews()
+        val root = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundColor(theme.keyboardColor)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        // 图片区：占满剩余高度
+        val img = android.widget.ImageView(context).apply {
+            setImageBitmap(bmp)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+        }
+        root.addView(img, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        // 尺寸说明：自适应宽度后每次都可能不同，用户需要知道实际得到多大一张
+        val info = android.widget.TextView(context).apply {
+            text = "${bmp.width} × ${bmp.height} px"
+            textSize = 12f
+            gravity = android.view.Gravity.CENTER
+            setTextColor(theme.keyTextColor)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        root.addView(info)
+        // 按钮行
+        val bar = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER
+        }
+        val cancel = android.widget.TextView(context).apply {
+            text = "取消"
+            textSize = 15f
+            gravity = android.view.Gravity.CENTER
+            setTextColor(theme.keyTextColor)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setOnClickListener {
+                // 退出预览、回到插件首屏。不落盘，所以不需要清理任何文件。
+                container.removeAllViews()
+                loadPanelAsync(container)
+            }
+        }
+        val confirm = android.widget.TextView(context).apply {
+            text = "发出"
+            textSize = 15f
+            gravity = android.view.Gravity.CENTER
+            setTextColor(theme.genericActiveForegroundColor)
+            setBackgroundColor(theme.genericActiveBackgroundColor)
+            setPadding(dp(24), dp(10), dp(24), dp(10))
+            setOnClickListener {
+                // 防连点：一次点按可能触发多次回调（宿主按钮无 disabled 样式）
+                isEnabled = false
+                onConfirm()
+            }
+        }
+        bar.addView(cancel, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(confirm, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(bar)
+        container.addView(root)
+    }
+
+    /** 预览确认后：位图落盘，然后走与原来一致的「直插优先、失败分享」链路。 */
+    private fun writePngAndCommit(bmp: Bitmap, file: java.io.File, mime: String) {
+        val ok = runCatching {
+            java.io.FileOutputStream(file).use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+        }.isSuccess
+        bmp.recycle()
+        if (!ok) {
+            runCatching { file.delete() }
+            Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (FcitxInputMethodService.instance?.commitImage(file.absolutePath, mime) == true) return
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context, "${context.packageName}.fileprovider", file
+            )
+            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(
+                android.content.Intent.createChooser(intent, file.name)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            file.delete()
+            Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * 从正文里取出一个「能当名字」的短标题。
+     *
+     * 【为什么不能是固定前缀 + 时间戳】导出后的文件离开输入法就只剩文件名：
+     * 分享面板里、文件管理器里、聊天记录里都是如此。那时正文已经看不见了，
+     * 唯一能说明「这是什么」的就是名字本身。所以默认把正文首句摘出来。
+     *
+     * 规则（按顺序）：
+     *  1. 取首个非空行，剥掉行首/行尾的 Markdown·HTML 结构标记
+     *     （`# `、`- `、`&gt; `、`1. `、`&lt;p&gt;`、`&lt;/p&gt;`）；
+     *  2. 在 6..20 字之间找第一个句读（。！？!?；;，,、），找到就收在那里——
+     *     那是一句话的自然结尾，比硬切断在半个词上更像标题；
+     *  3. 找不到就硬切前 16 字，再往回退到最近的空格（≥6 字处），
+     *     避免把英文单词从中间劈开；
+     *  4. 清洗文件名非法字符；整串不含任何文字/数字（如「。。。」）时返回空，
+     *     由调用方落到「文本 / 笔记 / 页面」这类兜底前缀上。
+     *
+     * 16 与 20 的来源：16 是多数文件列表一行能完整显示的中文字数；
+     * 20 是「带标点的完整短语」的上限，超过就不像标题而像一段话了。
+     *
+     * 【与插件 previewName 必须逐字同口径】面板上显示的「文件名：xxx」如果和这里算出的
+     * 不一样，用户看到的就是假预览。改这里必须同步改 text-to-file/plugin/plugin.js。
+     */
+    private fun deriveFileName(source: String): String {
+        val head = source
+            .replace("\r\n", "\n")
+            .lines()
+            .asSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?: return ""
+        val stripped = head
+            .replace(Regex("^(#{1,6}\\s+|>\\s*|[-*+]\\s+|\\d+[.)]\\s+|`{3,}\\S*\\s*)"), "")
+            .replace(Regex("^<[^>]{1,16}>"), "")
+            .replace(Regex("<[^>]{1,16}>$"), "")
+            .trim()
+        if (stripped.isEmpty()) return ""
+        // 在 6..20 字之间找第一个句读
+        val punct = "。！？!?；;，,、"
+        var breakAt = -1
+        val limit = minOf(20, stripped.length - 1)
+        var j = 6
+        while (j <= limit) {
+            if (punct.indexOf(stripped[j]) >= 0) {
+                breakAt = j
+                break
+            }
+            j++
+        }
+        val name = if (breakAt >= 6) {
+            stripped.substring(0, breakAt)
+        } else if (stripped.length <= 16) {
+            // 整句不到 16 字：本来就没被切断，直接用全句。
+            // 【不能在这里也退回空格】「Python 是最好的语言吗」只有 14 字，
+            // 退回空格会得到「Python」——一个词，比标题短得没道理。
+            stripped
+        } else {
+            val head16 = stripped.take(16)
+            // 退回最近的空格：英文句子没有句读，硬切会切在单词中间
+            val sp = head16.lastIndexOf(' ')
+            if (sp >= 6) head16.substring(0, sp) else head16
+        }
+        val cleaned = sanitizeFileName(name)
+        // 整句都是标点（「。。。。。」）：不是名字，交给调用方用兜底前缀
+        return if (NAME_WORD_RE.containsMatchIn(cleaned)) cleaned else ""
+    }
+
+    /** 文件名非法字符清洗：与旧实现一致，路径分隔符/Windows 保留字符一律换成下划线。 */
+    private fun sanitizeFileName(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_")
+            .trim()
+            .trimEnd('.', '_', ' ')
+            .take(60)
+
+    /**
+     * 在 [dir] 里取一个不重名的文件：`base.ext`、`base_2.ext`、`base_3.ext`…
+     *
+     * 【为什么不用时间戳】这里导出的名字是「正文首句」，本身就是给用户认的。
+     * 后面缀 13 位毫秒，在分享面板和文件列表里会被截断成 `今天天气_1733…`，
+     * 名字等于白取。重名才编号，正常情况文件名就是正文那一句。
+     *
+     * 上限 999 次：撞到三位数还在撞，说明是批量导出同一句话，
+     * 此时退化成时间戳——宁可名字难看，也不能无限循环或覆盖别人的文件。
+     */
+    private fun uniqueFile(dir: java.io.File, base: String, ext: String): java.io.File {
+        val first = java.io.File(dir, "$base.$ext")
+        if (!first.exists()) return first
+        for (n in 2..999) {
+            val f = java.io.File(dir, "${base}_$n.$ext")
+            if (!f.exists()) return f
+        }
+        return java.io.File(dir, "${base}_${System.currentTimeMillis()}.$ext")
+    }
+
+    /**
+     * 【文字转图片】可配置的排版参数。
+     *
+     * 【为什么这些曾经是 private const】最初只有 text-to-file 一个调用方，样式写死最省事。
+     * 但这套参数决定的是「图长什么样」——窄边长图还是方形卡片、深底还是白底、
+     * 字大还是字小——那是内容呈现的一部分，与具体插件强相关。写死在宿主里，
+     * 任何插件想换个排面都得改 Kotlin 重编译，这显然不对。
+     *
+     * 【宿主保留什么】范围钳制：宽度 320..2160、字号 12..120、行距 1.0..3.0、
+     * 留白 0..400、最大高度不超过宽度 ×12、颜色只认 #RRGGBB。插件能在合理
+     * 范围内自由排版，但出不了会让下游应用加载失败的极端值（超大位图、全透明底）。
+     * 任何一项解析失败或越界，就退回该字段的默认值——一张图不该因为一个参数坏了就出不来。
+     */
+    private data class PngStyle(
+        val width: Int = PNG_WIDTH,
+        val padding: Int = PNG_PADDING,
+        val textSize: Float = PNG_TEXT_SIZE,
+        val lineSpacing: Float = PNG_LINE_SPACING,
+        val minHeight: Int = 0,
+        val maxHeight: Int = PNG_MAX_HEIGHT,
+        val minReadableSize: Float = PNG_MIN_READABLE_SIZE,
+        val bgColor: Int = android.graphics.Color.WHITE,
+        val textColor: Int = android.graphics.Color.rgb(32, 32, 36),
+        val alignCenter: Boolean = false,
+        /** 宽度跟着内容收缩（短句出小卡片，长文才占满 width）。 */
+        val autoFit: Boolean = true,
+        /** autoFit 时允许收到的最窄宽度：比这更窄会挤成竖条，不如多留白。 */
+        val minWidth: Int = 240,
+        /**
+         * 背景渐变：`起色/止色`（如 `#FFFFFF/#F111FF`）。null = 不用渐变，走 [bgColor]。
+         *
+         * 【为什么是字符串而不是两个 Int】「没设渐变」和「设了渐变但从头到尾一个色」
+         * 是两件事，前者走 drawColor、后者走 LinearGradient，用可空对更直白。
+         */
+        val bgGradient: Pair<Int, Int>? = null,
+        /** 文字渐变：同上，与 [bgGradient] 互不影响（可以只给文字渐变、背景纯色）。 */
+        val textGradient: Pair<Int, Int>? = null,
+        /**
+         * 渐变角度（度）。0 = 从左到右，90 = 从上到下（默认），180 = 从右到左，270 = 从下到上。
+         *
+         * 【为什么默认 90】文字图多是纵向长条，竖向过渡看着稳；横向渐变在窄卡片上
+         * 几乎看不出变化。但用户想斜着走 45° 也该给——所以做成可设，不是写死。
+         * 背景与文字共用同一个角度：一张图上两个不同方向的渐变会打架。
+         */
+        val gradientAngle: Float = 90f,
+        /**
+         * 背景图文件。null = 没有背景图。
+         *
+         * 【不裁切】铺图走「等比缩到刚好放下」（contain），不是「填满画布再切掉多余」
+         * （cover）。用户挑的是完整的照片/海报，被切掉边角等于换了张图。
+         * 代价是比例不合时四周留底色——那也比丢内容好。
+         */
+        val bgImageFile: java.io.File? = null,
+    ) {
+        companion object {
+            /**
+             * 从 EXPORT 通道的 JSON 里读样式。
+             *
+             * 键名与插件侧一致：pngWidth / pngPadding / pngTextSize / pngLineSpacing /
+             * pngMinHeight / pngMaxHeight / pngMinReadableSize / pngBg / pngColor / pngAlign /
+             * pngBgGradient / pngTextGradient / pngBgImage。
+             * 全部可选——只传想改的那几项，其余走默认。
+             *
+             * `pngBg` / `pngColor` 用 `#RRGGBB`（也接受 `#AARRGGBB`）。解析失败就保留默认：
+             * 一个写错的色值不该让整张图失败。
+             *
+             * @param pluginDir 本插件目录（`files/plugins/<id>/`）。给了才允许读背景图——
+             *   插件只能引用自己目录里的素材，拿不到别的插件的图、也读不到应用私有区的
+             *   其它文件。
+             */
+            fun fromJson(o: org.json.JSONObject?, pluginDir: java.io.File? = null): PngStyle {
+                if (o == null) return PngStyle()
+                val d = PngStyle()
+                fun color(key: String, fallback: Int): Int {
+                    val raw = o.optString(key, "").trim()
+                    if (raw.isEmpty()) return fallback
+                    return runCatching { android.graphics.Color.parseColor(raw) }.getOrDefault(fallback)
+                }
+                /**
+                 * 解析 `起色/止色`。任一端口解不出来就整条作废（返回 null）——
+                 * 半条渐变没有意义，宁可退回纯色，也不要画出「白到白」这种看不出差别的图。
+                 */
+                fun gradient(key: String): Pair<Int, Int>? {
+                    val raw = o.optString(key, "").trim()
+                    if (raw.isEmpty()) return null
+                    val parts = raw.split("/")
+                    if (parts.size != 2) return null
+                    val a = runCatching { android.graphics.Color.parseColor(parts[0].trim()) }.getOrNull()
+                        ?: return null
+                    val b = runCatching { android.graphics.Color.parseColor(parts[1].trim()) }.getOrNull()
+                        ?: return null
+                    return a to b
+                }
+                /**
+                 * 背景图：只接受插件自己目录下的文件名。
+                 *
+                 * 【为什么只收文件名、不收路径】插件传的是设置项里存的那串名字
+                 * （`bgImage.png`）。若放任传绝对路径，任何插件都能让宿主把
+                 * `filesDir` 下的任意文件当图读一遍——一个没必要的能力。
+                 * 这里做 basename 收敛 + 目录内 canRead 校验，越界的一律当没设。
+                 */
+                fun imageFile(key: String): java.io.File? {
+                    if (pluginDir == null) return null
+                    val raw = o.optString(key, "").trim()
+                    if (raw.isEmpty()) return null
+                    val name = raw.substringAfterLast('/').substringAfterLast('\\')
+                    if (name.isEmpty() || name == "." || name == "..") return null
+                    val f = java.io.File(pluginDir, name)
+                    return f.takeIf { it.isFile && it.canRead() }
+                }
+                val width = o.optInt("pngWidth", d.width).coerceIn(320, 2160)
+                return PngStyle(
+                    width = width,
+                    padding = o.optInt("pngPadding", d.padding).coerceIn(0, width / 4),
+                    textSize = o.optDouble("pngTextSize", d.textSize.toDouble())
+                        .toFloat().coerceIn(12f, 120f),
+                    lineSpacing = o.optDouble("pngLineSpacing", d.lineSpacing.toDouble())
+                        .toFloat().coerceIn(1.0f, 3.0f),
+                    // 【默认 0：高度由内容决定】早先这里默认 480，一行字也被撑到 480 高，
+                    // 图上就是「几个字 + 一大片空白」。文字转图片的产物是内容卡片，
+                    // 高度该跟着字数走；需要固定卡片比例的插件可以显式传 pngMinHeight。
+                    minHeight = o.optInt("pngMinHeight", 0).coerceIn(0, width * 12),
+                    // 最大高度上限 宽×12：再高下游预览基本都会失败
+                    maxHeight = o.optInt("pngMaxHeight", width * 6).coerceIn(width, width * 12),
+                    minReadableSize = o.optDouble("pngMinReadableSize", d.minReadableSize.toDouble())
+                        .toFloat().coerceIn(8f, 40f),
+                    bgColor = color("pngBg", d.bgColor),
+                    textColor = color("pngColor", d.textColor),
+                    alignCenter = o.optString("pngAlign", "") == "center",
+                    // 默认自适应：短句出小卡片，长文才用满宽度。
+                    // 传 pngAutoFit = "off"/"false"/"0" 可关掉（要固定尺寸时用）。
+                    autoFit = when (o.optString("pngAutoFit", "on").lowercase()) {
+                        "off", "false", "0", "no" -> false
+                        else -> true
+                    },
+                    minWidth = o.optInt("pngMinWidth", 240).coerceIn(120, width),
+                    bgGradient = gradient("pngBgGradient"),
+                    textGradient = gradient("pngTextGradient"),
+                    // 角度不做 0..360 归一：负数与 450° 在三角函数里本来就等价，
+                    // 归一化只是多一次运算。只挡掉 NaN/Infinity 这种会把 shader 搞崩的值。
+                    gradientAngle = o.optDouble("pngGradientAngle", 90.0)
+                        .toFloat().takeIf { it.isFinite() } ?: 90f,
+                    bgImageFile = imageFile("pngBgImage"),
+                )
+            }
+        }
+    }
+
+    /**
+     * 把一段文字排成一张 PNG 位图（用于「文字转图片」）。
+     *
+     * 【为什么用 StaticLayout 而不是自己断行】中文没有词间空格，一段话里又混着
+     * 英文单词和表情符号，自己按字数切行会把单词和 emoji 从中间劈开。StaticLayout
+     * 用的是系统排版器：换行、行距、避头尾（标点不出现在行首）都与用户在别处读到的一致。
+     *
+     * 尺寸（均可由 [style] 覆盖，默认值见对应常量）：
+     *  - 宽固定，左右各留 padding，高度按排版结果算，
+     *    所以一句话就是一张小卡片，长文才变高；
+     *  - 超出 maxHeight 时先按比例缩字号重排（文字转图片的语义是「整段都在图上」，
+     *    裁掉一半等于丢内容）；缩到 minReadableSize 仍装不下，才截行加省略号并提示，
+     *    此时才允许丢尾部——宁可告诉用户，也不静默吞掉。
+     */
+    private fun renderTextToPng(source: String, style: PngStyle = PngStyle()): Bitmap? {
+        // 【不要 trim】用户可能就是要一张纯空白/缩进的图（五个空格也该出五个空格的图）。
+        // trim 会把「只有空格」变成空串，随后被判成「没内容」直接失败，
+        // 表现就是「五个空格和没有一样」。
+        val text = source
+        if (text.isEmpty()) return null
+        val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+            color = style.textColor
+            textSize = style.textSize
+            typeface = Typeface.DEFAULT
+        }
+        // 【宽度自适应：先按最宽排，再收到最长那一行的实际宽度】
+        // 之前宽度恒为 style.width，一段「晚安」也出 1080px 宽的图，两边全是留白，
+        // 聊天窗里显示成一条细长横条，字小得看不清。文字图是内容卡片，宽度该跟最长行走。
+        //
+        // 做法：先用最大可用宽度排版 → 量出最长行宽度 → 用它 + 留白重排一次。
+        //   ① 只量不重排会切错行：宽 1080 排出来的换行位置，收到 400 宽后完全不同；
+        //   ② 收窄后再排一次，行数可能变多（长文本来就会），所以重排后高度要重算；
+        //   ③ 居中模式下 maxLineWidth 才是内容真实宽度，靠 width 判断会永远等于满宽。
+        // 【背景图：画布由这张图决定】设了背景图就不再「宽度跟文字走」——
+        // 图是用户挑的那一张，文字要落在它上面。缩小时只等比缩，绝不裁切：
+        // 宽度超限就按比例缩小，高度交给图自己；文字放不下时是「加高画布」，
+        // 不是「切掉图」也不是「切掉字」。
+        val bgBitmap = style.bgImageFile?.let { decodeScaledBitmap(it, style.width) }
+        val canvasWidth = bgBitmap?.width ?: style.width
+        val maxTextWidth = (canvasWidth - style.padding * 2).coerceAtLeast(1)
+        val firstLayout = buildTextLayout(text, paint, maxTextWidth, style.lineSpacing, style.alignCenter)
+        val measured = (0 until firstLayout.lineCount)
+            .maxOfOrNull { firstLayout.getLineWidth(it) }?.toInt() ?: 0
+        // 【收窄也要留呼吸感】三处余量缺一不可：
+        //   ① +style.padding*2 是左右留白本身，收到贴边就成了「字顶在画布边缘」；
+        //   ② +FIT_SLACK 补 2px——getLineWidth 是浮点测量、真实绘制有亚像素差，
+        //      正好卡在边界时右端一个反锯齿像素会被裁掉；
+        //   ③ 下限 max(minWidth, 留白占比)——窄到一定程度就不该再收，
+        //      否则一行长句会把图挤成竖条，比两边留白更难看。
+        val fitFloor = maxOf(style.minWidth, (canvasWidth * FIT_MIN_RATIO).toInt())
+        // 有背景图就不收窄：画布尺寸已被图定死，收窄会露出两条图外的底色，
+        // 看起来像「图没铺满」，比多留白更难看。
+        val fittedWidth = if (bgBitmap != null || !style.autoFit) canvasWidth else {
+            (measured + style.padding * 2 + FIT_SLACK).coerceIn(
+                minOf(fitFloor, canvasWidth),
+                canvasWidth
+            )
+        }
+        val textWidth = (fittedWidth - style.padding * 2).coerceAtLeast(1)
+        // 尺寸变了就要重排——收窄后换行位置完全不同，直接复用会切错行
+        var layout = if (textWidth == maxTextWidth) firstLayout
+        else buildTextLayout(text, paint, textWidth, style.lineSpacing, style.alignCenter)
+        // 高度上限：没背景图时 maxHeight 是硬顶；有背景图时至少要装得下整张图，
+        // 否则「不裁切」就成了空话。
+        val heightCap = maxOf(style.maxHeight, bgBitmap?.height ?: 0)
+        // 缩字号重排：每轮按「还差多少高度」等比缩，最多几轮就该收敛
+        var guard = 0
+        while (
+            layout.height + style.padding * 2 > heightCap &&
+            paint.textSize > style.minReadableSize &&
+            guard < 8
+        ) {
+            val inner = (heightCap - style.padding * 2).toFloat()
+            val next = (paint.textSize * inner / layout.height * 0.98f)
+                .coerceAtLeast(style.minReadableSize)
+            if (next >= paint.textSize) break
+            paint.textSize = next
+            layout = buildTextLayout(text, paint, textWidth, style.lineSpacing, style.alignCenter)
+            guard++
+        }
+        // 缩到可读下限还装不下：只保留装得下的行，尾部补省略号并明确告诉用户
+        var truncated = false
+        if (layout.height + style.padding * 2 > heightCap) {
+            val maxTextH = heightCap - style.padding * 2
+            val lastLine = layout.getLineForVertical(maxTextH)
+            val cut = layout.getLineEnd(lastLine).coerceIn(0, text.length)
+            if (cut in 1 until text.length) {
+                // 只补省略号，【绝不 trimEnd】——那会把用户写在这一行末尾的空格也吃掉，
+                // 明明只是超出高度需要截断，却顺手改了他的正文排版。
+                val clipped = text.substring(0, cut) + "…"
+                layout = buildTextLayout(clipped, paint, textWidth, style.lineSpacing, style.alignCenter)
+                truncated = true
+            }
+        }
+        // 【文字渐变】线性渐变必须挂在 paint 的 shader 上。放在排版之后设、再重排一次，
+        // 是因为 shader 的坐标要用最终文字块高度——先设后排版，行数还不知道。
+        style.textGradient?.let { g ->
+            paint.shader = gradientShader(g, textWidth.toFloat(), layout.height.toFloat(), style.gradientAngle)
+            layout = buildTextLayout(text, paint, textWidth, style.lineSpacing, style.alignCenter)
+        }
+        // 【不清洗任何正文】用户写什么就排什么：前导空格是缩进、连续空格是留白、
+        // 空行是间距。StaticLayout 本身会把末尾的 \n 计入行数（"A\n" 就是两行），
+        // 所以高度直接用 layout.height，不再额外加减。
+        val textHeight = (layout.height + style.padding * 2)
+            .coerceIn(style.minHeight, heightCap)
+        // 画布高度取「文字需要的」与「图本身高的」二者较大者：多了就加高，
+        // 少了就让图自己撑住——两个方向都不裁。
+        val height = maxOf(textHeight, bgBitmap?.height ?: 0)
+        val bmp = drawLayoutToBitmap(layout, fittedWidth, height, style.padding, style, bgBitmap)
+        if (truncated) {
+            Toast.makeText(context, R.string.plugin_text_to_file_truncated, Toast.LENGTH_LONG).show()
+        }
+        return bmp
+    }
+
+    /** 用系统排版器把 text 排成一条宽度受限的静态布局（M 以下只能走已弃用的构造器）。 */
+    private fun buildTextLayout(
+        text: String,
+        paint: TextPaint,
+        width: Int,
+        lineSpacing: Float = PNG_LINE_SPACING,
+        alignCenter: Boolean = false,
+    ): StaticLayout {
+        val align =
+            if (alignCenter) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+                .setAlignment(align)
+                .setLineSpacing(0f, lineSpacing)
+                .setIncludePad(false)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .build()
+        } else {
+            @Suppress("DEPRECATION")
+            StaticLayout(
+                text, paint, width, align, lineSpacing, 0f, false
+            )
+        }
+    }
+
+    /**
+     * 把排好的布局画进位图。
+     *
+     * 三层叠加顺序：底色/渐变 → 背景图 → 文字。文字永远在最上面，
+     * 因为它的用途就是「在图上写字」。
+     *
+     * @param style 样式（提供纯底色与渐变、渐变角度）
+     * @param img   背景图（已按目标宽度等比缩好）；null = 没设
+     */
+    private fun drawLayoutToBitmap(
+        layout: StaticLayout,
+        width: Int,
+        height: Int,
+        pad: Int,
+        style: PngStyle,
+        img: Bitmap? = null,
+    ): Bitmap? {
+        if (width <= 0 || height <= 0) return null
+        return runCatching {
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            // ①底色：有渐变就画渐变，否则纯色。
+            // 渐变方向竖向（上→下）：文字图多是长条纵向阅读，竖向过渡看着稳；
+            // 横向渐变在窄卡片上几乎看不出变化。
+            val g = style.bgGradient
+            if (g != null) {
+                canvas.drawRect(
+                    0f, 0f, width.toFloat(), height.toFloat(),
+                    android.graphics.Paint().apply {
+                        shader = gradientShader(g, width.toFloat(), height.toFloat(), style.gradientAngle)
+                    }
+                )
+            } else {
+                canvas.drawColor(style.bgColor)
+            }
+            // ②背景图：等比放大/缩小到刚好装进画布（contain），居中，不裁切。
+            // 【为什么不铺满】铺满要按「取大的那个比例」缩放，超出部分必须切掉，
+            // 也就是裁切。用户挑的照片被切边，等于我们替他决定了哪部分不要。
+            // contain 的代价是比例不合时四周露底色——那也比丢内容好。
+            if (img != null) {
+                val scale = minOf(width.toFloat() / img.width, height.toFloat() / img.height)
+                val dw = (img.width * scale).toInt().coerceAtLeast(1)
+                val dh = (img.height * scale).toInt().coerceAtLeast(1)
+                val left = (width - dw) / 2f
+                val top = (height - dh) / 2f
+                canvas.drawBitmap(
+                    img, null,
+                    android.graphics.RectF(left, top, left + dw, top + dh),
+                    android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                )
+            }
+            // ③文字
+            canvas.translate(pad.toFloat(), pad.toFloat())
+            layout.draw(canvas)
+            bmp
+        }.getOrNull()
+    }
+
+    /**
+     * 按角度造一条线性渐变。
+     *
+     * 【角度定义】与 CSS `linear-gradient(Ndeg)` 一致：0° = 从左到右，90° = 从上到下，
+     * 顺时针增。用户脑子里想「斜着来一下」时试出来的角度，和这个定义一致，
+     * 不用记我们自定义的约定。
+     *
+     * 【为什么用包围盒对角线而不是像素坐标】渐变落在 [w,h] 的矩形上时，
+     * 沿任意角度的起止点必须从矩形中心向外抵到边界，否则 45° 会只覆盖半个画布、
+     * 另一半是纯色（我用 cos/sin 直接乘 w/h 时就踩过这个坑）。
+     * 正确做法：单位方向向量 × 矩形在该方向上的半投影长度。
+     */
+    private fun gradientShader(
+        colors: Pair<Int, Int>,
+        w: Float,
+        h: Float,
+        angleDeg: Float,
+    ): android.graphics.Shader {
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val dx = Math.cos(rad).toFloat()
+        val dy = Math.sin(rad).toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+        // 矩形沿 (dx,dy) 方向的半长：两项各取绝对值相加，正是投影长度
+        val half = (Math.abs(dx) * w + Math.abs(dy) * h) / 2f
+        return android.graphics.LinearGradient(
+            cx - dx * half, cy - dy * half,
+            cx + dx * half, cy + dy * half,
+            colors.first, colors.second,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+    }
+
+    /**
+     * 解码一张图，等比缩到宽度不超过 [maxWidth]。
+     *
+     * 【为什么先量再解】手机相册里的图动辄 4000×3000，直接
+     * `BitmapFactory.decodeFile` 会一次性吃掉几十 MB 内存——背景图只是底图，
+     * 没必要按原尺寸进内存。先只读 bounds 算出采样率，再按采样率解一次。
+     *
+     * 【只缩不放】图比目标width小的时候保持原样放大到 width 会让它糊成一片，
+     * 所以 inSampleSize 最小为 1，小图就按小尺寸用，不足处露底色。
+     *
+     * 解码失败（文件损坏、格式不支持）返回 null，调用方按「没有背景图」处理：
+     * 一张坏图不该让整张卡片出不来。
+     */
+    private fun decodeScaledBitmap(file: java.io.File, maxWidth: Int): Bitmap? = runCatching {
+        val bounds = android.graphics.BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= maxWidth) sample *= 2
+        val opts = android.graphics.BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+    }.getOrNull()
 
     /**
      * 【实验性】图片导入：经由 MainActivity 拉起系统选择器选图 → 存入剪贴板库。
@@ -1260,18 +1940,62 @@ class PluginPanelWindow(
             Toast.makeText(context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT).show()
         }
     }
-    companion object {
+companion object {
+        /** 等待视图的标记：用于「已挂过就别再挂」，多轮请求会多次触发 onNetStart。 */
+        private const val WAITING_TAG = "plugin_panel_waiting"
+
         /**
-         * 「正在准备面板…」占位的显示延迟（毫秒）。
+         * 超过这个秒数就在等待动画里追加一行「仍在进行」。
          *
-         * 【为什么需要这个阈值】占位只在真的需要等的时候才有意义。绝大多数面板
-         * （艺术字、符号、词典）脚本 renderPanel 只有几十毫秒，无条件挂占位的结果
-         * 是每次打开都先闪一帧「正在准备面板…」再消失——纯噪音，用户还会以为坏了。
-         *
-         * 120ms 是「人开始觉得卡了一下」的下限。低于它的等待省掉占位更自然；
-         * 而首次扫词典（秒级）、贴纸包（几十张图解码）都远超这个值，占位会如期出现。
+         * 【为什么是 30】一次真实请求（模型生成、大图包下载）常见的区间是十几到二十几秒。
+         * 30 秒之前用户不会怀疑卡死；过了 30 秒开始需要一句安抚，否则就去关面板了，
+         * 而关掉只会让这段等待从头再来。
          */
-        private const val LOADING_PLACEHOLDER_DELAY_MS = 120L
+        private const val LONG_WAIT_SECONDS = 30
+
+        /** 【文字转图片】输出图片宽度（px）。1080 是社交平台竖图的常见宽度，缩放不失真。 */
+        private const val PNG_WIDTH = 1080
+        /** 【文字转图片】内容四周留白（px）。与整图宽度同比例，缩略图上也看得出是留白而非裁切。 */
+        private const val PNG_PADDING = 64
+        /** 【文字转图片】正文字号（px）。1080 宽下约等于手机上 15sp 的观感。 */
+        private const val PNG_TEXT_SIZE = 42f
+        /** 【文字转图片】行距倍数。1.5 倍是长文在移动端较舒适的值。 */
+        private const val PNG_LINE_SPACING = 1.5f
+        /**
+         * 【文字转图片】图片高度下限（px）。
+         *
+         * 一行字也做成 480 高，否则分享出去是一根细条，在聊天窗口里被缩放成看不清的横线。
+         */
+        private const val PNG_MIN_HEIGHT = 480
+        /**
+         * 【文字转图片】图片高度上限（px）。
+         *
+         * 超过这个高度的 PNG 在部分应用（尤其聊天软件预览）会加载失败或直接压成一条。
+         * 1080×6480 约等于 6 个屏，正常长度的分享文案够用。
+         */
+        private const val PNG_MAX_HEIGHT = PNG_WIDTH * 6
+        /**
+         * 【文字转图片】缩字号重排的下限（px）。
+         *
+         * 再小在 1080 宽的图上就认不清了——到这一步宁可截断并告诉用户，
+         * 也不生成一张「内容全在但没人能读」的图。
+         */
+        private const val PNG_MIN_READABLE_SIZE = 18f
+
+        /** 自适应宽度时额外补的余量（px）：抵掉测量与绘制的亚像素差，避免右端字被裁。 */
+        private const val FIT_SLACK = 2
+
+        /** 自适应宽度时，最多收到原宽的这个比例为止（再窄就挤成竖条，不如留白）。 */
+        private const val FIT_MIN_RATIO = 0.34f
+
+        /**
+         * 【文件名】「是不是一个能当名字的串」的判据：至少含一个字母、数字或汉字。
+         *
+         * 与插件 previewName 的 NAME_WORD_RE 同口径。用显式范围而不是 `\p{L}`，
+         * 因为 QuickJS 与 JVM 对 Unicode 属性转义的支持并不一致，列范围两边都能跑。
+         */
+        private val NAME_WORD_RE =
+            Regex("[0-9A-Za-z\\u00C0-\\u024F\\u0400-\\u04FF\\u3040-\\u30FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF]")
 
         /** 图片导入指令：面板 → MainActivity「帮我收一张图」的暗号。
          *  值等于 <applicationId>.PICK_IMAGE；MainActivity 按 action 匹配。 */

@@ -346,6 +346,7 @@
     <string name="plugin_setting_rejected">设置键未在插件清单中声明，已拒绝写入</string>
     <string name="plugin_text_to_file_empty">输入框为空且剪贴板无内容</string>
     <string name="plugin_text_to_file_failed">文本导出失败</string>
+    <string name="plugin_text_to_file_truncated">文字过长，图片只保留了前面能读清的部分</string>
     <string name="tts_audio_sent">语音已发送</string>
     <string name="tts_read_failed">输入框为空或不可读</string>
     <string name="hide_keyboard">隐藏键盘</string>

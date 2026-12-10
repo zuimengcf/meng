@@ -258,8 +258,25 @@ object NetForwarder {
     }
 
     /**
+     * 解析 net 指令里插件自己声明的「等待文案」：`{"type":"net","waiting":"…"}`。
+     *
+     * 【为什么由插件给文案，而不是宿主写死】等待期有十几秒、界面上只有这一句话可读，
+     * 而「到底在等什么」只有插件知道：AI 助手是在等模型生成，贴纸包可能是在拉图包，
+     * 词典插件可能在同步词表。宿主一旦把文案写死（曾经就是一句「首次打开要同步插件
+     * 插件数据」），在其余场景下说的都是错话。
+     *
+     * 所以宿主只提供「显示它、并配一个走动的秒表」，文字由插件负责。
+     * 插件没声明 → 返回 null，宿主退回一句中性的话（不猜、不假设业务）。
+     */
+    fun parseWaitingHint(model: String): String? = runCatching {
+        val o = JSONObject(model)
+        if (o.optString("type") != "net") return null
+        o.optString("waiting", "").trim().takeIf { it.isNotEmpty() && it.length <= 200 }
+    }.getOrNull()
+
+    /**
      * 解析插件 renderPanel 第一轮返回的 net 指令 JSON：
-     * {"type":"net","requests":[{id,method,url,headers,body}]}
+     * {"type":"net","requests":[{id,method,url,headers,body}],"waiting":"…"}
      * 非法/超量 → null（管线按普通模型继续，插件自己看到空 netResponses 兜底）。
      */
     fun parseDirective(model: String): List<NetRequest>? = runCatching {

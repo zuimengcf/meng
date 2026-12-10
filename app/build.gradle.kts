@@ -38,11 +38,23 @@ android {
             resValue("mipmap", "app_icon", "@mipmap/ic_launcher")
             resValue("mipmap", "app_icon_round", "@mipmap/ic_launcher_round")
             resValue("string", "app_name", "@string/app_name_release")
-            // R8 关闭：只影响打包体积，不影响功能，但能把 release 构建从
-            // 十几分钟压到几分钟（R8 要跑全量规则 + 全项目类层次分析）。
-            // 代价是 APK 变大、未混淆——正式签名包只用于本机安装，不需要省这点体积。
-            // 需要出「可发布」包时把这里改回 true 即可，proguardFile 仍然保留。
+            // R8 关闭。这里是这个开关的唯一出处——convention 插件不再设它。
+            //
+            // 【收益】R8 只作用于 dex。本包 dex 压缩后 8.8MB，占总 APK 40.3MB 的
+            // 20.9%；assets 占 56.5%、.so 占 16.5%，这两块 R8 一点都动不了。
+            // 实测上一次开启时（mapping.txt 6015 个类删了 636 个，10.6%）删的多是
+            // Companion/Builder 这类小类，折算到体积约省 0.8–1.8MB，2–4.5%。
+            // 而构建时间从几分钟涨到十几分钟。
+            //
+            // 【风险】JNI（core.*）、kotlinx.serialization、mechdancer.dependency
+            // 组件扫描、Rime Lua 全靠反射拿类名，proguard-rules.pro 里的 keep 是唯一
+            // 兜底。漏一条不会编译报错，只在用户点到那个功能时崩。
+            //
+            // 【结论】不划算。真要减体积先看 assets/usr 的 19.9MB——那里 wbpy/wbx
+            // 两张五笔表就是 7.3MB，比 R8 能省的全部还多，且删了不会导致运行时崩溃。
+            // 需要强制开启时改这一行为 true（proguardFile 已备好）。
             isMinifyEnabled = false
+            isShrinkResources = false
             proguardFile("proguard-rules.pro")
         }
         debug {

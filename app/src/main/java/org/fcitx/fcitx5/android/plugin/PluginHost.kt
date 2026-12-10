@@ -318,8 +318,19 @@ object PluginHost {
         return userEnabled(plugin.manifest) && !PluginPipeline.shouldTrip(pluginId)
     }
 
-    /** 取面板型脚本插件的自绘 UI 模型（action=panel 且 ui=frame）；无则 null */
-    fun panelModelOf(pluginId: String, query: String? = null, ctxJson: String? = null): String? {
+    /**
+     * 取面板型脚本插件的自绘 UI 模型（action=panel 且 ui=frame）；无则 null。
+     *
+     * [onNetStart] 在脚本第一次声明「我需要发网络请求」时被调用（在后台线程上）。
+     * 宿主窗口用它把空白的等待期换成真实等待动画——不传就只是没有进度提示，
+     * 渲染结果完全一样。
+     */
+    fun panelModelOf(
+        pluginId: String,
+        query: String? = null,
+        ctxJson: String? = null,
+        onNetStart: ((hint: String?) -> Unit)? = null,
+    ): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
         // 【这里不再同步 rimeLua】
@@ -339,7 +350,7 @@ object PluginHost {
             val started = System.nanoTime()
             var err: Throwable? = null
             try {
-                return plugin.panelModel(query, ctxJson)
+                return plugin.panelModel(query, ctxJson, onNetStart)
             } catch (e: Throwable) {
                 err = e
                 throw e

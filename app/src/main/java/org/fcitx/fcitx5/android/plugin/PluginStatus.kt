@@ -167,8 +167,27 @@ data class PluginSetting(
     val key: String,
     /** 显示名，如 "标注声调" */
     val label: String,
-    /** 设置类型：switch=布尔开关；select=单选；text=文本 */
+     /**
+     * 设置类型：switch=布尔开关；select=单选；text=文本；number=数值输入；profiles=多条目。
+     *
+     * ## 为什么需要 number
+     * 「图片宽度」这类参数原先只能用 select 给出 4 个固定档位，用户想填 900 就没路走。
+     * 换成 text 后虽然能填任意值，但弹的是全键盘、也没有任何范围校验——
+     * 填出 99999 只能等插件自己兜。number 用数字键盘 + 宿主侧夹取，两头都省事。
+     *
+     * ## 钳制在宿主侧的意义
+     * 插件仍会自己再夹一次（它要独立可用），但宿主这层保证「存下来的一定合法」，
+     * 插件读到的不会是一个越界值。两侧区间必须一致，否则摘要显示的与实际生效的不同。
+     */
     val type: String = "switch",
+    /** type="number" 的最小值（null = 不限制） */
+    val min: Double? = null,
+    /** type="number" 的最大值（null = 不限制） */
+    val max: Double? = null,
+    /** type="number" 的步长提示（仅用于显示，不强制） */
+    val step: Double? = null,
+    /** type="number" 是否允许小数（否则只收整数） */
+    val float: Boolean = false,
     /** select 的候选项 */
     val options: List<String> = emptyList(),
     /** 默认值（字符串存储：switch 为 "true"/"false"；select/text 为字符串） */
