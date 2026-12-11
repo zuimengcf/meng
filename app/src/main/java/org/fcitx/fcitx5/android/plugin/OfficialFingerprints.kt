@@ -59,8 +59,8 @@ object OfficialFingerprints {
         "juxueli:1001000" to "fc1db756593397b0dabeb1065ade081ebb1e93b3c362575722ac567d0d8ceada",
         // link-tools v1.8（图标 insert_link）
         "link-tools:1008000" to "c4f5ceabdcb744da2c5dbd71a14ae505450e3d9e240770bec3f2f25fbc2f14a6",
-        // music-keyboard v2.1（图标 piano）
-        "music-keyboard:2001000" to "d8911454d2d0c44b21b3a3378a210d81cff309122f0b7488a5823ff2fc8d9ba4",
+        // music-keyboard v2.2（图标 piano）
+        "music-keyboard:2002000" to "a09412ddd715bbd6da4d2778557ff4ddd188172b470af8b2d3a95e710fff52b5",
         // repeater v1.3（图标 repeat）
         "repeater:1003000" to "81740041fb4288b537b617f8381cbbeeba516fd76128b4b0de28323f303fb7ad",
         // smart-dict v1.3（图标 library_books）
