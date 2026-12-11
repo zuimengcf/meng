@@ -91,8 +91,13 @@ private fun writeProfiles(store: ProfileStore): String {
 
 /** 一条配置在列表里显示的两行摘要：名称 + 两三个能区分身份的值 */
 private fun profileSummaryOf(row: LinkedHashMap<String, String>, fields: List<PluginSettingField>): String {
-    val main = row[fields.firstOrNull()?.key ?: ""]?.takeIf { it.isNotBlank() } ?: "(未命名)"
-    val extras = fields.drop(1)
+    // 列表里每行靠什么区分？优先插件声明的 name 字段；没声明就用第一个字段。
+    // 「第一个字段」不总是名字：todo 的清单第一条是「类型」下拉，那不是身份而是属性，
+    // 真拿它当名字，列表里会连着几行都写着「一次性提醒」，谁也分不清是哪条待办。
+    val key = primaryKeyOf(fields)
+    val main = row[key]?.takeIf { it.isNotBlank() } ?: "(未命名)"
+    val extras = fields
+        .filter { it.key != key }
         .mapNotNull { f ->
             val v = row[f.key].orEmpty()
             when {
@@ -104,6 +109,12 @@ private fun profileSummaryOf(row: LinkedHashMap<String, String>, fields: List<Pl
         }
         .take(2)
     return if (extras.isEmpty()) main else main + "\n" + extras.joinToString(" · ")
+}
+
+/** 「这一行叫什么」取哪个字段：name 优先，退回第一个字段 */
+private fun primaryKeyOf(fields: List<PluginSettingField>): String {
+    fields.firstOrNull { it.key == "name" }?.let { return it.key }
+    return fields.firstOrNull()?.key ?: ""
 }
 
 /** 「字段名：值」一行文本（密钥遮罩、空值明示、单选显标签） */
@@ -120,7 +131,7 @@ private fun profileFieldLine(context: Context, f: PluginSettingField, value: Str
     return f.label + "：" + shown
 }
 
-/** 单个字段的输入：按类型给单行/密文/多行/单选 */
+/** 单个字段的输入：按类型给单行/密文/多行/单选/日期时间 */
 private fun profileInputField(
     context: Context,
     f: PluginSettingField,
@@ -138,6 +149,14 @@ private fun profileInputField(
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+        return
+    }
+    // 日期时间：点选而不是手写。
+    // 【为什么加这个类型】原先时间只能填文本（"12-14 09:00"），用户得记住分隔符
+    // 是横线、日期和时间之间要有空格、小时要补零位；写成"12/14 9:00"就解析不出来。
+    // 这是把格式规范当界面用——日期时间本来就是「点两下」的事。
+    if (f.type == "datetime") {
+        pickDateTime(context, f, current, onDone)
         return
     }
     val input = EditText(context).apply {
@@ -159,6 +178,63 @@ private fun profileInputField(
         .setPositiveButton(android.R.string.ok) { _, _ -> onDone(input.text.toString().trim()) }
         .setNegativeButton(android.R.string.cancel, null)
         .show()
+}
+
+/** 日期 + 时间两步点选，结果写成 `MM-DD HH:MM`（与插件读回格式一致） */
+private fun pickDateTime(
+    context: Context,
+    f: PluginSettingField,
+    current: String,
+    onDone: (String) -> Unit,
+) {
+    // 已有值就接着改，没有就默认明天此刻——「现在」这个默认值等于没给选择
+    val cal = java.util.Calendar.getInstance()
+    val m = Regex("^(\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})$").find(current.trim())
+    if (m != null) {
+        // 用 set(y, mo, d, h, mi, s) 这个 6 参重载，别用 set(field, value, …) 拼：
+        // 后者第一个参数是「字段号」，把 Calendar.MONTH 传进去会被当成公元 2 年。
+        cal.set(
+            cal.get(java.util.Calendar.YEAR), m.groupValues[1].toInt() - 1, m.groupValues[2].toInt(),
+            m.groupValues[3].toInt(), m.groupValues[4].toInt(), 0,
+        )
+    } else {
+        cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+    }
+    android.app.DatePickerDialog(
+        context,
+        { _, y, mo, d ->
+            val afterDate = java.util.Calendar.getInstance()
+            afterDate.set(y, mo, d, cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE), 0)
+            android.app.TimePickerDialog(
+                context,
+                { _, h, mi ->
+                    afterDate.set(java.util.Calendar.HOUR_OF_DAY, h)
+                    afterDate.set(java.util.Calendar.MINUTE, mi)
+                    onDone(fmtMMDDHHMM(afterDate))
+                },
+                cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE), true,
+            ).apply {
+                setTitle(f.label)
+                // 取消时间这一步就整体放弃，不留下只改了日期的一半状态
+                setOnCancelListener { /* 保持原值 */ }
+            }.show()
+        },
+        cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH), cal.get(java.util.Calendar.DAY_OF_MONTH),
+    ).apply {
+        setTitle(f.label)
+        setButton(android.content.DialogInterface.BUTTON_NEUTRAL, context.getString(R.string.plugin_profiles_clear_time)) { _, _ ->
+            onDone("")   // 清空 = 不设时间，由插件决定缺省行为（如「先记下，一小时后再提醒」）
+        }
+    }.show()
+}
+
+/** Calendar → `MM-DD HH:MM`（补零：插件与设置页都按这个格式读回） */
+private fun fmtMMDDHHMM(c: java.util.Calendar): String {
+    fun two(v: Int) = if (v < 10) "0$v" else "$v"
+    return two(c.get(java.util.Calendar.MONTH) + 1) + "-" + two(c.get(java.util.Calendar.DAY_OF_MONTH)) +
+        " " + two(c.get(java.util.Calendar.HOUR_OF_DAY)) + ":" + two(c.get(java.util.Calendar.MINUTE))
 }
 
 /**
@@ -216,9 +292,10 @@ private class ProfilesDialog(
     private fun createNew() {
         val row = LinkedHashMap<String, String>()
         fields.forEach { row[it.key] = it.defaultValue }
-        val nameKey = fields.first().key
-        if (row[nameKey].isNullOrBlank()) {
-            row[nameKey] = context.getString(R.string.plugin_profiles_default_name, store.items.size + 1)
+        // 只给「名称」字段自动编号。别的字段不替用户编内容：
+        // 待办清单的第一格是「做什么事」，替它填个「待办 1」等于给用户一条假待办。
+        if (primaryKeyOf(fields) == "name" && row["name"].isNullOrBlank()) {
+            row["name"] = context.getString(R.string.plugin_profiles_default_name, store.items.size + 1)
         }
         val list = store.items.toMutableList()
         list.add(row)
@@ -323,7 +400,7 @@ object ProfilesEditor {
         val store = readProfiles(raw, fields)
         if (store.items.isEmpty()) return "未配置"
         val name = store.items.getOrNull(store.active)
-            ?.get(fields.first().key)?.takeIf { it.isNotBlank() } ?: "(未命名)"
+            ?.get(primaryKeyOf(fields))?.takeIf { it.isNotBlank() } ?: "(未命名)"
         return if (store.items.size == 1) "1 套配置：$name"
         else "${store.items.size} 套配置，当前使用：$name"
     }

@@ -38,13 +38,15 @@ object KeySoundPlayer {
     /** 文件名 → sampleId */
     private val sampleIds = HashMap<String, Int>()
     /**
-     * 正在响的流 id（play 的返回值）。
+     * 上一条流的 id。
      *
-     * 【为什么需要记账】SoundPool 没有「停掉所有流」的 API，stop() 必须给 streamId。
-     * 「不延音」模式下要在新音之前掐掉旧音，只能靠这里记下的 id 逐个停。
-     * 容量到 [MAX_STREAMS] 就把最老的挤出去——那条流早已响完，留着只是占位。
+     * 【为什么只需要记住一条】「不延音」的语义是「同一时刻只响一个音」，
+     * 所以只有最近起的这条流需要被下一次按键停掉。记一整张表反而危险——
+     * SoundPool 的 streamId 会复用，表里那些「早已响完」的 id 可能已经被
+     * 分配给了新流，逐个 stop 会把新音一起掐掉（曾经的快速打字丢音、长按退格
+     * 死音的故障就是这么来的）。
      */
-    private val activeStreams = ArrayList<Int>()
+    private var lastStreamId = 0
     /**
      * 已经真正加载完成（onLoadComplete 回调过）的 sampleId 集合。
      *
@@ -141,26 +143,26 @@ object KeySoundPlayer {
         // 未就绪：静默跳过（加载只在预热时发生，几百毫秒后自然恢复）
         if (!readyIds.contains(id)) return
         runCatching {
-            // 【不延音：先把正在响的流停掉】SoundPool 没有「停全部」的 API——
-            // stop() 要 streamId，play() 才返回它。所以这里自己记账：
-            // 每次 play 把返回的 streamId 收进来，下一击之前逐个 stop。
-            //
-            // 【为什么不用 autoPause()】那是全局暂停，且必须配对 autoResume()，
-            // 期间任何其它流（别的应用也不是，但本类自己的加载回调）都会被牵连；
-            // 更糟的是忘了 resume 就永久静音。stop(streamId) 是精确的。
-            //
-            // 【为什么不把 MAX_STREAMS 设成 1】SoundPool 流满时按优先级抢占，
-            // 抢谁、丢谁不可控；显式 stop 才是确定的「一次只响一个音」。
-            if (!sustain) {
-                for (sid in activeStreams) runCatching { p.stop(sid) }
-                activeStreams.clear()
-            }
             val streamId = p.play(id, sound.volume, sound.volume, 1, 0, sound.rate)
-            if (streamId != 0) {
-                // 记账但不无限增长：超过容量就丢掉最老的记录（它早已响完）
-                if (activeStreams.size >= MAX_STREAMS) activeStreams.removeAt(0)
-                activeStreams.add(streamId)
+            // 【不延音：新音起来之后，再把上一个停掉】
+            //
+            // 顺序必须是「先 play 新的，再 stop 旧的」，不能反过来。
+            // 反过来写（先 stop 再 play）曾经造成两个明显故障：
+            //   ① 快速打字时只剩一个音——每次都在掐掉上一条流，听感是断的；
+            //   ② 长按退格一直重复同一个音——每 50ms 一次的重复里，
+            //      刚起的音立刻被下一轮 stop 掐成碎片，只剩起音的那一下。
+            //
+            // 【为什么还要比对 lastStreamId != streamId】
+            // SoundPool 的 streamId 是在 1..MAX_STREAMS 里**复用**的：
+            // 12 条流用满后，下一次 play 会拿回某个已经不再活动的旧 id。
+            // 若此时无条件 stop(lastStreamId)，停掉的很可能就是刚 play 的这条新流
+            // ——声音凭空消失，而且只在手快时出现，极难复现。
+            // 相等就说明 id 已被复用、旧流本身就已被新流顶替，不需要也不能再 stop。
+            if (!sustain) {
+                val prev = lastStreamId
+                if (prev != 0 && prev != streamId) runCatching { p.stop(prev) }
             }
+            if (streamId != 0) lastStreamId = streamId
         }.onFailure { Timber.w(it, "key-sound: play failed") }
     }
 
@@ -169,7 +171,7 @@ object KeySoundPlayer {
         runCatching { pool?.release() }
         pool = null
         sampleIds.clear()
-        activeStreams.clear()
+        lastStreamId = 0
         readyIds.clear()
         loadedPluginId = null
         loadedSignature = null

@@ -46,6 +46,28 @@ object TtsAudioCommit {
     private fun loadOutputExt(): String =
         if (PluginHost.settingOf("tts-voice", "oggExt", "false") == "true") "ogg" else "wav"
 
+    /**
+     * 提交音频给当前输入框；目标不收时按 tts-voice 的 shareFallback 决定弹分享还是只提示。
+     *
+     * 系统 TTS 与 mtts 两条链路都走这里，保证兜底行为一致。
+     */
+    private fun deliver(service: FcitxInputMethodService, target: File, mime: String) {
+        val ok = target.length() > 0 && service.commitAudio(target.absolutePath, mime)
+        android.util.Log.i("MengTts", "commitAudio ok=$ok size=${target.length()} mime=$mime")
+        if (!ok) {
+            // 兜底：当前输入框不支持直插音频 → 按 tts-voice 插件设置决定是否弹分享
+            val shareFallback = PluginHost.settingOf("tts-voice", "shareFallback", "true") == "true"
+            if (!shareFallback) {
+                target.delete()
+                Toast.makeText(service, R.string.tts_target_unsupported, Toast.LENGTH_SHORT).show()
+            } else {
+                shareAudio(service, target, mime)
+            }
+        } else {
+            Toast.makeText(service, R.string.tts_audio_sent, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private var tts: TextToSpeech? = null
 
     /** TTS 初始化状态：0=未开始 1=成功 -1=失败 */
@@ -77,7 +99,6 @@ object TtsAudioCommit {
         }
         tts = t
     }
-
     /**
      * 把 [text] 合成为音频文件并直接提交给当前输入框。
      * 返回 false 表示目标编辑器拒绝音频（现场 commitContent 失败），由调用方提示。
@@ -86,6 +107,11 @@ object TtsAudioCommit {
     fun commit(text: String, service: FcitxInputMethodService): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
+        // 合成通道：tts-voice 插件选 mtts 时走 HTTP 网关，否则用系统 TTS
+        if (MttsTtsClient.enabled()) {
+            synthesizeViaMtts(trimmed.take(MAX_CHARS), service)
+            return true
+        }
         // 惰性初始化 TTS：首次点按需要等引擎就绪，就绪后再合成+提交
         ensureTts(service) { ok ->
             if (ok) {
@@ -96,6 +122,33 @@ object TtsAudioCommit {
         }
         return true
     }
+
+    /**
+     * mtts 通道：请求 HTTP 网关合成，拿到音频文件后按与系统 TTS 相同的方式提交。
+     *
+     * 服务端同步返回整段音频，所以不需要 UtteranceProgressListener，用线程池 +
+     * 主线程回调即可；超时由客户端的 connect/read timeout 兜住。
+     */
+    private fun synthesizeViaMtts(text: String, service: FcitxInputMethodService) {
+        val dir = File(service.cacheDir, "tts_audio").apply { mkdirs() }
+        val (rate, pitch) = loadVoiceParams()
+        android.util.Log.i("MengTts", "mtts synthesize chars=${text.length} rate=$rate pitch=$pitch")
+        MttsTtsClient.synthesize(text, rate, pitch, dir) { file, error ->
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (file == null) {
+                    android.util.Log.w("MengTts", "mtts failed: $error")
+                    Toast.makeText(
+                        service,
+                        service.getString(R.string.tts_mtts_failed, error ?: ""),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@post
+                }
+                deliver(service, file, MttsTtsClient.mimeOf(file))
+            }
+        }
+    }
+
 
     /** 合成到 cacheDir/tts_audio/（FileProvider 暴露路径，见 res/xml/filepaths.xml） */
     private fun synthesizeThenCommit(text: String, service: FcitxInputMethodService) {
@@ -143,20 +196,7 @@ object TtsAudioCommit {
                         target = file
                         mime = "audio/wav"
                     }
-                    val ok = target.length() > 0 && service.commitAudio(target.absolutePath, mime)
-                    android.util.Log.i("MengTts", "commitAudio ok=$ok size=${target.length()} mime=$mime")
-                    if (!ok) {
-                        // 兜底：当前输入框不支持直插音频 → 按 tts-voice 插件设置决定是否弹分享
-                        val shareFallback = PluginHost.settingOf("tts-voice", "shareFallback", "true") == "true"
-                        if (!shareFallback) {
-                            target.delete()
-                            Toast.makeText(service, R.string.tts_target_unsupported, Toast.LENGTH_SHORT).show()
-                        } else {
-                            shareAudio(service, target, mime)
-                        }
-                    } else {
-                        Toast.makeText(service, R.string.tts_audio_sent, Toast.LENGTH_SHORT).show()
-                    }
+                    deliver(service, target, mime)
                 }
             }
 

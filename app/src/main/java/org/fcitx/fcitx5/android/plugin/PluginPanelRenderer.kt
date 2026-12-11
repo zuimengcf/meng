@@ -115,6 +115,19 @@ class PluginPanelRenderer(
         // label 也铺统一浮层背景：避免与 grid/tabs 混排时颜色不一致
         tv.setBackgroundColor(theme.keyboardColor)
         tv.setPadding(dp(12), dp(8), dp(12), dp(8))
+        // 【v1.4：label 也可点】原来只有 grid 的格子能触发 commit，于是「写完立刻退出」
+        // 这类只有一个动作的面板只能画成 grid。可 grid 有 44dp 行高 + 边框，一句话提示
+        // 摆进去像按钮，用户会犹豫「点它会不会执行别的」。允许 label 自带 commit 后，
+        // 插件就能用「一句话 + 可点」表达「已自动完成，点一下回列表」，与普通文案无差。
+        //
+        // 只加点击，不改排版：没有 commit 的 label 依旧是纯文本（绝大多数用法）。
+        val action = node.optString("commit", "")
+        if (action.isNotEmpty()) {
+            tv.isClickable = true
+            tv.isFocusable = true
+            // 可点的 label 给一点反馈底色，否则用户按下去毫无反应会以为卡住
+            tv.setOnClickListener { commit(action) }
+        }
         return tv
     }
 

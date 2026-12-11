@@ -170,8 +170,20 @@ class PluginNetworkFragment : Fragment() {
                         .append("  ").append(e.pluginId).append('\n')
                     sb.append("  ").append(e.method).append(' ').append(e.target).append('\n')
                     sb.append("  ")
-                    if (e.error != null) sb.append("✕ ").append(e.error)
-                    else sb.append("✓ ").append(e.status)
+                    if (e.error != null) {
+                        // 网络层失败时 status 是 0 或 -1，都不是真实状态码，不显示成「✓ 0」
+                        if (e.status == 0 || e.status == -1) {
+                            // error 里存的是 `code: 原始异常`，先按 code 取出人话，
+                            // 再把原始异常附在后面（排查细节保留，但不再占第一眼）
+                            val code = e.error.substringBefore(':').trim()
+                            val raw = e.error.substringAfter(':', "").trim()
+                            val why = NetForwarder.hintOf(code)
+                            sb.append("✕ ").append(why)
+                            if (raw.isNotEmpty()) sb.append("\n  ").append(raw.take(120))
+                        } else {
+                            sb.append("✕ ").append(e.error)
+                        }
+                    } else sb.append("✓ ").append(e.status)
                     sb.append("    ↓").append(fmtBytes(e.respBytes))
                         .append("    ").append(e.elapsedMs).append("ms")
                         .append("\n\n")

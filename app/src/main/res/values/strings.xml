@@ -388,6 +388,7 @@
     <string name="tts_audio_send">Send as voice message</string>
     <string name="tts_init_failed">TTS engine unavailable</string>
     <string name="tts_synth_failed">Speech synthesis failed</string>
+    <string name="tts_mtts_failed">mtts synthesis failed: %1$s</string>
     <string name="tts_synth_timeout">Speech synthesis timed out</string>
     <string name="tts_target_unsupported">This input field does not accept audio</string>
     <string name="plugin_image_unsupported">This input field does not accept images</string>
@@ -672,4 +673,11 @@
     <string name="plugin_profiles_keep_one">At least one configuration must be kept.</string>
     <string name="plugin_profiles_unset">Not set</string>
     <string name="plugin_profiles_secret_hint">Paste the key here</string>
+    <string name="plugin_profiles_clear_time">Clear time</string>
+    <string name="plugin_setting_dynamic_loading">Fetching list from service…</string>
+    <string name="plugin_setting_dynamic_failed">Fetch failed: %1$s
+You can enter it manually.</string>
+    <string name="plugin_setting_dynamic_manual">Enter manually</string>
+    <string name="plugin_setting_dynamic_refresh">Refresh</string>
+    <string name="plugin_setting_dynamic_retry">Retry</string>
 </resources>

@@ -340,6 +340,7 @@
     <string name="tts_audio_send">转语音发送</string>
     <string name="tts_init_failed">系统 TTS 引擎不可用</string>
     <string name="tts_synth_failed">语音合成失败</string>
+    <string name="tts_mtts_failed">mtts 合成失败：%1$s</string>
     <string name="tts_synth_timeout">语音合成超时</string>
     <string name="tts_target_unsupported">当前输入框不支持语音</string>
     <string name="plugin_image_unsupported">当前输入框不支持图片</string>
@@ -414,5 +415,12 @@
     <string name="plugin_profiles_delete">删除这套配置</string>
     <string name="plugin_profiles_keep_one">至少要保留一套配置</string>
     <string name="plugin_profiles_unset">未填写</string>
+    <string name="plugin_profiles_clear_time">清除时间</string>
     <string name="plugin_profiles_secret_hint">粘贴密钥</string>
+    <string name="plugin_setting_dynamic_loading">正在从服务拉取列表…</string>
+    <string name="plugin_setting_dynamic_failed">拉取失败：%1$s
+可以先用手动填写。</string>
+    <string name="plugin_setting_dynamic_manual">手动填写</string>
+    <string name="plugin_setting_dynamic_refresh">重新拉取</string>
+    <string name="plugin_setting_dynamic_retry">重试</string>
 </resources>

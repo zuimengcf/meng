@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.input.keysound
 
 import android.content.Context
+import android.os.SystemClock
 
 /**
  * 按键发声的宿主执行层：把「按键 → 查表 → 播放」串起来。
@@ -21,6 +22,25 @@ import android.content.Context
  * 不会阻塞输入）。
  */
 object KeySoundBridge {
+
+    /**
+     * 随机音效的最小间隔（毫秒）。
+     *
+     * 键盘长按 repeat 是 50ms 一次，太快，必须压到人能听成「一个个不同的音」
+     * 的密度。110ms ≈ 每秒 9 个音：比连打快，但又听得出音高在变。
+     */
+    private const val RANDOM_MIN_INTERVAL_MS = 110L
+
+    /**
+     * 「连击判定」窗口（毫秒）。
+     *
+     * 两次随机音之间小于这个值，就认为用户是在**按住不放**（repeat 连发），
+     * 而不是在正常敲键。这个窗口内不累积延音——见 [playRandom]。
+     */
+    private const val RANDOM_CASCADE_WINDOW_MS = 300L
+
+    /** 上一次随机音的时刻（uptimeMillis）；0 = 还没响过 */
+    private var lastRandomAt = 0L
 
     /**
      * 尝试为这次按键发声。
@@ -54,15 +74,39 @@ object KeySoundBridge {
      * 用户要的是「除了 26 个字母键，其余点击都出声」，退格回车显然在这范围内：
      * 敲错了按退格，指尖该有声音反馈。
      *
+     * 【为什么要节流】退格按住不放时，键盘的 repeat 是**每 50ms** 一次
+     * （见 CustomGestureView.RepeatInterval）。也就是每秒 20 次：
+     *  - 延音开着 → 20 个音叠在一起，是一团糊音，不是「随机」；
+     *  - 延音关着 → 20 次掐断，每次只剩起音，听起来像同一个死音在跳。
+     * 两种都不是用户要的。所以这一条路加最小间隔，让长按变成「接连几个
+     * 不同的音」而不是噪音墙。
+     *
+     * 【为什么只节流这里】字母键没有 repeat 行为（按住不会连发），
+     * 而正常打字的间隔远大于这个阈值。把节流加在通用路径上只会误伤真实敲击。
+     *
      * @return true = 有发声
      */
     fun playRandom(context: Context?): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val sinceLast = now - lastRandomAt
+        if (sinceLast < RANDOM_MIN_INTERVAL_MS) return false
         val sound = KeySoundConfig.randomSound() ?: return false
         if (!KeySoundPlayer.enabled()) {
             KeySoundConfig.ensureSamplesLoaded()
             if (!KeySoundPlayer.enabled()) return false
         }
-        KeySoundPlayer.play(sound, KeySoundConfig.sustain())
+        lastRandomAt = now
+        // 【连发时强制替换，不叠加】
+        //
+        // 延音开着时每个音有 1.4 秒的衰减尾巴。按住退格每秒 9 个音，
+        // 若照常叠加，几秒后就是一片糊音墙——那不是「随机音效」，是噪音。
+        // 同一个动作连发不该叠成和弦，所以连发窗口内改成「新音替换旧音」：
+        // 听感是清脆的「嗒、嗒、嗒」，每个音高都不同。
+        //
+        // 单次点按时仍尊重延音开关：用户点两下退格、中间有间隔，
+        // 那就是两次独立敲击，和敲字母一样该有回响。
+        val cascade = sinceLast < RANDOM_CASCADE_WINDOW_MS
+        KeySoundPlayer.play(sound, KeySoundConfig.sustain() && !cascade)
         return true
     }
 
@@ -78,6 +122,7 @@ object KeySoundBridge {
 
     /** 释放播放资源（插件关掉 / 应用退出时调用） */
     fun release() {
+        lastRandomAt = 0L
         KeySoundPlayer.release()
     }
 }

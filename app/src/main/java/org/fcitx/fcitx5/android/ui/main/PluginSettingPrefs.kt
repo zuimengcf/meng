@@ -8,6 +8,7 @@ import androidx.fragment.app.Fragment
 import androidx.preference.PreferenceCategory
 import org.fcitx.fcitx5.android.plugin.PluginHost
 import org.fcitx.fcitx5.android.plugin.PluginManifest
+import org.fcitx.fcitx5.android.plugin.PluginOptionFetcher
 import org.fcitx.fcitx5.android.plugin.PluginSetting
 import org.fcitx.fcitx5.android.utils.addPreferenceEx
 
@@ -115,6 +116,13 @@ class PluginSettingPrefs(
                 lateinit var selPref: androidx.preference.Preference
                 selPref = category.addPreferenceEx(st.label, summaryOf(st)) {
                     showSelectSetting(m, st, selPref)
+                }
+            }
+            // 动态选项：点开时向服务现拉列表，再在同一个弹窗里点选
+            "dynamic" -> {
+                lateinit var dynPref: androidx.preference.Preference
+                dynPref = category.addPreferenceEx(st.label, summaryOf(st)) {
+                    showDynamicSetting(m, st, dynPref)
                 }
             }
             "number" -> {
@@ -227,6 +235,114 @@ class PluginSettingPrefs(
     /** 数字格式化：整数去掉小数点，小数保留原样（1.5 不显示成 1.5000001） */
     private fun fmtNum(d: Double): String =
         if (d == Math.floor(d) && !d.isInfinite()) d.toLong().toString() else d.toString()
+
+    /**
+     * 动态选项设置：点开时先向服务拉列表，再弹单选。
+     *
+     * 【为什么不复用 showSelectSetting】select 的选项写死在 manifest 里；动态选项的
+     * 候选值只有对端知道（mtts 的发音人按引擎不同而不同），必须现拉。这里把
+     * 「拉取中 / 拉取失败 / 拉到了」三种状态都摆在用户面前：
+     *   - 拉取中：弹一个不可点掉的进度对话框，避免用户重复点；
+     *   - 失败：给原因 + 「手动填写」「重试」两个出口，**绝不把用户卡死**；
+     *   - 成功：单选列表，选中即存。
+     */
+    private fun showDynamicSetting(
+        m: PluginManifest,
+        st: PluginSetting,
+        pref: androidx.preference.Preference? = null,
+    ) {
+        val ctx = fragment.requireContext()
+        val src = st.optionsFrom
+        if (src == null) {
+            // 声明成 dynamic 却没给 optionsFrom：退回手填，比崩掉或空列表好
+            showTextSetting(m, st, pref)
+            return
+        }
+        val current = PluginHost.settingOf(m.id, st.key, st.defaultValue)
+        val progress = android.app.ProgressDialog(ctx).apply {
+            setMessage(fragment.getString(
+                org.fcitx.fcitx5.android.R.string.plugin_setting_dynamic_loading
+            ))
+            setCancelable(true)
+            setCanceledOnTouchOutside(false)
+            show()
+        }
+        // 占位替换读的是「同插件其它设置」的当前值：音色列表要跟引擎代码走，
+        // token 头要跟访问 token 走——两者都是用户此刻填在别的设置项里的内容。
+        val resolve: (String) -> String = { key ->
+            PluginHost.settingOf(m.id, key, "")
+        }
+        Thread({
+            val result = PluginOptionFetcher.fetch(src, resolve)
+            fragment.activity?.runOnUiThread {
+                if (progress.isShowing) progress.dismiss()
+                if (!fragment.isAdded) return@runOnUiThread
+                when (result) {
+                    is PluginOptionFetcher.Result.Ok -> showDynamicPick(m, st, pref, result.options, current)
+                    is PluginOptionFetcher.Result.Fail -> showDynamicFailed(m, st, pref, result.reason, current)
+                }
+            }
+        }, "meng-opt-fetch-${st.key}").start()
+    }
+
+    /** 拉到了：单选列表 */
+    private fun showDynamicPick(
+        m: PluginManifest,
+        st: PluginSetting,
+        pref: androidx.preference.Preference?,
+        options: List<PluginOptionFetcher.Option>,
+        current: String,
+    ) {
+        val ctx = fragment.requireContext()
+        // 列表里可能没有当前值（换了引擎，旧发音人不在新表里）：补一条「自定义」，
+        // 否则用户会以为当前设置被悄悄清了。
+        val labels = options.map { it.label }.toMutableList()
+        val values = options.map { it.value }.toMutableList()
+        if (current.isNotEmpty() && current !in values) {
+            labels.add(0, "$current（当前值，不在列表里）")
+            values.add(0, current)
+        }
+        val curIdx = values.indexOfFirst { it == current }.let { if (it < 0) 0 else it }
+        android.app.AlertDialog.Builder(ctx)
+            .setTitle(st.label)
+            .setSingleChoiceItems(labels.toTypedArray(), curIdx) { dialog, which ->
+                PluginHost.setSetting(m.id, st.key, values[which])
+                dialog.dismiss()
+                if (pref != null) pref.summary = summaryOf(st) else rebuild()
+            }
+            .setNeutralButton(
+                org.fcitx.fcitx5.android.R.string.plugin_setting_dynamic_manual
+            ) { _, _ -> showTextSetting(m, st, pref) }
+            .setPositiveButton(
+                org.fcitx.fcitx5.android.R.string.plugin_setting_dynamic_refresh
+            ) { _, _ -> showDynamicSetting(m, st, pref) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 没拉到：给原因，并保留手填与重试两条路 */
+    private fun showDynamicFailed(
+        m: PluginManifest,
+        st: PluginSetting,
+        pref: androidx.preference.Preference?,
+        reason: String,
+        current: String,
+    ) {
+        val ctx = fragment.requireContext()
+        android.app.AlertDialog.Builder(ctx)
+            .setTitle(st.label)
+            .setMessage(fragment.getString(
+                org.fcitx.fcitx5.android.R.string.plugin_setting_dynamic_failed, reason
+            ))
+            .setPositiveButton(
+                org.fcitx.fcitx5.android.R.string.plugin_setting_dynamic_retry
+            ) { _, _ -> showDynamicSetting(m, st, pref) }
+            .setNeutralButton(
+                org.fcitx.fcitx5.android.R.string.plugin_setting_dynamic_manual
+            ) { _, _ -> showTextSetting(m, st, pref) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
 
     /** 文本设置：弹窗输入 */
     private fun showTextSetting(

@@ -1220,6 +1220,21 @@ class PluginPanelWindow(
             org.json.JSONObject(jsonParams).optString("op", "")
         }.getOrDefault("")
         val file = java.io.File(java.io.File(context.filesDir, "plugins/$pluginId"), "store.json")
+        // 同一笔写回里顺带更新设置项。
+        // 【为什么需要】像「待办清单」这种内容，既要被面板读写（store.json），
+        // 又要能在设置页逐条编辑（settings）。分成两笔写就会出现「面板改完、
+        // 设置页还是旧的」。插件一次点击只能发一条 commit，所以让这条 commit
+        // 顺带带上设置补丁，两类数据在同一个动作里落盘。
+        runCatching {
+            val arr = org.json.JSONObject(jsonParams).optJSONArray("alsoSet") ?: return@runCatching
+            val allowed = PluginHost.settingKeysOf(pluginId)
+            for (i in 0 until arr.length()) {
+                val it = arr.optJSONObject(i) ?: continue
+                val k = it.optString("key", "")
+                if (k.isEmpty() || k !in allowed) continue
+                PluginHost.setSetting(pluginId, k, it.optString("value", ""))
+            }
+        }
         when (op) {
             "clear" -> {
                 runCatching { file.delete() }

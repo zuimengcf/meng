@@ -347,6 +347,8 @@ object NetForwarder {
                         .put("id", req.id)
                         .put("status", 0)
                         .put("error", "cancelled")
+                        .put("code", "cancelled")
+                        .put("hint", hintOf("cancelled"))
                         .put("retryable", false)
                 )
                 continue
@@ -369,20 +371,14 @@ object NetForwarder {
         val started = System.nanoTime()
         // 三层开关检查（全局 → 插件）
         if (!globalEnabled(ctx)) {
-            record(pluginId, req, target, -1, 0, 0, started, "net disabled globally")
-            result.put("status", 0).put("error", "net disabled globally")
-            return result
+            return denied(result, pluginId, req, target, started, "net disabled globally", "net_disabled_global")
         }
         if (!pluginEnabled(ctx, pluginId)) {
-            record(pluginId, req, target, -1, 0, 0, started, "net disabled for plugin")
-            result.put("status", 0).put("error", "net disabled for plugin")
-            return result
+            return denied(result, pluginId, req, target, started, "net disabled for plugin", "net_disabled_plugin")
         }
         // 滑动窗口限额
         if (!quotaAllow(pluginId)) {
-            record(pluginId, req, target, -1, 0, 0, started, "quota exceeded")
-            result.put("status", 0).put("error", "quota exceeded")
-            return result
+            return denied(result, pluginId, req, target, started, "quota exceeded", "quota")
         }
         val reqBytes = req.body?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L
         // 【重定向手动跟随】图床/短链 302 是常态，不跟随会让用户看到空面板。
@@ -446,8 +442,18 @@ object NetForwarder {
                 continue
             }
             // 终态失败（读取超时 / 已被中断 / 重试用尽）
-            record(pluginId, req, target, 0, reqBytes, 0, started, outcome.error)
-            result.put("status", 0).put("error", (outcome.error ?: "unknown").take(200))
+            //
+            // 【为什么这里要归因】只回 status=0 + 原始异常文本时，界面只能把它显示成
+            // 「HTTP 0」——一个根本不存在的状态码。用户看到它既判断不出是权限、没网络、
+            // 还是对端拒绝，只能靠猜。实测最常见的一例：宿主没拿到 INTERNET 权限，
+            // 异常是 SecurityException，面板显示「HTTP 0」，用户以为是接口坏了。
+            // 所以这里统一给出 code（稳定标识，插件可据它决定措辞）+ hint（一句能照着做的话）。
+            val fail = classify(ctx, outcome.failure, outcome.error)
+            record(pluginId, req, target, 0, reqBytes, 0, started, fail.code + ": " + (outcome.error ?: ""))
+            result.put("status", 0)
+                .put("error", (outcome.error ?: "unknown").take(200))
+                .put("code", fail.code)
+                .put("hint", fail.hint)
             // 把「是否值得让用户重试」明确回传：插件据此决定提示语，
             // 而不是把所有失败都显示成同一个「网络错误」。
             // retryable=true 表示这不是致命错误，换个网络环境或稍后再试大概率能成。
@@ -458,6 +464,113 @@ object NetForwarder {
             return result
         }
     }
+
+    /**
+     * 三层开关拒绝（全局 / 插件 / 限额）的统一出口。
+     *
+     * 这三种拒绝原来都写成 status=0 + 一句英文内部标识（"net disabled for plugin"），
+     * 插件若只按状态码渲染，用户就看到「HTTP 0」。现在一并给出 code 与中文 hint，
+     * 面板可以直接显示「这个插件还没允许联网」，而不是让用户去猜。
+     */
+    private fun denied(
+        result: JSONObject,
+        pluginId: String,
+        req: NetRequest,
+        target: String,
+        started: Long,
+        error: String,
+        code: String,
+    ): JSONObject {
+        record(pluginId, req, target, -1, 0, 0, started, error)
+        result.put("status", 0).put("error", error).put("code", code)
+            .put("hint", hintOf(code))
+            .put("retryable", false)
+        return result
+    }
+
+    /** 失败归因码 → 给用户看的一句话（可直接上屏，不含技术术语） */
+    fun hintOf(code: String): String = when (code) {
+        "net_disabled_global" ->
+            "联网总开关是关的。到「设置 → 输入法插件 → 联网总开关」打开后重试。"
+        "net_disabled_plugin" ->
+            "这个插件还没被允许联网。到「插件详情页 → 允许联网」打开后重试。"
+        "quota" ->
+            "触发了单插件限额（每分钟请求数或流量）。等一分钟再试，或降低刷新频率。"
+        "no_permission" ->
+            "输入法没有联网权限，请求还没发出去。到「系统设置 → 应用 → 输入法 → 权限」" +
+                "把网络/联网权限打开，然后重开一次面板。"
+        "no_network" ->
+            "手机当前没有可用网络（Wi-Fi 与移动数据都没连上）。连上网后重试。"
+        "airplane" ->
+            "手机在飞行模式或没有信号。关掉飞行模式或换个位置再试。"
+        "dns" ->
+            "域名解析失败：网络可能被劫持或 DNS 不可用。先试浏览器能不能打开同一网站，" +
+                "能打开就是本机的 DNS 问题，换网络或改用系统 DNS 再试。"
+        "connect_timeout" ->
+            "连接阶段超时（握手没完成，请求没送到对端）。稍后再试；反复出现请检查" +
+                "是否有代理、加速器或防火墙在拦这个地址。"
+        "read_timeout" ->
+            "请求已送达，但对端迟迟不返回。这类超时不会自动重试（重发等于让它重复计费），" +
+                "可在插件设置里调大超时，或换个响应更快的服务。"
+        "refused" ->
+            "对端拒绝连接。接口地址或端口可能不对，或服务没在该地址上监听。"
+        "no_route" ->
+            "到该地址没有路由（网络不可达）。检查当前网络是否限制了该目标。"
+        "tls" ->
+            "HTTPS 握手失败（证书问题）。检查地址的 http/https 是否写对，" +
+                "或网络中间有设备在拦截加密流量。"
+        "stream_cut" ->
+            "连接被对端提前掐断。通常是瞬时的，再点一次大概率就能成。"
+        "cancelled" ->
+            "请求被取消了（面板被新的操作接管，或你连点了几下）。重新发起一次即可。"
+        else ->
+            "网络请求失败。若刚装好这个插件，先确认「允许联网」已开启；" +
+                "若已开启，检查接口地址、密钥以及当前网络是否可用。"
+    }
+
+    /**
+     * 把一次失败归到具体原因。
+     *
+     * 顺序有意义：先看安全异常（权限根本没给，后面所有判断都无意义），
+     * 再看本机网络状态（无网络时 DNS/超时都是它的下游症状，
+     * 只报「域名解析失败」会让用户去改 DNS，白折腾）。
+     */
+    private fun classify(ctx: Context, kind: Attempt.FailureKind, raw: String?): Failure {
+        val msg = (raw ?: "").lowercase()
+        val code = when (kind) {
+            Attempt.FailureKind.PERMISSION -> "no_permission"
+            Attempt.FailureKind.TIMEOUT_CONNECT -> "connect_timeout"
+            Attempt.FailureKind.TIMEOUT_READ -> "read_timeout"
+            Attempt.FailureKind.DNS -> if (hasNetwork(ctx)) "dns" else "no_network"
+            Attempt.FailureKind.REFUSED -> "refused"
+            Attempt.FailureKind.NO_ROUTE -> "no_route"
+            Attempt.FailureKind.TLS -> "tls"
+            Attempt.FailureKind.STREAM_CUT -> "stream_cut"
+            Attempt.FailureKind.CANCELLED -> "cancelled"
+            Attempt.FailureKind.OTHER -> when {
+                // 兜底也从文案里捞一次：有些 ROM 把权限问题包成 IOException 抛上来
+                msg.contains("permission denied") || msg.contains("internet permission") ->
+                    "no_permission"
+                msg.contains("network is unreachable") || msg.contains("enetunreach") ||
+                    msg.contains("network unreachable") ->
+                    if (hasNetwork(ctx)) "no_route" else "no_network"
+                msg.contains("airplane") -> "airplane"
+                else -> "unknown"
+            }
+        }
+        return Failure(code, hintOf(code))
+    }
+
+    private data class Failure(val code: String, val hint: String)
+
+    /** 本机当前是否有可用网络（无 CONNECTIVITY 权限时按「有」处理，不误判） */
+    private fun hasNetwork(ctx: Context): Boolean = runCatching {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val cap = cm.getNetworkCapabilities(net) ?: return false
+        cap.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(true)
 
     /** 单次发送的结果。status>0 表示拿到 HTTP 状态码；status=0 表示网络层失败。 */
     private class Attempt(
@@ -471,7 +584,40 @@ object NetForwarder {
         val retryable: Boolean = false,
         /** 3xx 时对端的 Location 头（原样，可能是相对路径），无则为 null。 */
         val location: String? = null,
-    )
+        /** 失败归类。**必须在这里定，不能在渲染层靠字符串猜**：
+         *  catch 里还拿得到异常对象（类型、cause 链），出去就只剩一句 message 了。 */
+        val failure: FailureKind = FailureKind.OTHER,
+    ) {
+        /**
+         * 网络层失败的类别。
+         *
+         * 这份枚举是「用户能看懂的错误」的骨架：每一类对应的处置动作都不同
+         * （给权限 / 连网 / 换DNS / 等一会 / 改地址），所以必须在最接近异常的地方分类，
+         * 而不是让每个插件各自去正则匹配 message。
+         */
+        enum class FailureKind {
+            /** 宿主缺失 INTERNET 权限：SecurityException / EACCES */
+            PERMISSION,
+            /** 连接阶段超时（握手未完成，请求没送达） */
+            TIMEOUT_CONNECT,
+            /** 读取阶段超时（请求已送达，对端没及时回） */
+            TIMEOUT_READ,
+            /** 域名解析失败 */
+            DNS,
+            /** 对端拒绝连接 */
+            REFUSED,
+            /** 无路由/网络不可达 */
+            NO_ROUTE,
+            /** TLS/证书握手失败 */
+            TLS,
+            /** 对端提前关流（连接重置、broken pipe、premature EOF） */
+            STREAM_CUT,
+            /** 被取消（面板被新动作接管） */
+            CANCELLED,
+            /** 其余 */
+            OTHER,
+        }
+    }
 
     /** 真正发一次请求。任何路径都保证连接被释放（finally）。
      *
@@ -551,7 +697,11 @@ object NetForwarder {
             // 但我们仍可以不再读取响应体——省下流量与解析时间，
             // 更重要的是让出连接给下一次点按。
             if (cancelled?.invoke() == true) {
-                return Attempt(error = "cancelled", retryable = false)
+                return Attempt(
+                    error = "cancelled",
+                    retryable = false,
+                    failure = Attempt.FailureKind.CANCELLED,
+                )
             }
             val stream = if (status in 200..399) conn.inputStream else conn.errorStream
             // 二进制图片响应（Content-Type: image/*）：直接 base64 成 data URI 回喂。
@@ -606,6 +756,7 @@ object NetForwarder {
             Attempt(
                 error = msg,
                 retryable = retryable,
+                failure = failureKindOf(e, isTimeout, isConnectFail, isStreamCut),
             )
         } finally {
             // 成功、失败、被中断——任何路径都必须释放。
@@ -613,6 +764,61 @@ object NetForwarder {
             // 也不会漏关（漏关就是前面那个「连接池被占满」的故障）。
             runCatching { conn?.disconnect() }
         }
+    }
+
+    /**
+     * 异常 → 失败类别。
+     *
+     * 【为什么在 catch 里做，而不是渲染层做】只有这里是「异常对象的最后一站」：
+     * 出了这个函数就只剩一句 message 字符串，cause 链、异常类型全丢了。
+     * 而权限缺失恰好最需要看类型——它抛的是 SecurityException（或包在
+     * RuntimeException 里的 EACCES），message 可能是
+     * "NetworkOnMainThread"、"Permission denied" 甚至完全无关的文案，
+     * 只凭字符串判断会漏，最终又退化成「HTTP 0」。
+     *
+     * 判定顺序：权限 → 取消 → 证书 → DNS → 拒连 → 无路由 → 超时（分连接/读取）→ 关流。
+     * 权限放第一位，是因为它一旦成立，后面所有判断都无意义。
+     */
+    private fun failureKindOf(
+        e: Exception,
+        isTimeout: Boolean,
+        isConnectFail: Boolean,
+        isStreamCut: Boolean,
+    ): Attempt.FailureKind {
+        // 顺着 cause 链找 SecurityException / 权限字样（最多 5 层，防环）
+        var cur: Throwable? = e
+        var depth = 0
+        while (cur != null && depth < 5) {
+            if (cur is SecurityException) return Attempt.FailureKind.PERMISSION
+            val m = (cur.message ?: "").lowercase()
+            if (m.contains("permission denied") || m.contains("eacces") ||
+                m.contains("internet permission") || m.contains("connect failed: eperm")
+            ) return Attempt.FailureKind.PERMISSION
+            cur = cur.cause
+            depth++
+        }
+        if (e is javax.net.ssl.SSLException ||
+            e is java.security.cert.CertificateException ||
+            e.cause is javax.net.ssl.SSLException
+        ) return Attempt.FailureKind.TLS
+        if (e is java.net.UnknownHostException) return Attempt.FailureKind.DNS
+        if (e is java.net.ConnectException) return Attempt.FailureKind.REFUSED
+        if (e is java.net.NoRouteToHostException) return Attempt.FailureKind.NO_ROUTE
+        if (isTimeout) {
+            // 握手阶段 vs 读取阶段：两者的处置完全相反（前者重试有意义，
+            // 后者重发等于让对端重复计费），不能合并成「超时」一句。
+            return if (e.message?.contains("connect", true) == true) {
+                Attempt.FailureKind.TIMEOUT_CONNECT
+            } else {
+                Attempt.FailureKind.TIMEOUT_READ
+            }
+        }
+        if (isStreamCut) return Attempt.FailureKind.STREAM_CUT
+        val m = (e.message ?: "").lowercase()
+        if (m.contains("network is unreachable") || m.contains("enetunreach")) {
+            return Attempt.FailureKind.NO_ROUTE
+        }
+        return Attempt.FailureKind.OTHER
     }
 
     /** 从 URL 提取 host+path+query（截断 200 字符）作为追踪目标——元数据，不碰内容 */

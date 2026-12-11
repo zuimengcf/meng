@@ -809,7 +809,19 @@ var ctx = effCtx.toString()
                 val id = r.optString("id", "?")
                 val st = r.optInt("status", -999)
                 val err = r.optString("error", "")
-                if (st == -999) null else "· $id → " + if (st == 0) "网络失败 " + err else "HTTP $st"
+                val hint = r.optString("hint", "")
+                if (st == -999) null
+                else "· $id → " + if (st == 0) {
+                    // 【不再显示「HTTP 0」】0 不是状态码，是「网络层失败」的内部标记。
+                    // 直接写出来对用户毫无信息量：他看到的只是一个根本不该存在的码，
+                    // 无法判断是没给联网权限、没连网、还是对端在拒绝。
+                    // 宿主现在会带 hint（一句能照着做的话），优先用它；
+                    // 老版本宿主没有该字段时退回原始错误串，至少不是假的 HTTP 码。
+                    val why = hint.ifBlank { err }.ifBlank { "网络层失败" }
+                    "✕ " + why.take(120)
+                } else {
+                    "HTTP $st"
+                }
             }
         }.getOrDefault(emptyList()) } ?: emptyList()
         if (digest.isNotEmpty()) {
