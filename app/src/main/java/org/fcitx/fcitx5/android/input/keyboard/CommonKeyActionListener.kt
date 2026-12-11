@@ -112,32 +112,55 @@ class CommonKeyActionListener :
      *  - FcitxKeyAction：字母键走这条路（act 就是字符），取 act
      *  - CommitAction：符号键/候选上屏，text 是单字符时才算「敲键」
      *  - SymAction：数字键盘的符号键，sym 是字符码（可打印 ASCII 范围内才取）
-     *  - 其余（退格/回车/切输入法/滑动选区）：不发声。它们不是「音符键」，
-     *    响了反而错——音乐键盘只在真的敲字母数字时发声。
+     *  - 无字符的功能键（退格/回车/Tab/方向键，sym 在 0x7E 之上）：走随机音效。
+     *    它们查不到固定表，但「敲错了按退格」也该有反馈——用户要的是
+     *    「除了 26 个字母键，其余点击都出声」。
+     *  - 其余（切输入法/滑动选区/大写锁定）：不发声。它们不是敲键动作。
      *
      * 【成本】一次 when 分支 + 一次 HashMap 查表；没有插件时 soundOf 立即返回 null。
      */
     private fun playKeySound(action: KeyAction) {
-        val ch = when (action) {
-            is FcitxKeyAction -> action.act
-            is CommitAction -> action.text
-            is SymAction -> {
-                val s = action.sym.sym
-                // 只认可打印 ASCII：功能键（退格 0xFF08 等）转出来会是怪字符
-                if (s in 0x20..0x7E) s.toChar().toString() else null
-            }
-            else -> null
-        } ?: return
-        if (ch.length != 1) return
-        // 带 Ctrl/Alt 的组合键不是演奏动作（复制粘贴之类），不发声
+        // 带 Ctrl/Alt 的组合键不是演奏动作（复制粘贴之类），任何分支都不发声。
+        // 先判掉，免得下面每个分支各写一遍。
         val states = when (action) {
             is FcitxKeyAction -> action.states
             is SymAction -> action.states
             else -> null
         }
         if (states != null && (states.ctrl || states.alt || states.meta)) return
-        org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.playFor(ch, context)
+        val ch = when (action) {
+            is FcitxKeyAction -> action.act
+            is CommitAction -> action.text
+            is SymAction -> {
+                val s = action.sym.sym
+                // 可打印 ASCII 才当字符查表；功能键（退格 0xFF08 等）走下面的随机分支
+                if (s in 0x20..0x7E) s.toChar().toString() else null
+            }
+            else -> null
+        }
+        if (ch != null && ch.length == 1) {
+            org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.playFor(ch, context)
+            return
+        }
+        // 无字符的按键：只有 SymAction 会走到这里（BackSpace/Return/Tab/方向键…）。
+        // Shift 之类的修饰键若也发 SymAction，它们落在 0xFFE1 以上，一并按功能键处理——
+        // 但那类键在大多数布局里只改 states、不发 action，实际不会响。
+        if (action is SymAction && isPlainFunctionKey(action.sym.sym)) {
+            org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.playRandom(context)
+        }
     }
+
+    /**
+     * 是否是「会响的功能键」。
+     *
+     * 【为什么不用白名单】白名单得逐条列出 BackSpace/Return/Tab/方向键/Delete/Home/End…
+     * 漏一个就静音，而且以后布局里新增键位还得回来补。这里改用区间判定：
+     *  - 0x7F 以上：功能键区（含 0xFF08 退格、0xFF0D 回车、0xFF51–0xFF54 方向键）
+     *  - 排除 0xFFE1–0xFFEE：Shift/Ctrl/Alt/Meta/Super 等修饰键，
+     *    它们是「按住」语义，连按反复响只会吵。
+     */
+    private fun isPlainFunctionKey(sym: Int): Boolean =
+        sym > 0x7E && (sym < 0xFFE1 || sym > 0xFFEE)
 
     // there should be a new fcitx API for this
     private suspend fun FcitxAPI.commitAndReset() {

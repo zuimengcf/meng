@@ -59,8 +59,8 @@ object OfficialFingerprints {
         "juxueli:1001000" to "fc1db756593397b0dabeb1065ade081ebb1e93b3c362575722ac567d0d8ceada",
         // link-tools v1.8（图标 insert_link）
         "link-tools:1008000" to "c4f5ceabdcb744da2c5dbd71a14ae505450e3d9e240770bec3f2f25fbc2f14a6",
-        // music-keyboard v2.2（图标 piano）
-        "music-keyboard:2002000" to "a09412ddd715bbd6da4d2778557ff4ddd188172b470af8b2d3a95e710fff52b5",
+        // music-keyboard v2.3（图标 piano）
+        "music-keyboard:2003000" to "ad289f5f075b32de24bc868b954600d36f768d8c64a97ad65d4496266cce1344",
         // repeater v1.3（图标 repeat）
         "repeater:1003000" to "81740041fb4288b537b617f8381cbbeeba516fd76128b4b0de28323f303fb7ad",
         // smart-dict v1.3（图标 library_books）
@@ -69,8 +69,8 @@ object OfficialFingerprints {
         "smart-phrases:1015000" to "98308c3ac60e137c510cdccd1fb026f2d0cb7d3e946e4873b0a3d3f09b3b44f8",
         // stickers-tieba v1.6（图标 add_reaction）
         "stickers-tieba:1006000" to "821d6eb480bceb95da090a6a771166fe7c012b7d0f243bc6054f46fd83a987d1",
-        // text-to-file v1.9（图标 description）
-        "text-to-file:1009000" to "0027ebaebcc21c8acb7c2696a0d845196d0920bfb4bcfb551aa0818859844d5b",
+        // text-to-file v1.10（图标 description）
+        "text-to-file:1010000" to "2dbb7ab94b2bad950a8f9c3a9edd088142ebedb4e1237c4f792ed8aa5233ae26",
         // text-tools v1.3（图标 text_format）
         "text-tools:1003000" to "cafb602c4671e4efe7741b4c78c7e41f335c2293652cdb2b3a8d09ccc4f46270",
         // todo v1.2（图标 checklist）

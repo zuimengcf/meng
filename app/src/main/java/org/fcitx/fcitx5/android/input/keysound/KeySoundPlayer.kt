@@ -35,13 +35,32 @@ object KeySoundPlayer {
 
     /** SoundPool 与它已加载的 sampleId 表；null = 还没加载 */
     private var pool: SoundPool? = null
-
     /** 文件名 → sampleId */
     private val sampleIds = HashMap<String, Int>()
-
+    /**
+     * 正在响的流 id（play 的返回值）。
+     *
+     * 【为什么需要记账】SoundPool 没有「停掉所有流」的 API，stop() 必须给 streamId。
+     * 「不延音」模式下要在新音之前掐掉旧音，只能靠这里记下的 id 逐个停。
+     * 容量到 [MAX_STREAMS] 就把最老的挤出去——那条流早已响完，留着只是占位。
+     */
+    private val activeStreams = ArrayList<Int>()
+    /**
+     * 已经真正加载完成（onLoadComplete 回调过）的 sampleId 集合。
+     *
+     * 【为什么需要这一层】SoundPool.load() 返回的 id 是**立即**拿到的，但解码是异步的：
+     * 在 onLoadComplete 之前调用 play(id) 会静默失败（返回 0，不报错）。
+     * 旧实现只看「sampleIds 是否非空」就允许播放，于是键盘刚弹起那几下手按了没声音，
+     * 用户会认为「这插件根本不响」。现在只让真正就绪的采样参与播放。
+     */
+    private val readyIds = java.util.Collections.synchronizedSet(HashSet<Int>())
     /** 当前已加载的是哪个插件、哪批文件（换插件/换音色要重载） */
     private var loadedPluginId: String? = null
     private var loadedSignature: String? = null
+    /** 诊断：记录最近一次加载结果，便于排查「为什么没声音」（可由设置页/日志查看） */
+    @Volatile
+    var lastLoadReport: String = ""
+        private set
 
     /** 加载中：避免键盘弹起与按键同时触发两次 load */
     @Volatile
@@ -69,24 +88,41 @@ object KeySoundPlayer {
                 .setMaxStreams(MAX_STREAMS)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        // USAGE_MEDIA 而非 ASSISTANCE_SONIFICATION：
+                        // SONIFICATION 走「辅助提示音」通道，音量跟系统提示音走，
+                        // 很多机型在静音/低提示音量下会被压到听不见，也会被
+                        // 「触摸音效」开关一起关掉。音乐键盘是用户在弹奏，
+                        // 属于媒体内容，走 MEDIA 通道才能按媒体音量出声。
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
                 .build()
+            // 加载完成回调：只有回调过的 sampleId 才是真正可播的
+            p.setOnLoadCompleteListener { _, sampleId, status ->
+                if (status == 0) readyIds.add(sampleId)
+            }
             val dir = pluginDir(context, pluginId)
+            var found = 0
+            var loaded = 0
             for (name in files) {
                 val f = File(dir, name)
                 if (!f.isFile) continue
+                found++
                 // load 的第三个参数是优先级，1 = 普通
                 val id = runCatching { p.load(f.absolutePath, 1) }.getOrDefault(0)
-                if (id != 0) sampleIds[name] = id
+                if (id != 0) {
+                    sampleIds[name] = id
+                    loaded++
+                }
             }
             pool = p
             loadedPluginId = pluginId
             loadedSignature = signature
+            lastLoadReport = "files=${files.size} found=$found loaded=$loaded dir=$dir"
         } catch (e: Throwable) {
             Timber.w(e, "key-sound: load failed")
+            lastLoadReport = "load failed: ${e.message}"
             release()
         } finally {
             loading = false
@@ -96,14 +132,35 @@ object KeySoundPlayer {
     /**
      * 播一次。按键路径调用，**不阻塞**（SoundPool.play 是即时投递）。
      *
-     * sampleId 还没加载完（load 异步返回 0 之前）时静默跳过——
-     * 表现为「键盘刚弹起的那一下不响」，比卡顿好得多。
+     * 只播 [readyIds] 里的采样：load() 返回的 id 在 onLoadComplete 之前不可播，
+     * 强行 play 会静默失败。加载期间按键静音，但不卡顿。
      */
-    fun play(sound: KeySoundConfig.Sound) {
+    fun play(sound: KeySoundConfig.Sound, sustain: Boolean = true) {
         val p = pool ?: return
         val id = sampleIds[sound.file] ?: return
+        // 未就绪：静默跳过（加载只在预热时发生，几百毫秒后自然恢复）
+        if (!readyIds.contains(id)) return
         runCatching {
-            p.play(id, sound.volume, sound.volume, 1, 0, sound.rate)
+            // 【不延音：先把正在响的流停掉】SoundPool 没有「停全部」的 API——
+            // stop() 要 streamId，play() 才返回它。所以这里自己记账：
+            // 每次 play 把返回的 streamId 收进来，下一击之前逐个 stop。
+            //
+            // 【为什么不用 autoPause()】那是全局暂停，且必须配对 autoResume()，
+            // 期间任何其它流（别的应用也不是，但本类自己的加载回调）都会被牵连；
+            // 更糟的是忘了 resume 就永久静音。stop(streamId) 是精确的。
+            //
+            // 【为什么不把 MAX_STREAMS 设成 1】SoundPool 流满时按优先级抢占，
+            // 抢谁、丢谁不可控；显式 stop 才是确定的「一次只响一个音」。
+            if (!sustain) {
+                for (sid in activeStreams) runCatching { p.stop(sid) }
+                activeStreams.clear()
+            }
+            val streamId = p.play(id, sound.volume, sound.volume, 1, 0, sound.rate)
+            if (streamId != 0) {
+                // 记账但不无限增长：超过容量就丢掉最老的记录（它早已响完）
+                if (activeStreams.size >= MAX_STREAMS) activeStreams.removeAt(0)
+                activeStreams.add(streamId)
+            }
         }.onFailure { Timber.w(it, "key-sound: play failed") }
     }
 
@@ -112,6 +169,8 @@ object KeySoundPlayer {
         runCatching { pool?.release() }
         pool = null
         sampleIds.clear()
+        activeStreams.clear()
+        readyIds.clear()
         loadedPluginId = null
         loadedSignature = null
     }
@@ -128,6 +187,9 @@ object KeySoundPlayer {
      *
      * 与 [KeySoundConfig.soundOf] 的区别：这里不返回播放参数，只回答「响不响」，
      * 让调用方可以在拿不到参数时立刻返回，避免多余的对象分配。
+     *
+     * 【为什么看 readyIds 而不是 sampleIds】load() 返回 id 只是「已排队」，
+     * 解码完成前 play 无效。用 readyIds 判定才不会「看起来该响却不出声」。
      */
-    fun enabled(): Boolean = pool != null && sampleIds.isNotEmpty()
+    fun enabled(): Boolean = pool != null && readyIds.isNotEmpty()
 }

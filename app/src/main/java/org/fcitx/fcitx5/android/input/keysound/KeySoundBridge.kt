@@ -31,10 +31,38 @@ object KeySoundBridge {
     fun playFor(key: String, context: Context?): Boolean {
         if (key.length != 1) return false
         val sound = KeySoundConfig.soundOf(key) ?: return false
-        // 采样还没加载完（刚换音色 / 键盘刚弹起）：静默跳过，不卡输入。
-        // 加载由 preload 阶段推进，这里不临时触发，避免按键路径上做 IO。
-        if (!KeySoundPlayer.enabled()) return false
-        KeySoundPlayer.play(sound)
+        // 采样还没就绪（刚换音色 / 键盘刚弹起那一瞬）：这里补一次加载再重试。
+        //
+        // 【为什么按键路径也要能触发加载】旧版依赖「键盘弹起时预热一次」，
+        // 一旦预热那次因为插件刚装好/刚启用而拿到空映射，缓存就被定成空表，
+        // 之后无论敲多少键都不会再尝试——用户看到的就是「彻底没声音」。
+        // 这里在「有映射但没就绪」时补一次加载：加载本身是 SoundPool 内部异步，
+        // 主线程只做几次 load 调用，不读磁盘内容，不会卡输入。
+        if (!KeySoundPlayer.enabled()) {
+            KeySoundConfig.ensureSamplesLoaded()
+            if (!KeySoundPlayer.enabled()) return false
+        }
+        KeySoundPlayer.play(sound, KeySoundConfig.sustain())
+        return true
+    }
+
+    /**
+     * 为「没有字符的键」发声：退格、回车、Tab、方向键…
+     *
+     * 【为什么单独一条路】它们不是文本，无从查表——但也正因如此，
+     * [KeySoundConfig.soundOf] 永远查不到，只能直接问随机池。
+     * 用户要的是「除了 26 个字母键，其余点击都出声」，退格回车显然在这范围内：
+     * 敲错了按退格，指尖该有声音反馈。
+     *
+     * @return true = 有发声
+     */
+    fun playRandom(context: Context?): Boolean {
+        val sound = KeySoundConfig.randomSound() ?: return false
+        if (!KeySoundPlayer.enabled()) {
+            KeySoundConfig.ensureSamplesLoaded()
+            if (!KeySoundPlayer.enabled()) return false
+        }
+        KeySoundPlayer.play(sound, KeySoundConfig.sustain())
         return true
     }
 
