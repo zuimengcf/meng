@@ -165,6 +165,16 @@
             android:taskAffinity=".ui.main.ClipboardSearchActivity"
             android:theme="@style/Theme.DialogTheme"
             android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
+        <!-- TODO 插件精确表单窗口：独立 Activity，可正常弹出输入法输入 -->
+        <activity
+            android:name=".ui.main.TodoFormActivity"
+            android:autoRemoveFromRecents="true"
+            android:excludeFromRecents="true"
+            android:label="待办表单"
+            android:launchMode="singleInstance"
+            android:taskAffinity=".ui.main.TodoFormActivity"
+            android:theme="@style/Theme.DialogTheme"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
 
         <activity
             android:name=".ui.main.ClipboardManageActivity"

@@ -68,6 +68,37 @@ interface KeyCommitHook {
     suspend fun pairRules(): String?
 }
 
+/**
+ * 按键发声：插件提供「按键 → 音频」映射表，宿主按表在每次敲键时播放。
+ *
+ * 【为什么也归还数据而不是逐键回调】
+ * 与 [KeyCommitHook] 同因：按键路径对延迟极敏感，跨沙箱调一次脚本是毫秒级开销，
+ * 敲字会明显发涩。映射表本身是静态数据（换音色/音量才变），
+ * 所以由插件产出表、宿主缓存，按键时只做一次内存查表 + 本地音频播放。
+ *
+ * 【为什么宿主不认识音符】
+ * 「哪个字母对应哪个音」是插件的业务知识（可以是钢琴、可以是鼓、可以念数字），
+ * 宿主只负责「这个键要播这个文件、这个速率、这个音量」。
+ * 因此表里的键是**用户按下的字符**，值是要播的**包内文件名**。
+ */
+interface KeySoundHook {
+    /**
+     * 产出「按键 → 音频」映射（JSON 对象），宿主缓存后按键时查表。
+     *
+     * 形状（全部字段可选，未知字段忽略）：
+     * ```
+     * {"map":{"q":{"file":"piano_C3.mp3","rate":1.0,"volume":0.7},"w":{...}}}
+     * ```
+     *  - 键：单个字符（字母大小写由宿主统一按小写查，插件按小写给即可）
+     *  - file：插件自己目录下的音频文件名（不允许带路径分隔符）
+     *  - rate：播放速率 0.5~2.0（≠1 会同时改变音高，半音/八度靠它实现）
+     *  - volume：0~1
+     *
+     * @return 映射表 JSON；null/空对象表示不发声（宿主不播任何东西）。
+     */
+    suspend fun keySounds(): String?
+}
+
 /** Hook 枚举：minApiVersion 表示承载该 hook 需要的最低插件 API 版本 */
 enum class PluginHook(val minApiVersion: Int) {
     PasteTransform(1),
@@ -76,4 +107,6 @@ enum class PluginHook(val minApiVersion: Int) {
     CommitObserve(2),
     /** 上屏前询问（成对输入等）：apiVersion 3 起提供，老宿主不认识则插件自然不被询问 */
     KeyCommit(3),
+    /** 按键发声（音乐键盘等）：apiVersion 4 起提供 */
+    KeySound(4),
 }

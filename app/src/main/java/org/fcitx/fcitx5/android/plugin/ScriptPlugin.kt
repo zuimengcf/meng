@@ -52,7 +52,7 @@ class ScriptPlugin private constructor(
     private var dictFiles: List<File>,
     /** 词典所在目录（插件自己的目录）；运行时重扫文件用 */
     private val dictDir: File?,
-) : Plugin, PasteTransformHook, KeyCommitHook {
+) : Plugin, PasteTransformHook, KeyCommitHook, KeySoundHook {
 
     /** 懒创建且复用的 QuickJS 引擎：数据随 load 一次常驻 */
     @Volatile
@@ -263,6 +263,40 @@ class ScriptPlugin private constructor(
             null
         } catch (e: Throwable) {
             Timber.w(e, "ScriptPlugin ${manifest.id} pairRules host error")
+            null
+        }
+    }
+
+    /**
+     * 按键发声：向脚本要「按键 → 音频」映射表。
+     *
+     * 脚本约定：定义 `function keySounds(ctx)`，返回对象或 JSON 字符串。
+     * 形状 `{"map":{"q":{"file":"piano_C3.mp3","rate":1.0,"volume":0.7}}}`。
+     *
+     * 与 [pairRules] 一样刻意让脚本返回**静态表**而不是逐键回调：
+     * 按键路径付不起跨沙箱开销，表只在设置变更时重算（宿主侧缓存）。
+     *
+     * 返回 null 表示不发声：没声明 KeySound、脚本没实现 keySounds、或执行出错。
+     * 异常一律吞掉——发声是附加效果，绝不能因为它让打字卡住或崩掉。
+     */
+    override suspend fun keySounds(): String? {
+        if (PluginHook.KeySound !in manifest.hooks) return null
+        return try {
+            val qjs = engine()
+            val ctx = runCatching {
+                val o = JSONObject()
+                injectSettings(o)
+                o.toString()
+            }.getOrDefault("{}")
+            val out = synchronized(qjs) {
+                qjs.call("keySounds", "", ctx, SCRIPT_CALL_TIMEOUT_MS)
+            }
+            out.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+        } catch (e: QjsException) {
+            Timber.w("ScriptPlugin ${manifest.id} keySounds failed: ${e.kind}, ${e.message}")
+            null
+        } catch (e: Throwable) {
+            Timber.w(e, "ScriptPlugin ${manifest.id} keySounds host error")
             null
         }
     }
@@ -527,7 +561,14 @@ class ScriptPlugin private constructor(
                     effCtx.put("images", arr)
                 }
             }
-            var ctx = effCtx.toString()
+            // 当前前台应用包名（ctx.pkg）：onBindInput → pkgNameCache.forUid 的快照。
+            // 「在哪个 App 里打开面板就绑哪个 App」类自动打卡的数据源，零用户操作。
+            if (!effCtx.has("pkg")) {
+                runCatching {
+                    org.fcitx.fcitx5.android.input.FcitxInputMethodService.currentPkg
+                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { effCtx.put("pkg", it) }
+            }
+var ctx = effCtx.toString()
             var model: String? = null
             // 联网插件（manifest 声明 net）：渲染循环——脚本可返回 {type:"net",requests:[...]}
             // 声明「需要请求」，宿主转发执行后把 netResponses 回喂 ctx 再渲染，
@@ -1261,7 +1302,15 @@ class ScriptPlugin private constructor(
         if (out.length() >= max) return
         val pat = escapeLike(q) + "%"
         val (extra, extraArgs) = srcClause(srcFilter)
-        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra LIMIT ?",
+        // 【排序分两种，按查的是不是分组索引行决定】
+        //   · 普通条目（车牌号段 粤A..粤Z、人物名…）→ ORDER BY word：
+        //     字典序出结果，粤A 粤B 粤C 依次排；早先没有 ORDER BY，
+        //     SQLite 按插入顺序返回 = 万象 tips_show.txt 的原表顺序，看着就是乱的。
+        //   · 分组索引行（q 以 __cat 开头，命中 __cat_京/__cat_粤…）→ ORDER BY seq：
+        //     这里的顺序是**万象源文件里的行政区划顺序**（京津冀晋蒙…），
+        //     按 Unicode 排会把省份打乱成「京冀沪…」，比原顺序更难找。
+        val orderBy = if (q.startsWith("__cat")) "seq" else "word"
+        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra ORDER BY $orderBy LIMIT ?",
             arrayOf(pat) + extraArgs + max.toString()).use { c ->
             while (c.moveToNext() && out.length() < max) {
                 val w = c.getString(0)
@@ -1281,7 +1330,9 @@ class ScriptPlugin private constructor(
         if (out.length() >= max) return
         val pat = "%" + escapeLike(q) + "%"
         val (extra, extraArgs) = srcClause(srcFilter)
-        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra LIMIT ?",
+        // 与前缀匹配同口径：普通条目按字典序（粤A 粤B…），分组索引行按源顺序（行政区划）
+        val orderBy = if (q.startsWith("__cat")) "seq" else "word"
+        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra ORDER BY $orderBy LIMIT ?",
             arrayOf(pat) + extraArgs + max.toString()).use { c ->
             while (c.moveToNext() && out.length() < max) {
                 val w = c.getString(0)

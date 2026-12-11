@@ -36,6 +36,10 @@ object MengPackage {
     // Telegram 动画贴纸（Lottie 矢量动画，gzip 压缩的 JSON）：面板里由 Lottie 解码播放，
     // 点按发送原文件（Telegram/支持 tgs 的对端直接识别为动画贴纸，不转码不丢帧）
     private val STICKER_ENTRY = Regex("^[A-Za-z0-9_-]+\\.tgs$")
+    // 音效资产（音乐键盘插件用）：mp3/wav/ogg/m4a，平铺在包根目录。
+    // 与图片资产同一套命名规则（只允许字母数字下划线短横），不带路径。
+    // 音频走 SOUND 通道由宿主 SoundPool/MediaPlayer 播放，不参与 commit 内容。
+    private val AUDIO_ENTRY = Regex("^[A-Za-z0-9_-]+\\.(mp3|wav|ogg|m4a)$")
     private val SAFE_ID = Regex("^[A-Za-z0-9_-]+$")
 
     // 解压体积上限（防 zip 炸弹：压缩比可虚标 entry.size，实际按声明值累计拦截；
@@ -80,6 +84,12 @@ object MengPackage {
         val dictEntries = mutableListOf<String>()
         // 图片资产（贴纸包插件）：png/jpg/webp/gif，流式拷贝落盘
         val imageEntries = mutableListOf<String>()
+        // 音频资产（音乐键盘等）：{音色}_{音名}.mp3 平铺在包根目录。
+        //
+        // 【为什么必须单独收集】以前只收了 dict / image 两类，音频过了白名单校验
+        // 却**从来没有写进插件目录**——包安装成功、版本号对、面板也在，但
+        // plugin.js 去读 epiano_C4.mp3 时文件不存在，表现就是「提示需要重新导入」。
+        val audioEntries = mutableListOf<String>()
         try {
             ZipFile(file).use { zip ->
                 val e = zip.entries()
@@ -87,9 +97,10 @@ object MengPackage {
                 while (e.hasMoreElements()) {
                     val entry = e.nextElement()
                     val name = entry.name
-                    // 允许 dict_*.txt 分类文件（用户「分类储存」需求）+ 图片资产（贴纸包）+ TGS 动画贴纸 + 既有白名单
+                    // 允许 dict_*.txt 分类文件（用户「分类储存」需求）+ 图片资产（贴纸包）+ TGS 动画贴纸 + 音频资产（音乐键盘）+ 既有白名单
                     val allowed = name in ALLOWED_ENTRIES || DICT_ENTRY.matches(name) ||
-                        IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name)
+                        IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name) ||
+                        AUDIO_ENTRY.matches(name)
                     if (!allowed || name.contains("..") || name.startsWith("/")) {
                         return InstallResult(false, error = "bad entry: $name")
                     }
@@ -105,6 +116,7 @@ object MengPackage {
                     }
                     if (DICT_ENTRY.matches(name)) dictEntries.add(name)
                     if (IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name)) imageEntries.add(name)
+                    if (AUDIO_ENTRY.matches(name)) audioEntries.add(name)
                 }
                 val mEntry = zip.getEntry(ENTRY_MANIFEST)
                     ?: return InstallResult(false, error = "missing manifest.json")
@@ -267,12 +279,25 @@ object MengPackage {
                     }
                 }
             }
-            if (imageEntries.isNotEmpty()) {
+if (imageEntries.isNotEmpty()) {
                 // 贴纸图片资产流式拷贝落盘（渲染器缩略图 / commitImage 直插都从插件目录读）
                 ZipFile(file).use { zip ->
                     for (name in imageEntries) {
                         val imgEntry = zip.getEntry(name) ?: continue
                         zip.getInputStream(imgEntry).use { input ->
+                            File(tmpDir, name).outputStream().use { output ->
+                                copyBounded(input, output)
+                            }
+                        }
+                    }
+                }
+            }
+            if (audioEntries.isNotEmpty()) {
+                // 音频资产流式拷贝落盘（SOUND 通道由宿主按文件名从这里读）
+                ZipFile(file).use { zip ->
+                    for (name in audioEntries) {
+                        val aEntry = zip.getEntry(name) ?: continue
+                        zip.getInputStream(aEntry).use { input ->
                             File(tmpDir, name).outputStream().use { output ->
                                 copyBounded(input, output)
                             }
@@ -301,6 +326,9 @@ object MengPackage {
                     File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
                 }
                 for (name in imageEntries) {
+                    File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
+                }
+                for (name in audioEntries) {
                     File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
                 }
             }

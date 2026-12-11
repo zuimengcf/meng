@@ -100,6 +100,45 @@ class CommonKeyActionListener :
         if (horizontalCandidate.calculatorShowing) horizontalCandidate.hideCalculatorCandidate()
     }
 
+    /**
+     * 按键发声（音乐键盘等）：把这次 KeyAction 换算成「用户实际敲下的字符」去查表。
+     *
+     * 【为什么要在这里换算而不是让插件认 action 类型】
+     * 插件不该知道宿主的 KeyAction 结构（FcitxKeyAction/SymAction/CommitAction 是
+     * 宿主内部语义）。插件只声明「按下字母 q 就播 piano_C3.mp3」这类纯字符映射，
+     * 由宿主负责把各种 action 归一成字符——这样插件换一个输入法宿主也还能用。
+     *
+     * 【哪些 action 该响】
+     *  - FcitxKeyAction：字母键走这条路（act 就是字符），取 act
+     *  - CommitAction：符号键/候选上屏，text 是单字符时才算「敲键」
+     *  - SymAction：数字键盘的符号键，sym 是字符码（可打印 ASCII 范围内才取）
+     *  - 其余（退格/回车/切输入法/滑动选区）：不发声。它们不是「音符键」，
+     *    响了反而错——音乐键盘只在真的敲字母数字时发声。
+     *
+     * 【成本】一次 when 分支 + 一次 HashMap 查表；没有插件时 soundOf 立即返回 null。
+     */
+    private fun playKeySound(action: KeyAction) {
+        val ch = when (action) {
+            is FcitxKeyAction -> action.act
+            is CommitAction -> action.text
+            is SymAction -> {
+                val s = action.sym.sym
+                // 只认可打印 ASCII：功能键（退格 0xFF08 等）转出来会是怪字符
+                if (s in 0x20..0x7E) s.toChar().toString() else null
+            }
+            else -> null
+        } ?: return
+        if (ch.length != 1) return
+        // 带 Ctrl/Alt 的组合键不是演奏动作（复制粘贴之类），不发声
+        val states = when (action) {
+            is FcitxKeyAction -> action.states
+            is SymAction -> action.states
+            else -> null
+        }
+        if (states != null && (states.ctrl || states.alt || states.meta)) return
+        org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.playFor(ch, context)
+    }
+
     // there should be a new fcitx API for this
     private suspend fun FcitxAPI.commitAndReset() {
         if (inputMethodEntryCached.languageCode.startsWith("zh")) {
@@ -127,6 +166,9 @@ class CommonKeyActionListener :
         KeyActionListener { action, _ ->
             // 粘贴、滑动选区、切输入法等也会打断连续输入，不可只清 SymAction。
             if (action !is SymAction) clearCalculator()
+            // 按键发声（音乐键盘等）：纯附加效果，绝不改变按键语义——
+            // 发声失败/没装插件都只是静音，下面的分发照旧执行。
+            playKeySound(action)
             when (action) {
                 is FcitxKeyAction -> service.postFcitxJob {
                     sendKey(action.act, action.states.states, action.code)

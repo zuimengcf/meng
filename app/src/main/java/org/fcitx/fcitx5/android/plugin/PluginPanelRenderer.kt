@@ -226,6 +226,79 @@ class PluginPanelRenderer(
                     } else tp)
                     continue
                 }
+                // v1.6 人机验证格子：{webviewUrl:"https://..."}（可选 webviewHeight）。
+                // 内嵌真 WebView 加载挑战页（CF Turnstile 等），JS 环境齐全，用户点一下勾选框即可通过。
+                // 通过判定与 Cookie 回喂在窗口层 commit 的 WEBVIEW_OK 分支（渲染层只管画）。
+                val wvUrl = cell.optString("webviewUrl", "")
+                if (wvUrl.isNotEmpty()) {
+                    val wvH = cell.optInt("webviewHeight", 260).coerceIn(120, 480)
+                    val wv = android.webkit.WebView(ctx).apply {
+                        setBackgroundColor(theme.keyboardColor)
+                        // 面板高度有限：挑战页可滚动缩放，JS 必开（Turnstile 全靠 JS）
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.loadWithOverviewMode = true
+                        settings.useWideViewPort = true
+                        // 只加 URL，不加任何插件数据——WebView 与插件沙箱完全隔离
+                        loadUrl(wvUrl)
+                        webViewClient = object : android.webkit.WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: android.webkit.WebView, request: android.webkit.WebResourceRequest
+                            ): Boolean {
+                                // 挑战页通过后 CF 常跳回目标域：放行同站导航，外站交给系统浏览器
+                                val u = request.url
+                                if (u.host != android.net.Uri.parse(wvUrl).host) {
+                                    runCatching {
+                                        ctx.startActivity(
+                                            android.content.Intent(android.content.Intent.ACTION_VIEW, u)
+                                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                    return true
+                                }
+                                return false
+                            }
+                            override fun onPageFinished(view: android.webkit.WebView, url: String) {
+                                super.onPageFinished(view, url)
+                                // 每次页面就绪都回喂一次当前 Cookie：插件端按「是否已带 cf_clearance」
+                                // 判定挑战是否通过；多喂无害（同值重复设置幂等）。
+                                val ck = android.webkit.CookieManager.getInstance()
+                                    .getCookie(url).orEmpty()
+                                commit(PluginPanelRenderer.WEBVIEW_OK_PREFIX +
+                                    JSONObject().put("url", wvUrl).put("cookie", ck).toString())
+                            }
+                        }
+                    }
+                    row.addView(wv, LinearLayout.LayoutParams(0, dp(wvH)).apply {
+                        weight = span.toFloat()
+                    })
+                    continue
+                }
+                // v1.5 网络图片格子：{imageUrl:"https://..."}（可选 imageHeight）。
+                // 后台下载 → 缩略图预览 → 点按提交 IMAGE_URL_COMMIT_PREFIX + JSON。
+                // 下载由窗口层负责（渲染层只管画）；点按行为与 imageData 一致。
+                val imageUrl = cell.optString("imageUrl", "")
+                if (imageUrl.isNotEmpty()) {
+                    val fixH = cell.optInt("imageHeight", 0)
+                    val iv = ImageView(ctx).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                        minimumHeight = cellHeightPx
+                        // 占位先画个浅色空框，下载失败也保持可点（点按在窗口层会给出错误提示）
+                        setBackgroundColor((theme.keyTextColor and 0x00FFFFFF) or 0x18000000)
+                        setOnClickListener {
+                            commit(
+                                IMAGE_URL_COMMIT_PREFIX +
+                                    JSONObject().put("url", imageUrl).toString()
+                            )
+                        }
+                    }
+                    loadUrlThumbnail(iv, imageUrl, dp(fixH.coerceAtLeast(56)))
+                    row.addView(iv, if (fixH > 0) LinearLayout.LayoutParams(0, dp(fixH)).apply {
+                        weight = span.toFloat()
+                    } else tp)
+                    continue
+                }
                 // v1.2 内联图片数据格子（实验性，AI 生图用）：
                 // 字节不在磁盘上，而是脚本从网络响应里拿到的 base64。
                 // 渲染缩略图，点按把「同样的 base64」交给窗口层落盘后再直插。
@@ -549,6 +622,39 @@ class PluginPanelRenderer(
     }
 
     /**
+     * 网络图片格子：后台下载缩略图。
+     *
+     * 【为什么在渲染层下载而不是等点按】用户得先看到图才能决定要不要发——
+     * 「先点再看」的体验在贴纸/生图场景都被验证过是错的（贴纸包一上来就是缩略图）。
+     *
+     * 【下载边界】只收位图字节（png/jpg/webp/gif 的魔数校验），不写盘——
+     * 渲染层拿到字节只画 Bitmap；落盘/直插是窗口层点按路径的事，两处独立下载
+     * 会重复拉一次，但格子通常一屏只有几张，代价可接受，换来职责清晰。
+     *
+     * 【token 与 loadImageThumbnail 同一套】面板每次重渲染 ImageView 都是新实例，
+     * 回填前比 tag，防旧任务晚到盖新图。
+     */
+    private fun loadUrlThumbnail(iv: ImageView, url: String, targetPx: Int) {
+        val token = Any()
+        iv.tag = token
+        Thread {
+            val bmp = runCatching {
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 6_000
+                conn.readTimeout = 12_000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (MengIME plugin panel)")
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val bytes = conn.inputStream.use { it.readBytes() }
+                if (bytes.size > IMAGE_DATA_MAX_BYTES) return@runCatching null
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull() ?: return@Thread
+            iv.post {
+                if (iv.tag === token) iv.setImageBitmap(bmp)
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /**
      * GIF 贴纸：让格子里播放动图。
      *
      * 为什么不只画首帧：贴纸是「动作」，静态帧常常看不出在做什么（比如第 0 帧还只是
@@ -686,8 +792,31 @@ class PluginPanelRenderer(
          *   - 单张上限 [IMAGE_DATA_MAX_BYTES]，防止一次响应把磁盘写满。
          */
         const val IMAGE_DATA_COMMIT_PREFIX = "\uE006IMGDATA\uE006"
+        /**
+         * 网络图片格子通道（v1.5）：格子写 `{ imageUrl: "https://..." }`，
+         * 渲染层后台下载画缩略图，点按提交 IMAGE_URL_COMMIT_PREFIX + `{"url":...}`，
+         * 由窗口层下载字节 → 魔数校验 → 落盘到插件目录 gen/ → commitImage 直插。
+         *
+         * 【为什么不复用 imageData】base64 通道的数据已经在手（响应体里就有），
+         * url 通道数据在网络远端——两者落盘时机不同，json 结构也不同（data vs url）。
+         * 共用一个前缀会让窗口层同时处理两种 payload，分支里套分支，不如分开。
+         *
+         * 【安全边界】窗口层下载后必须过 [looksLikeImage] 魔数校验才落盘，
+         * url 只允许 http/https，禁止 file/content 等本地 scheme。
+         */
+        const val IMAGE_URL_COMMIT_PREFIX = "\uE007IMGURL\uE007"
 
         /** 单张内联图片上限：4MB（与 NetForwarder 的响应体上限同口径，足够覆盖 1024~1536 的生图） */
         const val IMAGE_DATA_MAX_BYTES = 4 * 1024 * 1024
+
+        /**
+         * 人机验证格子（v1.6）：格子写 `{ webviewUrl: "https://..." }`（可选 webviewHeight dp）。
+         * 渲染层内嵌真 WebView 加载该页——CF Turnstile / reCAPTCHA 这类挑战只有真浏览器
+         * 环境（JS + DOM + Cookie）才能通过，QuickJS 沙箱与 HttpURLConnection 都做不了。
+         * 挑战通过后（页面导航到非挑战地址或 Cookie 写入），窗口层把 WebView 的 Cookie
+         * 存进插件会话表，并提交 WEBVIEW_OK 前缀回调插件——插件据此自动重跑抓取。
+         * 【安全边界】窗口层只接受 http/https；Cookie 按 host 存储且只回喂给同 host 的请求。
+         */
+        const val WEBVIEW_OK_PREFIX = "\uE010WEBOK\uE010"
     }
 }

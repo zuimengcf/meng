@@ -104,6 +104,8 @@ object PluginHost {
         // 插件重扫/卸载后，成对规则缓存里的内容可能已经不存在了（插件被删）
         // 或已经变了（插件升级）。一并失效，下次按键重新取表。
         org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidate()
+        // 按键发声同理：插件被删/升级后，映射里的文件名可能已不存在
+        org.fcitx.fcitx5.android.input.keysound.KeySoundConfig.invalidate()
         sources.forEach { reloadFrom(it) }
     }
     private fun reloadFrom(source: PluginSource) {
@@ -212,6 +214,22 @@ object PluginHost {
         return runCatching { plugin.pairRules() }.getOrNull()
     }
 
+    /**
+     * 按键发声：向插件要「按键 → 音频」映射表。
+     *
+     * 与 [pairRulesOf] 同一套门禁（兼容性 / 用户开关 / 熔断），
+     * 理由一样：插件关掉或熔断时宿主一个音都不该播。
+     */
+    suspend fun keySoundsOf(pluginId: String): String? {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
+        val m = plugin.manifest
+        if (!compatible(plugin) || !userEnabled(m) || PluginPipeline.shouldTrip(m.id)) return null
+        if (PluginHook.KeySound !in m.hooks) return null
+        if (plugin !is KeySoundHook) return null
+        return runCatching { plugin.keySounds() }.getOrNull()
+    }
+
     /**【.meng 安装】安装成功后重扫 */
     fun installMeng(uri: android.net.Uri): MengPackage.InstallResult {
         ensureInitialized()
@@ -308,6 +326,10 @@ object PluginHost {
     fun setEnabled(pluginId: String, enabled: Boolean) {
         prefEdit().putBoolean(pluginKey(pluginId), enabled).commit()
         if (enabled) PluginPipeline.resetStats(pluginId) // 重新启用时清熔断
+        // 启停直接决定「这个插件还发不发声 / 还补不补右」：
+        // 关掉后若不失效，缓存里的映射仍会驱动按键发声，表现为「关了还在响」。
+        org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+        org.fcitx.fcitx5.android.input.keysound.KeySoundConfig.invalidateAndReload()
     }
     fun resetBreaker(pluginId: String) {
         PluginPipeline.resetStats(pluginId)
@@ -363,6 +385,63 @@ object PluginHost {
         return null
     }
 
+    /**
+     * TODO 插件的到期提醒 tick（onStartInputView 触发，fcitx 后台线程）。
+     *
+     * 链路：调插件 renderPanel({action:{cmd:"tick"}})（ctx.store/settings 由
+     * panelModel 常规注入）→ 插件命中提醒窗口则返回
+     * {type:"label", text, style:"toast"|"dialog", commit:STORE 全量写回（标记 notified）}；
+     * 未命中返回 null，宿主完全静默。
+     *
+     * 为什么不做 AlarmManager：需求语义就是「打开输入法后才提醒」，
+     * 键盘不弹不打扰；一次 tick = 一次本地脚本调用，开销毫秒级。
+     */
+    fun todoTick() {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == "todo" } as? ScriptPlugin ?: return
+        val ctx = org.json.JSONObject()
+            .put("action", org.json.JSONObject().put("cmd", "tick"))
+            .toString()
+        val model = runCatching { plugin.panelModel(null, ctx, null) }.getOrNull() ?: return
+        val o = runCatching { org.json.JSONObject(model) }.getOrNull() ?: return
+        val text = o.optString("text", "").takeIf { it.isNotEmpty() } ?: return
+        // 写回（notified 标记）：直接落 store.json，不经面板窗口——tick 没有面板在前台
+        val commit = o.optString("commit", "")
+        if (commit.startsWith("\uE008STORE\uE008")) {
+            runCatching {
+                val params = commit.removePrefix("\uE008STORE\uE008")
+                val items = org.json.JSONObject(params).optJSONArray("items") ?: return@runCatching
+                val file = java.io.File(
+                    java.io.File(org.fcitx.fcitx5.android.utils.appContext.filesDir, "plugins/todo"),
+                    "store.json",
+                )
+                file.parentFile?.mkdirs()
+                file.writeText(items.toString(), Charsets.UTF_8)
+            }
+        }
+        val style = o.optString("style", "toast")
+        val appCtx = org.fcitx.fcitx5.android.utils.appContext
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                if (style == "dialog") {
+                    // 有服务实例时用宿主统一的顶部弹窗；没有（理论上键盘弹出时必有）退回 toast
+                    val svc = org.fcitx.fcitx5.android.input.FcitxInputMethodService.instance
+                    if (svc != null) {
+                        val dialog = org.fcitx.fcitx5.android.input.dialog.keyboardPositionDialogBuilder(svc)
+                            .setTitle("⏰ 待办提醒")
+                            .setMessage(text)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .create()
+                        svc.showDialog(dialog)
+                    } else {
+                        android.widget.Toast.makeText(appCtx, text, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    android.widget.Toast.makeText(appCtx, text, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
     /** 连通性测试：调插件脚本 probe()，宿主转发其 net 指令并返回报告文本；不支持则 null */
     fun probeOf(pluginId: String): String? {
         ensureInitialized()
@@ -445,6 +524,8 @@ object PluginHost {
         // 成对规则是按设置产出的（开关某个符号分类会改变规则表），
         // 设置一落盘就得让缓存失效，否则用户关掉「成对输入」后仍会被补右。
         org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+        // 发声映射也按设置产出（换音色/音量都会变），一并失效重取
+        org.fcitx.fcitx5.android.input.keysound.KeySoundConfig.invalidateAndReload()
     }
 
     /**
@@ -698,6 +779,8 @@ object PluginHost {
             .commit()
         // 单次标记会被 injectSettings 运行时强制置 true，同样改变规则表产出
         org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+        // 发声映射也按设置产出（换音色/音量都会变），一并失效重取
+        org.fcitx.fcitx5.android.input.keysound.KeySoundConfig.invalidateAndReload()
     }
 
     /** 取消「单次」标记（一次性授权撤销），总开关值不动。
@@ -709,6 +792,8 @@ object PluginHost {
                 .remove(onceKey(pluginId, settingKey))
                 .commit()
             org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+        // 发声映射也按设置产出（换音色/音量都会变），一并失效重取
+        org.fcitx.fcitx5.android.input.keysound.KeySoundConfig.invalidateAndReload()
         }
     }
 
@@ -744,6 +829,8 @@ object PluginHost {
             editor.commit()
             // 单次标记清掉了，运行时强制置 true 的效果随之消失，规则表要回到常态
             org.fcitx.fcitx5.android.input.pair.AutoPairConfig.invalidateAndReload()
+        // 发声映射也按设置产出（换音色/音量都会变），一并失效重取
+        org.fcitx.fcitx5.android.input.keysound.KeySoundConfig.invalidateAndReload()
         }
         return consumed
     }
@@ -758,6 +845,7 @@ object PluginHost {
         if (PluginHook.CaptureTransform in m.hooks && plugin !is CaptureTransformHook) return false
         if (PluginHook.PanelRender in m.hooks && plugin !is PanelRenderHook) return false
         if (PluginHook.CommitObserve in m.hooks && plugin !is CommitObserveHook) return false
+        if (PluginHook.KeySound in m.hooks && plugin !is KeySoundHook) return false
         return true
     }
     private fun userEnabled(m: PluginManifest): Boolean =

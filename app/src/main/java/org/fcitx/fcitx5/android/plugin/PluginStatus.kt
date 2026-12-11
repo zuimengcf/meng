@@ -265,4 +265,4 @@ interface PluginSource {
     fun discover(): List<Plugin>
 }
 /** 当前宿主支持的插件 API 版本（与 PluginHook.minApiVersion 对齐递增） */
-const val PLUGIN_API_VERSION = 3
+const val PLUGIN_API_VERSION = 4

@@ -66,12 +66,24 @@ object OfficialFingerprints {
         "smart-phrases:1014000" to "fd7093ab2d5a132ba8029b02d69f3ed8eef60b54fad0096a9d2d279851c52756",
         // stickers-tieba v1.5
         "stickers-tieba:1005000" to "3e68397ebfb66ed86dcf7c73258efdbc7972f6ffe39ba9aafee06e8b2371c3c8",
-        // text-to-file v1.7：首行颜色指令/渐变(含角度)/背景图；v1.7.1 修句尾颜色词被当背景色
-        "text-to-file:1007000" to "5169336d5c3089d83b95bf91b8848ad8b1a91b27b181f8edd1a1858ffe503eca",
+        // text-to-file v1.8：首行颜色指令/渐变(含角度)/背景图；v1.7.1 修句尾颜色词被当背景色；
+        // v1.8 颜色语义定稿（句首管整图背景、正文颜色词管其前方那段、一段一色取最后一个）
+        "text-to-file:1008000" to "75a2f8c462a362eb7d0971ea8aea78c1537586da2abb018ada202f604c6f815e",
         // text-tools v1.2
         "text-tools:1002000" to "69cd665a277ba77c0d1421d6ee42babb9a469857a847431dbad5248cb49f839b",
         // tts-voice v1.4
         "tts-voice:1004000" to "2357575d145cd3e8fb642dbcd1fedade9aaac8dfdc919af9359b59e7351f3eeb",
+        // api-console v2.0：接口从单套扁平设置改为「接口列表」（profiles 多条目），
+        // 面板点哪个接口就发哪个；旧 endpoint/method/headers 仍作为默认接口兼容读取
+        "api-console:2000000" to "454cf5f0d2838db19d1b5eaa87d0a1902c3d5700c6d8b2a7e279c14a67becc07",
+        // dreamworks v1.0：天气/汇率/股票/虚拟币；v1.0.1 起「默认城市」设置项真正生效
+        "dreamworks:1000000" to "a6330eaeb4eb0afd15c12eee6d5c853537d85b4554de65c8ba9d46530fbb312b",
+        // music-keyboard v2.0：不再自绘键盘面板，改为按键发声（apiVersion 4 / KeySound 钩子）
+        "music-keyboard:2000000" to "58b2b8a7e7c66924c53632de338b4056cc32b54583649cad0cc942485bad8fc4",
+        // todo v1.0
+        "todo:1000000" to "393789629584c9300dd62aa579889af6cd55fba4bac721e8d9034f1ad499efb6",
+        // translate v2.0：中英日韩互译 + 双语/三语显示，面板内可直接改引擎/目标语言/样式
+        "translate:2000000" to "e163f6f08cc30c094a8ac3fd0c8f3c33bc837540d51f02fc75e1e3b821a3f3b3",
         // wanxiang-assistant v1.14：v1.12/1.13/1.13.1 累积后合入正式版
         "wanxiang-assistant:1014000" to "8631ec5c15291c9bf912846c9baa454cc6bc8b0c732b6543184391e444d004c5",
     )

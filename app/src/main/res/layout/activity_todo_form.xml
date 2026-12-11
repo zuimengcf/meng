@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TODO 插件精确表单：顶部小窗（Theme.DialogTheme），与剪贴板搜索同一形态。
+     kind=reminder：标题 + 日期 + 时:分；kind=daily：标题 + 自动/手动 + 包名 + 备注。 -->
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <EditText
+        android:id="@+id/todo_form_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="20dp"
+        android:hint="标题"
+        android:importantForAutofill="no"
+        android:imeOptions="actionNext"
+        android:inputType="text"
+        android:maxLines="1"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <requestFocus />
+    </EditText>
+
+    <!-- reminder 专用：日期 + 时:分 -->
+    <EditText
+        android:id="@+id/todo_form_date"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="20dp"
+        android:digits="0123456789-"
+        android:hint="日期(2026-12-31，可留空=今天)"
+        android:importantForAutofill="no"
+        android:inputType="date"
+        android:maxLines="1"
+        app:layout_constraintEnd_toStartOf="@id/todo_form_time"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/todo_form_title"
+        app:layout_constraintWidth_percent="0.55" />
+
+    <EditText
+        android:id="@+id/todo_form_time"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="20dp"
+        android:digits="0123456789:"
+        android:hint="时:分(18:30)"
+        android:importantForAutofill="no"
+        android:inputType="time"
+        android:maxLines="1"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toEndOf="@id/todo_form_date"
+        app:layout_constraintTop_toBottomOf="@id/todo_form_title"
+        app:layout_constraintWidth_percent="0.3" />
+
+    <!-- daily 专用：自动打卡开关 + 包名 + 备注 -->
+    <CheckBox
+        android:id="@+id/todo_form_auto"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="20dp"
+        android:text="进入绑定应用时自动打卡"
+        android:visibility="gone"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/todo_form_title" />
+
+    <EditText
+        android:id="@+id/todo_form_pkg"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="20dp"
+        android:hint="绑定应用包名(留空=创建时自动绑定当前应用)"
+        android:importantForAutofill="no"
+        android:inputType="text"
+        android:maxLines="1"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/todo_form_auto" />
+
+    <EditText
+        android:id="@+id/todo_form_note"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="20dp"
+        android:hint="备注(可选)"
+        android:importantForAutofill="no"
+        android:inputType="text"
+        android:maxLines="1"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/todo_form_pkg" />
+
+    <Button
+        android:id="@+id/todo_form_cancel"
+        style="?android:attr/buttonBarNegativeButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="取消"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/todo_form_ok" />
+
+    <Button
+        android:id="@+id/todo_form_ok"
+        style="?android:attr/buttonBarPositiveButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="保存"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+</androidx.constraintlayout.widget.ConstraintLayout>

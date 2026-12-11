@@ -29,6 +29,7 @@ import org.fcitx.fcitx5.android.input.pair.CARET_MARK
 import org.fcitx.fcitx5.android.input.wm.InputWindow
 import org.fcitx.fcitx5.android.plugin.PluginHost
 import org.fcitx.fcitx5.android.plugin.PluginPanelRenderer
+import org.fcitx.fcitx5.android.ui.main.TodoFormActivity
 import org.mechdancer.dependency.manager.must
 
 /**
@@ -204,7 +205,7 @@ class PluginPanelWindow(
      * AI 类插件用它实现「点按功能 → 发 net 请求（搜索→AI）→ 渲染结果」：
      * 参数完全由插件脚本生成，宿主只透传不解析业务字段。
      */
-    private fun handleAction(container: FrameLayout, jsonParams: String) {
+    private fun handleAction(container: FrameLayout, jsonParams: String, sessionCookie: String? = null) {
         container.removeAllViews()
         // 点按后先不挂占位：多数动作是本地重渲染（切页、翻分组），几十毫秒就出新内容。
         // 真正要等网络的时候，插件会在发出请求的那一刻回调 onNetStart，
@@ -215,9 +216,18 @@ class PluginPanelWindow(
         renderJob?.cancel()
         renderJob = scope.launch {
             // 显式 ctxJson：保持 query/设置注入语义由插件自己决定；这里透传动作参数
-            val ctxJson = org.json.JSONObject()
-                .put("action", org.json.JSONObject(jsonParams))
-                .toString()
+            val ctxJson = run {
+                val o = org.json.JSONObject().put("action", org.json.JSONObject(jsonParams))
+                // 人机验证回喂（v1.6）：WebView 挑战通过的 Cookie 透传给插件，
+                // 插件据此判定「已通过验证」并自动重跑抓取。
+                if (!sessionCookie.isNullOrEmpty()) o.put("cookie", sessionCookie)
+                // TODO 表单回喂（v1.6）：TodoFormActivity 提交的 JSON（读走即清空）
+                if (TodoFormActivity.result.isNotEmpty()) {
+                    o.put("formItem", TodoFormActivity.result)
+                    TodoFormActivity.result = ""
+                }
+                o.toString()
+            }
             val model = withContext(Dispatchers.Default) {
                 PluginHost.panelModelOf(pluginId, query, ctxJson, onNetStart = { hint ->
                     scope.launch { showWaitingIn(container, hint) }
@@ -349,6 +359,81 @@ class PluginPanelWindow(
                             launchAssetImport(raw.removePrefix(ASSET_PREFIX))
                             return@PluginPanelRenderer
                         }
+                        // 音效播放通道：插件目录内的音频文件 → 宿主 SoundPool/MediaPlayer 播放。
+                        // 插件沙箱不能发声，音乐键盘靠这条通道把「按键」变成「声音」。
+                        if (raw.startsWith(SOUND_PREFIX)) {
+                            playPluginAudio(raw.removePrefix(SOUND_PREFIX))
+                            return@PluginPanelRenderer
+                        }
+                        // 人机验证通道（v1.6）：WebView 挑战页通过后回喂 Cookie。
+                        // Cookie 存进插件会话表（cookies.json），此后 NetForwarder 对同 host
+                        // 的请求自动附带——挑战通过的会话就能抓到真实页面了。
+                        // 回喂 STORE 指令之外还要重渲染面板，让插件读到新 Cookie 后自动重跑抓取。
+                        if (raw.startsWith(PluginPanelRenderer.WEBVIEW_OK_PREFIX)) {
+                            val o = runCatching {
+                                org.json.JSONObject(raw.removePrefix(PluginPanelRenderer.WEBVIEW_OK_PREFIX))
+                            }.getOrNull()
+                            val wvUrl = o?.optString("url", "").orEmpty()
+                            val cookie = o?.optString("cookie", "").orEmpty()
+                            if (wvUrl.isNotEmpty()) {
+                                val host = runCatching { java.net.URI(wvUrl).host }.getOrNull().orEmpty()
+                                if (host.isNotEmpty() && cookie.isNotEmpty()) {
+                                    runCatching {
+                                        val f = java.io.File(
+                                            java.io.File(context.filesDir, "plugins/$pluginId"), "cookies.json"
+                                        )
+                                        val map = runCatching {
+                                            org.json.JSONObject(f.readText(Charsets.UTF_8))
+                                        }.getOrDefault(org.json.JSONObject())
+                                        map.put(host, cookie)
+                                        f.parentFile?.mkdirs()
+                                        f.writeText(map.toString(), Charsets.UTF_8)
+                                    }
+                                }
+                            }
+                            // 重渲染（走 ACTION 无操作路径让插件读新 Cookie 后自行决定下一步）：
+                            // cookie 通过 ctx.cookie 透传，插件据此判定已过验证并自动重抓。
+                            handleAction(
+                                container,
+                                org.json.JSONObject()
+                                    .put("cmd", "web")
+                                    .put("fetch", 1)
+                                    .toString(),
+                                cookie.ifEmpty { null }
+                            )
+                            return@PluginPanelRenderer
+                        }
+                        // TODO 表单通道（v1.6）：FORM 前缀 + JSON {"kind":"reminder"|"daily"}。
+                        // 拉起顶部小窗 TodoFormActivity（与剪贴板搜索同一形态：独立 Activity，
+                        // 有正常输入连线；结果经静态字段 TodoFormActivity.result 回传，
+                        // 面板重渲染时由 handleAction 注入 ctx.formItem）。
+                        if (raw.startsWith(FORM_PREFIX)) {
+                            val kind = runCatching {
+                                org.json.JSONObject(raw.removePrefix(FORM_PREFIX)).optString("kind", "reminder")
+                            }.getOrDefault("reminder")
+                            val intent = android.content.Intent(context, Class.forName("org.fcitx.fcitx5.android.ui.main.TodoFormActivity"))
+                                .putExtra("kind", kind)
+                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { context.startActivity(intent) }
+                            return@PluginPanelRenderer
+                        }
+                        // 外链打开通道（v1.5）：视频/网页等交给系统浏览器或对应 App 处理。
+                        // 视频不做面板内播放——下载+解码+播放整套能力放输入法里既重又越权，
+                        // 浏览器/播放器本来就是这个生态里的专家。
+                        if (raw.startsWith(OPEN_URL_PREFIX)) {
+                            val url = raw.removePrefix(OPEN_URL_PREFIX)
+                            // 只允许 http/https，禁止 file/content/market 等其它 scheme
+                            if (url.startsWith("http://") || url.startsWith("https://")) {
+                                runCatching {
+                                    context.startActivity(
+                                        android.content.Intent(android.content.Intent.ACTION_VIEW)
+                                            .setData(android.net.Uri.parse(url))
+                                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            }
+                            return@PluginPanelRenderer
+                        }
                         // 图片导入通道（实验性）：拉起系统选择器，选中后存进剪贴板库
                         if (raw.startsWith(IMPORT_PREFIX)) {
                             launchImageImport(container)
@@ -421,6 +506,72 @@ class PluginPanelWindow(
                                 // 直插失败：与贴纸包同一套兜底（按 shareFallback 决定是否弹分享面板）
                                 shareGeneratedImage(context, pluginId, saved)
                             }
+                            return@PluginPanelRenderer
+                        }
+                        // 网络图片格子（v1.5）：点按后由宿主下载字节，魔数校验后落盘直插。
+                        // 与 IMAGE_DATA 的分工：数据在远端（url）还是已在手（base64）。
+                        if (raw.startsWith(PluginPanelRenderer.IMAGE_URL_COMMIT_PREFIX)) {
+                            val json = raw.removePrefix(PluginPanelRenderer.IMAGE_URL_COMMIT_PREFIX)
+                            val o = runCatching { org.json.JSONObject(json) }.getOrNull()
+                            val url = o?.optString("url", "").orEmpty()
+                            if (url.isEmpty()) return@PluginPanelRenderer
+                            // 只允许 http/https：file/content 意味着插件在探测本地文件
+                            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                                android.widget.Toast.makeText(
+                                    context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT
+                                ).show()
+                                return@PluginPanelRenderer
+                            }
+                            Thread {
+                                val bytes = runCatching {
+                                    val conn = java.net.URL(url).openConnection()
+                                        as java.net.HttpURLConnection
+                                    conn.connectTimeout = 8_000
+                                    conn.readTimeout = 15_000
+                                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (MengIME plugin)")
+                                    if (conn.responseCode !in 200..299) return@runCatching null
+                                    conn.inputStream.use { s ->
+                                        val buf = java.io.ByteArrayOutputStream()
+                                        val chunk = ByteArray(16 * 1024)
+                                        var total = 0
+                                        while (true) {
+                                            val n = s.read(chunk)
+                                            if (n < 0) break
+                                            total += n
+                                            if (total > PluginPanelRenderer.IMAGE_DATA_MAX_BYTES) {
+                                                return@runCatching null
+                                            }
+                                            buf.write(chunk, 0, n)
+                                        }
+                                        buf.toByteArray()
+                                    }
+                                }.getOrNull()
+                                if (bytes == null || !looksLikeImage(bytes)) {
+                                    android.os.Handler(context.mainLooper).post {
+                                        android.widget.Toast.makeText(
+                                            context, R.string.plugin_image_unsupported,
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    return@Thread
+                                }
+                                // 落盘到插件目录 gen/，文件名按内容哈希（与 IMAGE_DATA 同规则）
+                                val dir = java.io.File(context.filesDir, "plugins/$pluginId/gen")
+                                if (!dir.isDirectory && !dir.mkdirs()) return@Thread
+                                val name = "gen_" + Integer.toHexString(
+                                    java.util.Arrays.hashCode(bytes)
+                                ) + "_" + bytes.size + "." + sniffImageExt(bytes)
+                                val f = java.io.File(dir, name)
+                                if (!f.isFile || f.length() != bytes.size.toLong()) {
+                                    f.writeBytes(bytes)
+                                }
+                                android.os.Handler(context.mainLooper).post {
+                                    val okImg = FcitxInputMethodService.instance?.commitImage(
+                                        f.absolutePath, ""
+                                    ) == true
+                                    if (!okImg) shareGeneratedImage(context, pluginId, f)
+                                }
+                            }.apply { isDaemon = true }.start()
                             return@PluginPanelRenderer
                         }
                         // 图片格子：IMAGE 前缀 → 拼插件目录绝对路径 → commitImage 图片直插
@@ -600,6 +751,14 @@ class PluginPanelWindow(
      * 写任意文件的口子（扩展名白名单只约束后缀，不约束内容）。
      * 这里不做完整解码：解码由 BitmapFactory 在提交时做，失败自然降级。
      */
+    /** 按魔数推断图片扩展名（下载落盘用；looksLikeImage 已确认是位图才调用） */
+    private fun sniffImageExt(b: ByteArray): String = when {
+        b[0] == 0x89.toByte() && b[1] == 0x50.toByte() -> "png"
+        b[0] == 0x47.toByte() && b[1] == 0x49.toByte() -> "gif"
+        b[0] == 0x52.toByte() && b[8] == 0x57.toByte() -> "webp"
+        else -> "jpg"
+    }
+
     private fun looksLikeImage(b: ByteArray): Boolean {
         if (b.size < 12) return false
         fun at(i: Int) = b[i].toInt() and 0xFF
@@ -1092,6 +1251,18 @@ class PluginPanelWindow(
                     }
                 }
             }
+            "setAll" -> {
+                // TODO 类插件的全量写回：items 直接整体覆盖 store.json。
+                // 宿主只存不解释语义；数组大小软约束 2000 条。
+                val parsed = runCatching {
+                    org.json.JSONObject(jsonParams).optJSONArray("items")
+                }.getOrNull() ?: return
+                if (parsed.length() > 2000) return
+                runCatching {
+                    file.parentFile?.mkdirs()
+                    file.writeText(parsed.toString(), Charsets.UTF_8)
+                }
+            }
             else -> return
         }
         // 重渲染：无 action 路径，让插件读到最新 store 状态。
@@ -1470,6 +1641,10 @@ class PluginPanelWindow(
      * 范围内自由排版，但出不了会让下游应用加载失败的极端值（超大位图、全透明底）。
      * 任何一项解析失败或越界，就退回该字段的默认值——一张图不该因为一个参数坏了就出不来。
      */
+    /** 逐行颜色段（pngSpans）：text-to-file 的行级颜色指令。
+ *  color/grad 为 null = 该段用全局字色/字渐变。 */
+    private data class PngSpan(val text: String, val color: Int?, val grad: Pair<Int, Int>?)
+
     private data class PngStyle(
         val width: Int = PNG_WIDTH,
         val padding: Int = PNG_PADDING,
@@ -1510,6 +1685,8 @@ class PluginPanelWindow(
          * 代价是比例不合时四周留底色——那也比丢内容好。
          */
         val bgImageFile: java.io.File? = null,
+        /** 逐行颜色段。非空时按段绘制（每段一色），忽略 textGradient 的全局字渐变。 */
+        val spans: List<PngSpan> = emptyList(),
     ) {
         companion object {
             /**
@@ -1600,6 +1777,29 @@ class PluginPanelWindow(
                     gradientAngle = o.optDouble("pngGradientAngle", 90.0)
                         .toFloat().takeIf { it.isFinite() } ?: 90f,
                     bgImageFile = imageFile("pngBgImage"),
+                    // 逐行颜色段：[{t,c,g}]，c/g 是 #RRGGBB 或 "a/b" 渐变；缺省段用全局色。
+                    // 全程 runCatching：一段坏了只丢那一段的颜色，图照出。
+                    spans = runCatching {
+                        val arr = o.optJSONArray("pngSpans") ?: return@runCatching emptyList()
+                        (0 until arr.length()).mapNotNull { i ->
+                            val s = arr.optJSONObject(i) ?: return@mapNotNull null
+                            val t = s.optString("t", "")
+                            if (t.isEmpty()) return@mapNotNull null
+                            val cRaw = s.optString("c", "").trim()
+                            val gRaw = s.optString("g", "").trim()
+                            val c = cRaw.takeIf { it.isNotEmpty() }?.let {
+                                runCatching { android.graphics.Color.parseColor(it) }.getOrNull()
+                            }
+                            val g = gRaw.takeIf { it.isNotEmpty() }?.let { raw ->
+                                raw.split("/").takeIf { it.size == 2 }?.let { p ->
+                                    val a = runCatching { android.graphics.Color.parseColor(p[0].trim()) }.getOrNull()
+                                    val b = runCatching { android.graphics.Color.parseColor(p[1].trim()) }.getOrNull()
+                                    if (a != null && b != null) a to b else null
+                                }
+                            }
+                            PngSpan(t, c, g)
+                        }
+                    }.getOrDefault(emptyList()),
                 )
             }
         }
@@ -1620,6 +1820,9 @@ class PluginPanelWindow(
      *    此时才允许丢尾部——宁可告诉用户，也不静默吞掉。
      */
     private fun renderTextToPng(source: String, style: PngStyle = PngStyle()): Bitmap? {
+        // 逐行颜色段（pngSpans）：插件已把行级颜色指令解析成段，每段自带字色/字渐变。
+        // 走专用绘制（每段独立排版+上色），text 参数此时只作占位，不再参与全局排版。
+        if (style.spans.isNotEmpty()) return renderSpansToPng(style)
         // 【不要 trim】用户可能就是要一张纯空白/缩进的图（五个空格也该出五个空格的图）。
         // trim 会把「只有空格」变成空串，随后被判成「没内容」直接失败，
         // 表现就是「五个空格和没有一样」。
@@ -1719,10 +1922,118 @@ class PluginPanelWindow(
         }
         return bmp
     }
+    /**
+     * 逐段上色绘制（pngSpans）：纯色段用 ForegroundColorSpan，渐变段用自定义 CharacterStyle
+     * 挂 LinearGradient shader。
+     *
+     * 【关键：段是「文中连续切块」】各段文本首尾相接拼成一个整体，用一次 StaticLayout 排版，
+     * 再按段覆盖颜色——换行、对齐、避头尾与普通文本完全一致。
+     * （早先把每段当独立块分别排版再竖着堆，颜色是对的，但每段自己换行，整图成了字幕条。）
+     */
+    private fun renderSpansToPng(style: PngStyle): Bitmap? {
+        val segs = style.spans.filter { it.text.isNotEmpty() }
+        if (segs.isEmpty()) return null
+        val sb = StringBuilder()
+        val ranges = ArrayList<Pair<IntRange, PngSpan>>()
+        for (s in segs) {
+            val st = sb.length
+            sb.append(s.text)
+            ranges.add((st until sb.length) to s)
+        }
+        val plain = sb.toString()
+        if (plain.isEmpty()) return null
+        val base = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+            color = style.textColor
+            textSize = style.textSize
+            typeface = Typeface.DEFAULT
+        }
+        // ① 先用无 Span 的纯文本量宽（Span 只改颜色，不影响行宽/行高）
+        val maxW = (style.width - style.padding * 2).coerceAtLeast(1)
+        val probe = buildTextLayout(plain, base, maxW, style.lineSpacing, style.alignCenter)
+        val measured = (0 until probe.lineCount).maxOfOrNull { probe.getLineWidth(it) }?.toInt() ?: 0
+        val fitFloor = maxOf(style.minWidth, (style.width * FIT_MIN_RATIO).toInt())
+        val fittedWidth = if (!style.autoFit) style.width else {
+            (measured + style.padding * 2 + FIT_SLACK).coerceIn(minOf(fitFloor, style.width), style.width)
+        }
+        val textWidth = (fittedWidth - style.padding * 2).coerceAtLeast(1)
+        // ② 缩字号兜高度上限（同全局路径语义）
+        val heightCap = maxOf(style.maxHeight, 1)
+        var guard = 0
+        var probeFit = if (textWidth == maxW) probe
+        else buildTextLayout(plain, base, textWidth, style.lineSpacing, style.alignCenter)
+        while (probeFit.height + style.padding * 2 > heightCap &&
+            base.textSize > style.minReadableSize && guard < 8
+        ) {
+            val inner = (heightCap - style.padding * 2).toFloat()
+            val next = (base.textSize * inner / probeFit.height * 0.98f).coerceAtLeast(style.minReadableSize)
+            if (next >= base.textSize) break
+            base.textSize = next
+            probeFit = buildTextLayout(plain, base, textWidth, style.lineSpacing, style.alignCenter)
+            guard++
+        }
+        // ③ 现在布局尺寸已定，按最终坐标造 span，重排一次（Span 不改度量，行数/高度稳定）
+        val ss = android.text.SpannableString(plain)
+        for ((rng, span) in ranges) {
+            if (rng.isEmpty()) continue
+            val g = span.grad
+            val c = span.color
+            if (g != null) {
+                // 渐变轴：该段自己的纵向包围盒，段内一条连续过渡
+                val top = probeFit.getLineTop(probeFit.getLineForOffset(rng.first)).toFloat()
+                val bottom = probeFit.getLineBottom(probeFit.getLineForOffset(rng.last)).toFloat()
+                val shader = runCatching {
+                    gradientShader(g, textWidth.toFloat(), (bottom - top).coerceAtLeast(1f), style.gradientAngle)
+                }.getOrNull()
+                if (shader != null) {
+                    ss.setSpan(ShaderSpan(shader), rng.first, rng.last + 1,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    continue
+                }
+            }
+            val col = c ?: g?.first
+            if (col != null) {
+                ss.setSpan(android.text.style.ForegroundColorSpan(col), rng.first, rng.last + 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        val layout = buildTextLayout(ss, base, textWidth, style.lineSpacing, style.alignCenter)
+        val height = (layout.height + style.padding * 2).coerceIn(style.minHeight, heightCap)
+        val bmp = Bitmap.createBitmap(fittedWidth, height, Bitmap.Config.ARGB_8888) ?: return null
+        val canvas = Canvas(bmp)
+        val g = style.bgGradient
+        if (g != null) {
+            canvas.drawRect(0f, 0f, fittedWidth.toFloat(), height.toFloat(), android.graphics.Paint().apply {
+                shader = gradientShader(g, fittedWidth.toFloat(), height.toFloat(), style.gradientAngle)
+            })
+        } else {
+            canvas.drawColor(style.bgColor)
+        }
+        style.bgImageFile?.let { f ->
+            decodeScaledBitmap(f, fittedWidth)?.let { img ->
+                val scale = minOf(fittedWidth.toFloat() / img.width, height.toFloat() / img.height)
+                val dw = (img.width * scale).toInt().coerceAtLeast(1)
+                val dh = (img.height * scale).toInt().coerceAtLeast(1)
+                val left = (fittedWidth - dw) / 2f
+                val top = (height - dh) / 2f
+                canvas.drawBitmap(img, null, android.graphics.RectF(left, top, left + dw, top + dh),
+                    android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+            }
+        }
+        canvas.translate(style.padding.toFloat(), style.padding.toFloat())
+        layout.draw(canvas)
+        return bmp
+    }
 
-    /** 用系统排版器把 text 排成一条宽度受限的静态布局（M 以下只能走已弃用的构造器）。 */
+    /** 给一段文字挂渐变 shader 的字符样式（ForegroundColorSpan 只能纯色，渐变只能走 shader）。 */
+    private class ShaderSpan(private val shader: android.graphics.Shader) :
+        android.text.style.CharacterStyle() {
+        override fun updateDrawState(tp: TextPaint) {
+            tp.shader = shader
+        }
+    }
+
     private fun buildTextLayout(
-        text: String,
+        text: CharSequence,
         paint: TextPaint,
         width: Int,
         lineSpacing: Float = PNG_LINE_SPACING,
@@ -1909,6 +2220,58 @@ class PluginPanelWindow(
      * 白名单在这里先校验一次：非法 key 直接吞掉，不去打扰用户。
      * MainActivity 侧还会再校验一次（它拿到的是跨进程边界的字符串）。
      */
+    /**
+     * 音效播放通道：插件目录内的音频文件由宿主代播（见 [SOUND_PREFIX]）。
+     *
+     * 【为什么需要】插件沙箱没有任何音频 API，也没有取二进制字节的通道，
+     * 音乐键盘「按下就出声」只能把音频打进包、由宿主播。
+     *
+     * 【实现选择】每次点按新建 MediaPlayer、播完释放：
+     * 音乐键盘是单音弹奏，多按同时响不是必需；复用单实例会在快速连点时
+     * 互相打断产生爆音。MediaPlayer 能直吃 mp3，且 playbackParams 可变速变调。
+     *
+     * 【安全边界】文件名不许带路径分隔符；必须真实存在于插件目录内。
+     */
+    private fun playPluginAudio(params: String) {
+        val o = runCatching { org.json.JSONObject(params) }.getOrNull() ?: return
+        val name = o.optString("name", "")
+        if (name.isEmpty()) return
+        // 路径穿越防护：与 IMAGE / FILE 通道同一套规则
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) return
+        val f = java.io.File(java.io.File(context.filesDir, "plugins/$pluginId"), name)
+        if (!f.isFile) {
+            Toast.makeText(context, R.string.plugin_file_missing, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val volume = o.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+        val rate = o.optDouble("rate", 1.0).toFloat().coerceIn(0.5f, 2.0f)
+        val loop = o.optBoolean("loop", false)
+        runCatching {
+            val player = android.media.MediaPlayer()
+            player.setDataSource(f.absolutePath)
+            player.setVolume(volume, volume)
+            // 变速不变调需要 PlaybackParams；音乐键盘恰恰要「变调」，
+            // 所以用 setPlaybackParams 的默认行为（速率直接改变音高），
+            // 采样率不同的音色也能统一音高。
+            runCatching {
+                player.playbackParams = android.media.PlaybackParams()
+                    .setSpeed(rate).setPitch(1f)
+            }
+            player.isLooping = loop
+            player.setOnCompletionListener { mp ->
+                runCatching { mp.release() }
+            }
+            player.setOnErrorListener { mp, _, _ ->
+                runCatching { mp.release() }
+                true
+            }
+            player.prepare()
+            player.start()
+        }.onFailure {
+            Toast.makeText(context, R.string.plugin_file_missing, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun launchAssetImport(params: String) {
         val o = runCatching { org.json.JSONObject(params) }.getOrNull() ?: return
         val key = o.optString("key", "")
@@ -2110,5 +2473,37 @@ companion object {
          *   name  落盘文件名（可选；空则按 key + 时间戳自动生成）
          */
         const val ASSET_PREFIX = "\uE00DASSET\uE00D"
+
+        /**
+         * 点按 commit 前缀：以它开头 = 音效播放通道（JSON，见 [playPluginAudio]）。
+         *
+         * 【为什么必须有这条通道】插件沙箱只能产出文本/图片/文件，**没有音频播放能力**，
+         * 也没有取回二进制字节的途径（net 通道只回文本）。音乐键盘这类插件要「按下就
+         * 出声」，只能把音频文件打进包，由宿主代播。
+         *
+         * 参数（JSON）：
+         *   name   插件目录内的音频文件名（mp3/wav/ogg/m4a，安装时已过白名单）
+         *   volume 可选，0.0–1.0，缺省 1.0
+         *   rate   可选，0.5–2.0 播放速率，缺省 1.0（音高随之变化，用于变调）
+         *   loop   可选，true 时循环（长按持续音/背景音），缺省 false
+         *
+         * 【安全边界】文件名不允许带路径分隔符（防穿越），且必须真实存在于插件目录内。
+         * 宿主不解释「这是乐器还是音效」——插件想发什么音频就发什么。
+         */
+        const val SOUND_PREFIX = "\uE00ESOUND\uE00E"
+        /**
+         * 点按 commit 前缀：以它开头 = 外链打开通道（v1.5）。
+         * commit 内容 = OPEN_URL_PREFIX + 完整 URL（http/https）。
+         *
+         * 【为什么有这条通道】插件响应里可能出现视频、网页等面板装不下的内容——
+         * 面板内嵌播放器既重又越权（浏览器/播放器就是干这个的），转交系统打开。
+         * ACTION_VIEW 会按 URL 类型分派：视频链接给播放器/浏览器，网页给浏览器。
+         *
+         * 【安全边界】只放行 http/https；setPackage 不指定，由系统chooser分派。
+         */
+        const val OPEN_URL_PREFIX = "\uE00FOPENURL\uE00F"
+        /** 点按 commit 前缀：以它开头 = 插件表单窗口通道（JSON {"kind":...}）。
+         *  宿主拉起顶部小窗 TodoFormActivity，用户填完提交后经静态字段回传。 */
+        const val FORM_PREFIX = "\uE011TODOFORM\uE011"
     }
 }

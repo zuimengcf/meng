@@ -1227,6 +1227,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val uid = currentInputBinding.uid
         val pkgName = pkgNameCache.forUid(uid)
         Timber.d("onBindInput: uid=$uid pkg=$pkgName")
+        currentPkg = pkgName // 快照给插件面板（ctx.pkg → 自动打卡）
         postFcitxJob {
             // ensure InputContext has been created before focusing it
             activate(uid, pkgName)
@@ -1310,6 +1311,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         Timber.d("onStartInputView: restarting=$restarting")
+        // TODO 插件的到期提醒 tick：键盘每次弹出时检查一次（不做后台闹钟，
+        // 严格符合「打开输入法后提醒」语义）。读 store.json → 调插件 tick →
+        // 按 notifyStyle 设置分流 toast / dialog。
+        if (!restarting) {
+            postFcitxJob { org.fcitx.fcitx5.android.plugin.PluginHost.todoTick() }
+        }
         // 部分 ROM 会漏发剪贴板变化回调：键盘弹出时补查一次（按系统时间戳去重，不会重复记录）。
         if (!restarting) org.fcitx.fcitx5.android.data.clipboard.ClipboardManager.recheckPrimaryClip()
         // 词库同步：键盘显示期间不触发 Rime 合并（fcitx5-rime 的 sync 会结束输入会话，吞掉未上屏内容）
@@ -1330,6 +1337,11 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         // 之后每次敲括号只是查一次内存表。放协程里做，不拖慢键盘显示。
         lifecycleScope.launch {
             org.fcitx.fcitx5.android.input.pair.AutoPairConfig.preload()
+        }
+        // 按键发声预热：同理，把「按键 → 音频」映射拉进内存、采样灌进 SoundPool。
+        // 音乐键盘插件没装/关掉时这一步什么都不做（映射为空），零成本。
+        lifecycleScope.launch {
+            org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.preload(this@FcitxInputMethodService)
         }
         if (inputDeviceMgr.evaluateOnStartInputView(info, this)) {
             // because onStartInputView will always be called after onStartInput,
@@ -1722,5 +1734,8 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         @Volatile
         var instance: FcitxInputMethodService? = null
             private set
+        /** 当前绑定输入的应用包名（onBindInput 快照），面板插件经 ctx.pkg 读取做自动打卡。 */
+        @Volatile
+        var currentPkg: String? = null
     }
 }

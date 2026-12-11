@@ -100,6 +100,8 @@ object NetForwarder {
     private const val MAX_RESPONSE_BYTES = 4L * 1024 * 1024
     private const val MAX_REQUEST_BYTES = 2L * 1024 * 1024
     private const val MAX_REQUESTS_PER_ROUND = 8
+    /** 重定向手动跟随上限：图床/短链两三跳是常态，5 跳足以覆盖，超了多半是环。 */
+    private const val MAX_REDIRECTS = 5
     /** 滑动窗口限额：60s 内每插件请求数 / 累计下载字节 */
     private const val QUOTA_WINDOW_MS = 60_000L
     private const val QUOTA_WINDOW_REQ = 30
@@ -383,17 +385,51 @@ object NetForwarder {
             return result
         }
         val reqBytes = req.body?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L
-        // 【重试策略】只重试「连接阶段失败」，绝不重试「读取超时」。
-        // 判定依据见 RETRY_ON_CONNECT_FAILURE 的注释；实现上靠 attempt() 返回的
-        // retryable 标记，而不是靠猜异常文案（文案会随 Android 版本与厂商 ROM 变）。
+        // 【重定向手动跟随】图床/短链 302 是常态，不跟随会让用户看到空面板。
+        // 但不能开 instanceFollowRedirects——那会在 HttpURLConnection 内部再开
+        // 连接，我们拿不到引用，异常时泄漏。做法：单跳 attemptOnce 保持不变
+        // （每跳连接照常 finally 释放），在这里按 Location 换 URL 重发：
+        // 上限 MAX_REDIRECTS 跳防环；303/302/301 到 GET 的语义修正按 RFC；
+        // 每跳的 URL 记进 result.redirectedFrom，插件与用户都能看到跳了哪。
+        var curUrl = req.url
+        var curMethod = req.method
+        var curBody = req.body
+        var redirects = mutableListOf<String>()
         var attempt = 0
         while (true) {
-            val outcome = attemptOnce(req, timeoutMs, isCancelled)
+            val hopReq = if (redirects.isEmpty()) req else NetRequest(
+                id = req.id, url = curUrl, method = curMethod, headers = req.headers, body = curBody
+            )
+            val outcome = attemptOnce(ctx, pluginId, hopReq, timeoutMs, isCancelled)
+            // 3xx 且带 Location 且还有跳数额度 → 换 URL 继续（跳出重试判定，直接下一跳）
+            if (outcome.status in 300..399 && outcome.location != null && redirects.size < MAX_REDIRECTS) {
+                val next = runCatching {
+                    java.net.URL(java.net.URL(curUrl), outcome.location).toString()
+                }.getOrNull()
+                if (next == null || next == curUrl) {
+                    // Location 解析失败或自指 → 当终态如实回报，不再跟随
+                    redirects.add("(unresolvable: ${outcome.location.take(120)})")
+                    quotaRecord(pluginId, outcome.bodyBytes)
+                    record(pluginId, req, target, outcome.status, reqBytes, outcome.bodyBytes, started, null)
+                    result.put("status", outcome.status).put("body", outcome.body)
+                    result.put("redirectedFrom", org.json.JSONArray(redirects))
+                    return result
+                }
+                redirects.add(curUrl)
+                curUrl = next
+                // 303 一律转 GET；301/302 历史上浏览器也把 POST 转 GET（RFC 9110 认可的现状）
+                if (outcome.status == 303 || (outcome.status in 301..302 && curMethod != "GET" && curMethod != "HEAD")) {
+                    curMethod = "GET"; curBody = null
+                }
+                continue
+            }
             if (outcome.status > 0) {
                 // 拿到 HTTP 状态码（含 4xx/5xx）：请求已经完整往返，重试无意义
                 quotaRecord(pluginId, outcome.bodyBytes)
                 record(pluginId, req, target, outcome.status, reqBytes, outcome.bodyBytes, started, null)
                 result.put("status", outcome.status).put("body", outcome.body)
+                // 受控跟随过的跳转链如实回传（首跳后才有）
+                if (redirects.isNotEmpty()) result.put("redirectedFrom", org.json.JSONArray(redirects))
                 if (outcome.truncated) {
                     result.put("truncated", true)
                     result.put("truncatedAt", outcome.bodyBytes)
@@ -433,6 +469,8 @@ object NetForwarder {
         /** 是否值得再试：仅「连接建立阶段」失败为 true。
          *  读取超时为 false——对端已经在处理，重发等于重复计费。 */
         val retryable: Boolean = false,
+        /** 3xx 时对端的 Location 头（原样，可能是相对路径），无则为 null。 */
+        val location: String? = null,
     )
 
     /** 真正发一次请求。任何路径都保证连接被释放（finally）。
@@ -442,6 +480,8 @@ object NetForwarder {
      *  不掐断的话，被取消的那条链仍会把请求发完、耗时计费，并继续占着连接池
      *  ——这正是「两条链同时失败」的成因之一。 */
     private fun attemptOnce(
+        ctx: android.content.Context,
+        pluginId: String,
         req: NetRequest,
         timeoutMs: Long,
         cancelled: (() -> Boolean)? = null,
@@ -477,6 +517,25 @@ object NetForwarder {
             val hasBody = req.body != null &&
                 req.method !in setOf("GET", "HEAD", "DELETE", "OPTIONS")
             for ((k, v) in req.headers) conn.setRequestProperty(k, v)
+            // 会话 Cookie（v1.6）：插件目录 cookies.json 按 host 存了 WebView 挑战页
+            // 通过后的会话（cf_clearance 等）。同 host 请求自动附带，插件不用也不该
+            // 自己摸 Cookie 文件——宿主代管，边界清晰：WebView 攒的会话只回喂给
+            // 攒它的那个 host，跨域不泄露。
+            runCatching {
+                val host = java.net.URI(req.url).host
+                if (!host.isNullOrEmpty()) {
+                    val f = java.io.File(
+                        java.io.File(ctx.filesDir, "plugins/$pluginId"), "cookies.json"
+                    )
+                    if (f.isFile) {
+                        val ck = org.json.JSONObject(f.readText(Charsets.UTF_8))
+                            .optString(host, "")
+                        if (ck.isNotEmpty() && req.headers.keys.none { it.equals("Cookie", true) }) {
+                            conn.setRequestProperty("Cookie", ck)
+                        }
+                    }
+                }
+            }
             // hasBody 的定义里已经含 req.body != null，这里不再重复判断
             // （重复判断会被编译器报 "Condition is always 'true'"）。
             // 用 val 固定 payload：Smart cast 在闭包里不生效，直接取值最清楚。
@@ -495,9 +554,26 @@ object NetForwarder {
                 return Attempt(error = "cancelled", retryable = false)
             }
             val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            // 二进制图片响应（Content-Type: image/*）：直接 base64 成 data URI 回喂。
+            // 字符串通道会把字节搅成乱码，插件侧 detectImage 恰好原生认 data URI
+            // → 自动走 imageData 直插通道，点按即可上屏。这才是图床 API 的正确出口。
+            val ctype = (conn.getHeaderField("Content-Type") ?: "").lowercase()
+            if (status in 200..299 && ctype.startsWith("image/")) {
+                val raw = conn.inputStream.use { readBoundedBytes(it, MAX_RESPONSE_BYTES) }
+                val b64 = android.util.Base64.encodeToString(raw.first, android.util.Base64.NO_WRAP)
+                val ext = ctype.removePrefix("image/").substringBefore(';').trim()
+                return Attempt(
+                    status = status,
+                    body = "data:image/${if (ext.isEmpty()) "png" else ext};base64,$b64",
+                    bodyBytes = raw.second,
+                    truncated = raw.second >= MAX_RESPONSE_BYTES,
+                )
+            }
             val read = stream?.use { readBounded(it, MAX_RESPONSE_BYTES) }
                 ?: Triple("", 0L, false)
-            Attempt(status = status, body = read.first, bodyBytes = read.second, truncated = read.third)
+            // 3xx：取 Location 供上层手动受控跟随（见 executeOne 的跳转循环）。
+            val loc = if (status in 300..399) conn.getHeaderField("Location") else null
+            Attempt(status = status, body = read.first, bodyBytes = read.second, truncated = read.third, location = loc)
         } catch (e: Exception) {
             // reachable 的判定：只有「一个字节都没读到且还没拿到状态码」才算连接失败。
             // 这是重试的安全边界：一旦收到过响应头/响应体，对端已经产出结果，
@@ -658,6 +734,21 @@ object NetForwarder {
      *  另外：截断点可能切在一个多字节 UTF-8 字符中间，会让解码出现
      *  替换字符（�）。这里向前回退到字符边界，保证截断后的文本仍是
      *  合法 UTF-8。 */
+    /** 字节版受限读取（图片等二进制响应用，不做 UTF-8 解码）。 */
+    private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Long): Pair<ByteArray, Long> {
+        val baos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        input.use { ins ->
+            while (total < maxBytes) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                baos.write(buf, 0, n)
+                total += n
+            }
+        }
+        return Pair(baos.toByteArray(), total)
+    }
     private fun readBounded(input: java.io.InputStream, maxBytes: Long): Triple<String, Long, Boolean> {
         val baos = java.io.ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)

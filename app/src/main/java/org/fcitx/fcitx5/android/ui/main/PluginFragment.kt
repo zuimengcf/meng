@@ -169,9 +169,61 @@ class PluginFragment : PaddingPreferenceFragment() {
             if (!force && detected == newDetected && lastAppPluginSig == newSig) return@launch
             detected = newDetected
             lastAppPluginSig = newSig
+            // 【滚动位置】整屏替换 preferenceScreen 会扔掉 RecyclerView 里所有
+            // 已绑定的 ViewHolder，滚动位置随之归零。而这里的重建非常容易被触发：
+            // 从插件详情页返回（改了开关 → 签名变）、装完插件、sync 追赶……
+            // 用户滑到第 30 个插件、点进去看一眼再退回来，就回到顶部了。
+            // 所以替换前后各做一次「记位置 / 回位置」，让内容更新与阅读位置解耦。
+            val keep = captureScrollState()
             preferenceScreen = createPreferenceScreen(newSynced, appPlugins)
+            restoreScrollState(keep)
             // 引擎若尚未完成本次 sync，挂上追赶刷新；已 sync 则无操作
             armSyncWatcher()
+        }
+    }
+
+    /** 列表当前滚动位置：第一个可见项下标 + 它被顶掉的高度 */
+    private data class ScrollAnchor(val position: Int, val offset: Int)
+
+    /**
+     * 记下当前滚动位置。
+     *
+     * 用 `firstVisibleItemPosition` 而不是 `computeVerticalScrollOffset`：
+     * 后者是像素值，替换后条目高度可能因内容变化（比如多了「故障」副标题）
+     * 而不同，同样的像素值会落到别的条目上。用「第几个 + 相对偏移」才能
+     * 保证替换后看到的还是同一批插件。
+     *
+     * 视图还没建好（首次进页面，onCreatePreferences 阶段）时返回 null。
+     */
+    private fun captureScrollState(): ScrollAnchor? {
+        val rv = runCatching { listView }.getOrNull() ?: return null
+        val lm = rv.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager
+            ?: return null
+        val pos = lm.findFirstVisibleItemPosition()
+        // NO_POSITION / 空列表：没有可保存的位置
+        if (pos == androidx.recyclerview.widget.RecyclerView.NO_POSITION) return null
+        val child = lm.findViewByPosition(pos) ?: return ScrollAnchor(pos, 0)
+        return ScrollAnchor(pos, child.top - rv.paddingTop)
+    }
+
+    /**
+     * 回滚到 [anchor] 记下的位置。
+     *
+     * 必须 post 到下一个消息：`preferenceScreen = ...` 只是换了 adapter 的数据源，
+     * 此刻新 adapter 还没绑任何条目，立刻 scrollToPositionWithOffset 会被随后的
+     * 首次 layout 覆盖掉。post 保证在布局之后执行。
+     *
+     * 越界保护：新列表比旧列表短时（插件被卸载）夹到最后一个，不抛异常也不跳到顶部。
+     */
+    private fun restoreScrollState(anchor: ScrollAnchor?) {
+        if (anchor == null) return
+        val rv = runCatching { listView }.getOrNull() ?: return
+        rv.post {
+            val lm = rv.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager
+                ?: return@post
+            val count = lm.itemCount
+            if (count <= 0) return@post
+            lm.scrollToPositionWithOffset(anchor.position.coerceAtMost(count - 1), anchor.offset)
         }
     }
 
