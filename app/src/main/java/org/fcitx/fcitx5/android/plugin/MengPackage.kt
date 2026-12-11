@@ -24,9 +24,23 @@ import java.util.zip.ZipFile
  */
 object MengPackage {
     const val ENTRY_MANIFEST = "manifest.json"
+    /**
+     * 插件自绘图标的固定条目名（包根目录）。
+     *
+     * 【为什么固定名而不是让 manifest 指定路径】固定名让「有没有图标」变成一句话
+     * 就能答的问题，也把攻击面收到一个文件：宿主只解析这一份 XML。
+     */
+    const val ENTRY_ICON = "icon.xml"
+    /** icon.xml 的体积上限（与 PluginIcons 的加载上限一致） */
+    private const val MAX_ICON_XML = 1024L * 1024L
     private val ALLOWED_ENTRIES = setOf(
         "manifest.json", "rules.json", "pinyin.json", "plugin.js",
         "data.json", "dict.txt", "README.txt", "README.md", "LICENSE", "LICENSE.txt",
+        // 插件自绘图标：Android vector XML，固定名 icon.xml（平铺在包根目录）。
+        // 与宿主内置图标同一种格式（vector），由 PluginIcons.loadOwn 解析；
+        // 只认这一个固定名 —— 允许任意 xml 等于把插件的 XML 解析器交给包作者，
+        // 那是一次不必要的攻击面扩张。
+        ENTRY_ICON,
     )
     // 词典分类文件：dict.txt / dict_cn.txt / dict_en.txt / dict_hot.txt / dict_acg.txt ...
     // 宿主支持多个分类词典文件（用户「分类储存，不单文件」需求），全部并入统一索引。
@@ -80,6 +94,15 @@ object MengPackage {
         val pinyinJson: String?
         val pluginJs: String?
         val dataJson: String?
+        /**
+         * 插件自绘图标（包根目录 icon.xml，Android vector）。
+         *
+         * 【为什么整份读进内存而不是流式落盘】矢量图是几 KB 级的文本，
+         * 装进字符串既不占内存，也让「包内到底有没有图」这件事在写入前
+         * 就能确证（下面的 if (iconXml != null) 才写文件）。
+         * 大块资产（词典、音频、贴纸）才需要 copyBounded 那套流式路径。
+         */
+        val iconXml: String?
         // 词典分类文件（dict.txt / dict_*.txt）：只标记条目名，不整读进堆（流式拷贝落盘）
         val dictEntries = mutableListOf<String>()
         // 图片资产（贴纸包插件）：png/jpg/webp/gif，流式拷贝落盘
@@ -129,6 +152,13 @@ object MengPackage {
                 pluginJs = jsEntry?.let { zip.getInputStream(it).bufferedReader().use { it.readText() } }
                 val dEntry = zip.getEntry("data.json")
                 dataJson = dEntry?.let { zip.getInputStream(it).bufferedReader().use { it.readText() } }
+                // 自绘图标：同 manifest 一样整份读进来（体积在校验时已按白名单通过，
+                // 这里再兜一道 1MB 上限，避免有人把白名单项塞成几 MB 的「图标」）
+                val iEntry = zip.getEntry(ENTRY_ICON)
+                iconXml = iEntry?.let { e2 ->
+                    if (e2.size > MAX_ICON_XML) null
+                    else zip.getInputStream(e2).bufferedReader().use { it.readText() }
+                }
             }
         } catch (e: Exception) {
             return InstallResult(false, error = "not a valid .meng package")
@@ -266,6 +296,11 @@ object MengPackage {
             if (pinyinJson != null) File(tmpDir, "pinyin.json").writeText(pinyinJson)
             if (pluginJs != null) File(tmpDir, "plugin.js").writeText(pluginJs)
             if (dataJson != null) File(tmpDir, "data.json").writeText(dataJson)
+            // 自绘图标（可选）：与 manifest 一起进临时目录。
+            // 【升级语义】新包不带 icon.xml → 旧图随目录整体替换一起消失，
+            // 插件自动退回 manifest.icon 的内置图。这是对的：包内容即真相，
+            // 否则「撤掉自绘图」反而需要用户手动清理文件。
+            if (iconXml != null) File(tmpDir, ENTRY_ICON).writeText(iconXml)
             if (dictEntries.isNotEmpty()) {
                 // 所有 dict_*.txt 分类文件流式拷贝（不整读进堆）：从 zip 直接写到临时目录
                 ZipFile(file).use { zip ->
@@ -321,6 +356,9 @@ if (imageEntries.isNotEmpty()) {
                 }
                 if (dataJson != null) {
                     File(tmpDir, "data.json").copyTo(File(dir, "data.json"), overwrite = true)
+                }
+                if (iconXml != null) {
+                    File(tmpDir, ENTRY_ICON).copyTo(File(dir, ENTRY_ICON), overwrite = true)
                 }
                 for (name in dictEntries) {
                     File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
@@ -547,12 +585,37 @@ if (imageEntries.isNotEmpty()) {
                                         }
                                     }
                                 } ?: emptyList(),
+                                // 动态选项来源（type="dynamic" 时用）：点开设置项现拉列表
+                                optionsFrom = so.optJSONObject("optionsFrom")?.let { oo ->
+                                    val u = oo.optString("url", "")
+                                    if (u.isEmpty()) null else PluginOptionSource(
+                                        url = u,
+                                        headers = oo.optJSONObject("headers")?.let { ho ->
+                                            buildMap {
+                                                val it = ho.keys()
+                                                while (it.hasNext()) {
+                                                    val k = it.next()
+                                                    put(k, ho.optString(k, ""))
+                                                }
+                                            }
+                                        } ?: emptyMap(),
+                                        list = oo.optString("list", ""),
+                                        valueField = oo.optString("valueField", ""),
+                                        labelField = oo.optString("labelField", ""),
+                                        labelFallbackField = oo.optString("labelFallbackField", ""),
+                                        timeoutMs = oo.optLong("timeoutMs", 10_000L)
+                                            .coerceIn(1_000L, 60_000L),
+                                    )
+                                },
                             )
                         )
                     }
                 }
             } ?: emptyList(),
             icon = o.optString("icon").ifEmpty { null },
+            // 图标是否跟随主题上色（默认 true）。插件自绘多色图标要关掉，
+            // 否则会被 setTint 抹成单色剪影。
+            iconTint = o.optBoolean("iconTint", true),
             // 接管的引擎条目：statusAreaHide:["context_reorder","abbrev"] →
             // 「更多」面板里这些 fcitx action 隐去（插件面板已收纳同一批开关）。
             // 只收字符串，去掉空白与空项；通配规则由 StatusAreaOrder 解释，宿主这里不校验。

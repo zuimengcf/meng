@@ -43,49 +43,44 @@ object OfficialFingerprints {
      * 旧版本行留着没有意义：装旧包的人本来就该看到「第三方」。
      */
     private val Fingerprints: Map<String, String> = mapOf(
-        // ai-assistant v1.14：新增 Tavily/Brave/Serper/Exa/Firecrawl/Jina 搜索与
-        // OpenAI/Claude/Gemini/Grok/Mistral/Groq/OpenRouter/Together 模型；
-        // 每家认证头/入参/响应逐一对齐；降级只在 408/429/5xx/传输层换家
-        "ai-assistant:1014000" to "5bc0fbaa13dbc2fd526b5b0a5ab63ee563bf98644c0de737ce95cbc12bd080d6",
-        // art-symbols v2.1：标签压到 ≤4 字（宿主页签平分屏宽，第 5 字起被裁）、
-        // 中文题签并入花体题签、链纹纹章并入分隔链纹、删掉与网名装饰重复的一条模板
-        "art-symbols:2001000" to "fd556f936900fb7ae250093b42784cfdefde3cf75d465a3db9e80ab314d79fb0",
-        // auto-pair v1.3
-        "auto-pair:1003000" to "42d546a9c3846579c288588e41fdcac71eaafdafd4f94dbd603e28a86baf6058",
-        // barcode v1.10
-        "barcode:1010000" to "6f51ec580f5694eb9c6e6307e84a1f0f9990cc5ff4c5d1a66f055bef51dfb341",
-        // link-tools v1.7：v1.6.1/1.6.2 两个每夜版合并入正式版
-        "link-tools:1007000" to "b3227f59802aa74cbfd8db7f45a2098ad4d8a6182c14e0a10d532361024128ba",
-        // juxueli v1.0
-        "juxueli:1000000" to "6b8d22dff44c13f37799ef8b8095012c9b0d00af7be0e74210a9beacee573eb2",
-        // repeater v1.2
-        "repeater:1002000" to "c47b27dce82343be8df27f897ccff784a2a1e323dc4d5b9ed423806b10ea6ce4",
-        // smart-dict v1.2
-        "smart-dict:1002000" to "05d716f055d3ecc6570bd5f7dcd2befd00c2f9f269873f2bd3bdcb4a6bf81ddc",
-        // smart-phrases v1.14
-        "smart-phrases:1014000" to "fd7093ab2d5a132ba8029b02d69f3ed8eef60b54fad0096a9d2d279851c52756",
-        // stickers-tieba v1.5
-        "stickers-tieba:1005000" to "3e68397ebfb66ed86dcf7c73258efdbc7972f6ffe39ba9aafee06e8b2371c3c8",
-        // text-to-file v1.8：首行颜色指令/渐变(含角度)/背景图；v1.7.1 修句尾颜色词被当背景色；
-        // v1.8 颜色语义定稿（句首管整图背景、正文颜色词管其前方那段、一段一色取最后一个）
-        "text-to-file:1008000" to "75a2f8c462a362eb7d0971ea8aea78c1537586da2abb018ada202f604c6f815e",
-        // text-tools v1.2
-        "text-tools:1002000" to "69cd665a277ba77c0d1421d6ee42babb9a469857a847431dbad5248cb49f839b",
-        // tts-voice v1.4
-        "tts-voice:1004000" to "2357575d145cd3e8fb642dbcd1fedade9aaac8dfdc919af9359b59e7351f3eeb",
-        // api-console v2.1：接口列表（profiles 多条目），点哪个就发哪个；
-        // {text}/{text:json}/{text:url} 变量扩展到地址/请求头/请求体三处模板
-        "api-console:2001000" to "c3a759944edba13bad66377d5f2e051b7536423043655bc9d89aa1321565040a",
-        // dreamworks v1.0：天气/汇率/股票/虚拟币；v1.0.1 起「默认城市」设置项真正生效
-        "dreamworks:1000000" to "a6330eaeb4eb0afd15c12eee6d5c853537d85b4554de65c8ba9d46530fbb312b",
-        // music-keyboard v2.0：不再自绘键盘面板，改为按键发声（apiVersion 4 / KeySound 钩子）
-        "music-keyboard:2000000" to "9c47c3640e712bd41295bc9c8651220de74f8759c36139ae98356f27901ff885",
-        // todo v1.1：首屏改为「快速添加 + 今日概览 + 提醒/任务直出」，空列表给上手引导
-        "todo:1001000" to "091a97f6c5198afc50579811b3d0c6c175cf7ad5591769ec26820a0f9aeb857e",
-        // translate v2.0：中英日韩互译 + 双语/三语显示，面板内可直接改引擎/目标语言/样式
-        "translate:2000000" to "e163f6f08cc30c094a8ac3fd0c8f3c33bc837540d51f02fc75e1e3b821a3f3b3",
-        // wanxiang-assistant v1.14：v1.12/1.13/1.13.1 累积后合入正式版
-        "wanxiang-assistant:1014000" to "8631ec5c15291c9bf912846c9baa454cc6bc8b0c732b6543184391e444d004c5",
+        // ai-assistant v1.15（图标 smart_toy）
+        "ai-assistant:1015000" to "ce99fcc30aa002a4b6898e5fb6a042c71549b34b5d5f374912f203d2d22eeaac",
+        // api-console v2.2（图标 terminal）
+        "api-console:2002000" to "7c61ddc9297e649947cdf2207c0fda55404ef00730de7db5f8770969ab5c4247",
+        // art-symbols v2.2（图标 style）
+        "art-symbols:2002000" to "aae295a3f27b82fe7e5f1697e93f724a87361f8f33f6485b2527d87748f571de",
+        // auto-pair v1.4（图标 format_quote）
+        "auto-pair:1004000" to "78d1a6a4dfffb8de93202503d63d28eb126755d21cffb0b06af52d70fb793327",
+        // barcode v1.11（图标 qr_code）
+        "barcode:1011000" to "d41533928def24c1da5bd9d58e07f23cdedae52096432f6a00da040578dcf006",
+        // dreamworks v1.1（图标 auto_fix_high）
+        "dreamworks:1001000" to "6d01dd16a6ec8cf93fddd9e9d4bc419303a00dc5464174e4855c3dec43503c3e",
+        // juxueli v1.1（图标 gif）
+        "juxueli:1001000" to "fc1db756593397b0dabeb1065ade081ebb1e93b3c362575722ac567d0d8ceada",
+        // link-tools v1.8（图标 insert_link）
+        "link-tools:1008000" to "c4f5ceabdcb744da2c5dbd71a14ae505450e3d9e240770bec3f2f25fbc2f14a6",
+        // music-keyboard v2.1（图标 piano）
+        "music-keyboard:2001000" to "d8911454d2d0c44b21b3a3378a210d81cff309122f0b7488a5823ff2fc8d9ba4",
+        // repeater v1.3（图标 repeat）
+        "repeater:1003000" to "81740041fb4288b537b617f8381cbbeeba516fd76128b4b0de28323f303fb7ad",
+        // smart-dict v1.3（图标 library_books）
+        "smart-dict:1003000" to "f26656acf1012532522182f3bc29b31fc75412db03c5de34104b21bd3bad8505",
+        // smart-phrases v1.15（图标 text_snippet）
+        "smart-phrases:1015000" to "98308c3ac60e137c510cdccd1fb026f2d0cb7d3e946e4873b0a3d3f09b3b44f8",
+        // stickers-tieba v1.6（图标 add_reaction）
+        "stickers-tieba:1006000" to "821d6eb480bceb95da090a6a771166fe7c012b7d0f243bc6054f46fd83a987d1",
+        // text-to-file v1.9（图标 description）
+        "text-to-file:1009000" to "0027ebaebcc21c8acb7c2696a0d845196d0920bfb4bcfb551aa0818859844d5b",
+        // text-tools v1.3（图标 text_format）
+        "text-tools:1003000" to "cafb602c4671e4efe7741b4c78c7e41f335c2293652cdb2b3a8d09ccc4f46270",
+        // todo v1.2（图标 checklist）
+        "todo:1002000" to "2a33858a6ae5da96da8994e738f7aa0ef52547ed3b5a11fd37492d8a1e2f1209",
+        // translate v2.2（图标 translate）
+        "translate:2002000" to "b0f0347644085684fd23e62a61e86d729a2ae749dd05c2c518776cd5c814bccb",
+        // tts-voice v1.6（图标 record_voice_over）
+        "tts-voice:1006000" to "52a6738c2d742fd0ff7026acb87e0e0266f2cd0555526c08618a8a3d4464eeb0",
+        // wanxiang-assistant v1.15（图标 widgets）
+        "wanxiang-assistant:1015000" to "00db2d5fd6ebab829d9fda3a81d39d862f3dc62dc52a470cafce9015ce8ba1ed",
     )
     /** 包指纹是否命中官方表（id + 版本 + 指纹三方一致；每夜版一律不查表） */
     fun isOfficial(pluginId: String, version: Int, fingerprint: String): Boolean =

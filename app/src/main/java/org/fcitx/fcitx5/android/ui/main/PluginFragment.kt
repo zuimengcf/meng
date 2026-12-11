@@ -395,7 +395,11 @@ class PluginFragment : PaddingPreferenceFragment() {
                         val officialTag = if (m.versionText.trim().split('.', '-', '+').let { segs -> segs.size < 3 }) {
                             if (org.fcitx.fcitx5.android.plugin.OfficialFingerprints.isOfficialId(m.id)) " · 官方" else ""
                         } else ""
-                        addPreference("${m.name}$officialTag  v${m.versionText.ifEmpty { m.version.toString() }}", stateText, icon = m.iconRes()) {
+                        addPreference(
+                            "${m.name}$officialTag  v${m.versionText.ifEmpty { m.version.toString() }}",
+                            stateText,
+                            icon = m.iconDrawable(requireContext())
+                        ) {
                             navigateWithAnim(org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute.PluginDetail(m.id))
                         }
                     }

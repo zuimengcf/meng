@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.utils
 
 import android.content.Context
+import android.graphics.drawable.Drawable
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.preference.Preference
@@ -58,6 +59,29 @@ fun PreferenceGroup.addPreference(
     onClick: (() -> Unit)? = null
 ) {
     addPreference(Preference(context).apply { setup(title, summary, icon, onClick) })
+}
+
+/**
+ * 同上，但图标直接给 Drawable 实例。
+ *
+ * 【为什么必须单开一个重载】插件图标可以是「插件包里自带的 icon.xml」，
+ * 它没有资源 id，只有解析出来的 Drawable（见 PluginIcons）。老重载只收
+ * `@DrawableRes Int`，遇到自带图标就只能丢图标或退回默认图——那是假的「支持自绘」。
+ * 两套图标走同一个视觉处理（统一 setTint 到 colorControlNormal），
+ * 深色/浅色主题下表现一致。
+ */
+fun PreferenceGroup.addPreference(
+    title: String,
+    summary: String? = null,
+    icon: Drawable?,
+    onClick: (() -> Unit)? = null
+) {
+    addPreference(Preference(context).apply {
+        setup(title, summary, null, onClick)
+        setIcon(icon?.apply {
+            setTint(context.styledColor(android.R.attr.colorControlNormal))
+        })
+    })
 }
 
 /** 同上，但返回创建的 Preference——保存设置后就地更新 summary 用（不重建整屏） */

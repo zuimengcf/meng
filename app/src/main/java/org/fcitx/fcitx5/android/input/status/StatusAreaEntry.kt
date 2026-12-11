@@ -4,9 +4,13 @@
  */
 package org.fcitx.fcitx5.android.input.status
 
+import android.content.Context
+import android.graphics.drawable.Drawable
 import androidx.annotation.DrawableRes
+import androidx.core.content.ContextCompat
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.Action
+import org.fcitx.fcitx5.android.ui.main.PluginIcons
 
 sealed class StatusAreaEntry(
     val label: String,
@@ -31,12 +35,47 @@ sealed class StatusAreaEntry(
      */
     abstract val orderKey: String
 
+    /**
+     * 取本条目要显示的图标。
+     *
+     * 【为什么统一放在这里】三个消费方（输入法状态格、排序页列表）各自写过一遍
+     * 「icon != 0 就拿资源」的判断，加上插件自带图之后每处都要多一个分支。
+     * 收敛成一个方法：自带图优先，没有才回退资源 id，两边行为天然一致。
+     */
+    fun drawable(ctx: Context): Drawable? {
+        val a = this as? Android
+        val own = a?.iconDrawable
+        if (own != null) {
+            // 【为什么要 constantState.newDrawable】同一个 Drawable 实例被 setTint
+            // 改过颜色后，任何再拿到它的地方都会继承那个颜色。自带图是每格一份
+            // 新实例（pluginEntries 每次重建），但排序页与状态区可能在同一帧内
+            // 先后取同一个 entry 的图——不隔离就是「一处选中，另一处跟着变色」。
+            // newDrawable 复制一份独立实例，mutate 保证上色不写回原图。
+            return own.constantState?.newDrawable(ctx.resources)?.mutate() ?: own.mutate()
+        }
+        return icon.takeIf { it != 0 }?.let { ContextCompat.getDrawable(ctx, it) }
+    }
+
     class Android(
         label: String,
         icon: Int,
         val type: Type,
         active: Boolean = false,
-        val pluginId: String? = null
+        val pluginId: String? = null,
+        /**
+         * 插件自带图标（包内 icon.xml 解析出来的 Drawable）。
+         *
+         * 【为什么要单开一个字段】自有图标是**文件**不是资源，没有资源 id，
+         * 而 [icon] 是 `@DrawableRes Int`。若强行把自带图也塞进资源 id 里，
+         * 就等于逼宿主在运行时把文件"注册"成资源——做不到。
+         * 两个字段并存：[iconDrawable] 非空优先用它，否则回退 [icon]。
+         */
+        val iconDrawable: Drawable? = null,
+        /**
+         * 图标是否跟随主题上色（manifest.iconTint，仅对自带图有意义）。
+         * 多色自绘图标声明 false，宿主原样显示。
+         */
+        val iconTint: Boolean = true
     ) : StatusAreaEntry(label, icon, active) {
         enum class Type {
             InputMethod,
@@ -62,6 +101,36 @@ sealed class StatusAreaEntry(
     }
 
     companion object {
+        /**
+         * 构造插件条目：自动处理「自带图标 vs 内置图标」。
+         *
+         * 【为什么收敛到一处】两个调用方（输入法「更多」面板、主应用排序页）
+         * 都要拿到同一种条目，若各自写一遍「先看自带、再查内置」的判定，
+         * 迟早有一边忘了更新，表现就是「面板有图、排序页是拼图」。
+         */
+        fun forPlugin(
+            ctx: Context,
+            id: String,
+            name: String,
+            icon: String?,
+            enabled: Boolean,
+            iconTint: Boolean = true
+        ): Android {
+            val own = PluginIcons.loadOwn(ctx, id)
+            return Android(
+                label = name,
+                // 自带图没有资源 id：置 0 并靠 iconDrawable 兜住
+                icon = if (own != null) 0 else PluginIcons.byName(icon),
+                type = Android.Type.Plugin,
+                active = enabled,
+                pluginId = id,
+                iconDrawable = own,
+                // 只有「自带图 + 声明不染色」才保持原色；
+                // 回退到内置图时必须上色，否则深色主题下就是一块黑。
+                iconTint = iconTint || own == null
+            )
+        }
+
         private fun drawableFromIconName(icon: String) = when (icon) {
             // androidkeyboard
             "tools-check-spelling" -> R.drawable.ic_baseline_spellcheck_24

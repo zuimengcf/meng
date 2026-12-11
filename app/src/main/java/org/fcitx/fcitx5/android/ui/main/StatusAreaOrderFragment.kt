@@ -193,8 +193,11 @@ class StatusAreaOrderFragment : Fragment() {
             holder.label.text = entry.label
             holder.label.setTextColor(labelColor())
             val ctx = holder.root.context
-            val d = entry.icon.takeIf { it != 0 }?.let { ContextCompat.getDrawable(ctx, it) }
-            d?.setTint(holder.label.currentTextColor)
+            // 与输入法「更多」面板同一口径：自带图标优先，回退资源 id
+            val d = entry.drawable(ctx)
+            // 多色自绘图（manifest.iconTint=false）不染色，其余跟随标签颜色
+            val noTint = (entry as? StatusAreaEntry.Android)?.iconTint == false
+            if (!noTint) d?.setTint(holder.label.currentTextColor)
             holder.icon.setCompoundDrawablesWithIntrinsicBounds(d, null, null, null)
         }
 

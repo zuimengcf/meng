@@ -39,10 +39,34 @@ data class PluginManifest(
     /** 插件自定义设置项（详情页展示+宿主存储，运行时注入插件逻辑） */
     val settings: List<PluginSetting> = emptyList(),
     /**
-     * 插件图标（可选）：宿主内置 drawable 名称（如 "text_format"、"language"）。
-     * 未声明或未知名称 → 宿主回退默认扩展图标。UI 侧按此映射 R.drawable。
+     * 插件图标（可选），两种来源，按优先级：
+     *
+     *   ① **插件自带**：包里放一个 `icon.xml`（Android vector，与宿主内置同格式），
+     *      宿主装到 files/plugins/<id>/icon.xml，显示时优先用它。
+     *      【为什么要有】图标是插件自己的表达，不该由宿主维护一张对照表——
+     *      否则每个插件想换张图，都得等宿主发版。有这一条后，插件完全自给。
+     *      ⚠️ 需要 apiVersion >= 5：apiVersion 4 的宿主包内白名单没有 icon.xml，
+     *      会把整包判为 "bad entry" 拒装。声明 5 才能让旧宿主报出可读的原因。
+     *   ② **宿主内置名**：宿主 res/drawable/ic_baseline_<名字>_24 的资源名片段
+     *      （如 "translate"、"qr_code"）。未声明或名字不存在 → 回退默认扩展图标。
+     *
+     * 解析链路见 org.fcitx.fcitx5.android.ui.main.PluginIcons。
      */
     val icon: String? = null,
+    /**
+     * 是否允许宿主给插件图标上色（默认 true）。
+     *
+     * 【为什么需要这个开关】「更多」面板与插件列表都把图标 setTint 成当前主题色，
+     * 这样深浅色主题下都看得见、启用状态也能靠颜色区分。但**插件自绘的图标
+     * 往往是多色的**（品牌色、渐变、双色人脸……），一刀切成单色等于把它画的东西
+     * 全抹掉——用户看到的是一坨纯色剪影，还以为自己画错了。
+     * 声明 iconTint:false 后宿主原样显示自带图（仍会回退到内置名解析）；
+     * 代价是这个插件在面板里不随主题变色，需要插件自己保证两种主题下都清楚。
+     *
+     * 【对内插图无效】没有自带图时，显示的仍是宿主内置单色矢量，
+     * 那种图不上色在深色主题下就是一块黑，所以内置图永远按主题上色。
+     */
+    val iconTint: Boolean = true,
     /** 词典能力声明（仅带 dict_*.txt 的插件有效，如本地词典）：
      *   defSearch = true → 宿主搜索时把释义列也纳入匹配（输入释义关键词反查词条）。
      * 宿主只提供通用能力，具体搜索行为由各插件自行声明，避免宿主写死业务逻辑。
@@ -232,6 +256,39 @@ data class PluginSetting(
      * 宿主用它自己的界面做增删改，序列化由宿主负责。
      */
     val fields: List<PluginSettingField> = emptyList(),
+    /**
+     * type="dynamic" 时的选项来源：选项不是写死的，而是点开时向服务现拉的。
+     *
+     * 【为什么需要】有些设置的可选值只有对端知道：mtts 的发音人列表由
+     * `/api/v1/voices?engine=xx` 决定，不同引擎、不同版本都不一样。写成 select
+     * 就必然过期，写成 text 就等于让用户背 API 参数——这里把「拉列表」交给宿主。
+     */
+    val optionsFrom: PluginOptionSource? = null,
+)
+
+/**
+ * 动态选项来源（type="dynamic" 设置专用）。
+ *
+ * 语义：GET [url] → 从响应 JSON 里取 [list] 指到的数组 → 每项取 [valueField]
+ * 作为存进设置的值、[labelField] 作为界面显示的文字。[headers] 里的 `{key}`
+ * 会用**同插件其它设置的值**替换（例如 token 头引用 mttsToken），[url] 同理
+ * （引擎列表要按当前选中的 engine 拉）。
+ */
+data class PluginOptionSource(
+    /** 请求地址，支持 `{设置键}` 占位 */
+    val url: String,
+    /** 附加请求头，值支持 `{设置键}` 占位 */
+    val headers: Map<String, String> = emptyMap(),
+    /** 响应里数组所在的键；留空表示响应本身就是数组 */
+    val list: String = "",
+    /** 数组每项中作为「值」的字段（如 ShortName）；留空用整项字符串 */
+    val valueField: String = "",
+    /** 数组每项中作为「显示文字」的字段（如 Name）；留空用值 */
+    val labelField: String = "",
+    /** labelField 为空时的退化字段（如 Locale），都没有就用值 */
+    val labelFallbackField: String = "",
+    /** 拉取超时（毫秒） */
+    val timeoutMs: Long = 10_000L,
 )
 
 enum class PluginState {

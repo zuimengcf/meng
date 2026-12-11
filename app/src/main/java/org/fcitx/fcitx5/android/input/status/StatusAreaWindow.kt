@@ -80,12 +80,12 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     private fun pluginEntries(): Array<StatusAreaEntry> {
         val snapshot = PluginHost.snapshot()
         return snapshot.map { info ->
-            StatusAreaEntry.Android(
+            StatusAreaEntry.forPlugin(
+                context,
+                info.manifest.id,
                 info.manifest.name,
-                info.manifest.iconRes(),
-                StatusAreaEntry.Android.Type.Plugin,
-                info.state == org.fcitx.fcitx5.android.plugin.PluginState.Enabled,
-                pluginId = info.manifest.id
+                info.manifest.icon,
+                info.state == org.fcitx.fcitx5.android.plugin.PluginState.Enabled
             )
         }.toTypedArray()
     }

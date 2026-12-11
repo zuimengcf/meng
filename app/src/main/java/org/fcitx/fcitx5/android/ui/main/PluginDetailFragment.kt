@@ -71,7 +71,8 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                     isSingleLineTitle = false
                     title = "${m.name}  v${m.versionText.ifEmpty { m.version.toString() }}"
                     summary = stateText
-                    setIcon(m.iconRes())
+                    // 插件自带 icon.xml 优先，没有则用内置名解析；两者都没有才落兜底图
+                    setIcon(m.iconDrawable(requireContext()))
                     isChecked = info.state == org.fcitx.fcitx5.android.plugin.PluginState.Enabled
                     isEnabled = info.state != org.fcitx.fcitx5.android.plugin.PluginState.Incompatible
                     setOnPreferenceChangeListener { _, newValue ->

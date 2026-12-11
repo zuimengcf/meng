@@ -109,12 +109,15 @@ class StatusAreaEntryUi(override val ctx: Context, private val theme: Theme) : U
     fun setEntry(entry: StatusAreaEntry) {
         val contentColor =
             if (entry.active) theme.genericActiveForegroundColor else theme.keyTextColor
-        if (entry.icon != 0) {
+        // 自带图标优先（无资源 id），回退资源 id；两者都没有则退化成首字符文字格。
+        // 判定统一走 entry.drawable()，排序页与这里同一口径。
+        val d = entry.drawable(ctx)
+        if (d != null) {
             icon.visibility = View.VISIBLE
             textIcon.visibility = View.GONE
-            icon.imageDrawable = ctx.drawable(entry.icon)!!.apply {
-                setTint(contentColor)
-            }
+            // 插件自绘的多色图标声明 iconTint:false → 原样显示，不染主题色
+            val noTint = (entry as? StatusAreaEntry.Android)?.iconTint == false
+            icon.imageDrawable = d.apply { if (!noTint) setTint(contentColor) }
         } else {
             icon.visibility = View.GONE
             textIcon.visibility = View.VISIBLE

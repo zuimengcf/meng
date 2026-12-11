@@ -12,6 +12,7 @@ import org.fcitx.fcitx5.android.plugin.PluginHost
 import org.fcitx.fcitx5.android.plugin.PluginManifest
 import org.fcitx.fcitx5.android.plugin.PluginState
 import org.fcitx.fcitx5.android.ui.main.iconRes
+import org.fcitx.fcitx5.android.utils.appContext
 
 /**
  * 「更多」面板手动排序：共享顺序存储 + 默认条目构建。
@@ -106,12 +107,12 @@ object StatusAreaOrder {
     /** 已安装插件条目（active 反映启用状态），顺序=注册序 */
     fun pluginEntries(): Array<StatusAreaEntry> =
         PluginHost.snapshot().map { info ->
-            StatusAreaEntry.Android(
+            StatusAreaEntry.forPlugin(
+                appContext,
+                info.manifest.id,
                 info.manifest.name,
-                info.manifest.iconRes(),
-                StatusAreaEntry.Android.Type.Plugin,
-                info.state == PluginState.Enabled,
-                pluginId = info.manifest.id
+                info.manifest.icon,
+                info.state == PluginState.Enabled
             )
         }.toTypedArray()
 
