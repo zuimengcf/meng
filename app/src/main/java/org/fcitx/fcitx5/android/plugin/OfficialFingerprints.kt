@@ -73,15 +73,15 @@ object OfficialFingerprints {
         "text-tools:1002000" to "69cd665a277ba77c0d1421d6ee42babb9a469857a847431dbad5248cb49f839b",
         // tts-voice v1.4
         "tts-voice:1004000" to "2357575d145cd3e8fb642dbcd1fedade9aaac8dfdc919af9359b59e7351f3eeb",
-        // api-console v2.0：接口从单套扁平设置改为「接口列表」（profiles 多条目），
-        // 面板点哪个接口就发哪个；旧 endpoint/method/headers 仍作为默认接口兼容读取
-        "api-console:2000000" to "454cf5f0d2838db19d1b5eaa87d0a1902c3d5700c6d8b2a7e279c14a67becc07",
+        // api-console v2.1：接口列表（profiles 多条目），点哪个就发哪个；
+        // {text}/{text:json}/{text:url} 变量扩展到地址/请求头/请求体三处模板
+        "api-console:2001000" to "c3a759944edba13bad66377d5f2e051b7536423043655bc9d89aa1321565040a",
         // dreamworks v1.0：天气/汇率/股票/虚拟币；v1.0.1 起「默认城市」设置项真正生效
         "dreamworks:1000000" to "a6330eaeb4eb0afd15c12eee6d5c853537d85b4554de65c8ba9d46530fbb312b",
         // music-keyboard v2.0：不再自绘键盘面板，改为按键发声（apiVersion 4 / KeySound 钩子）
-        "music-keyboard:2000000" to "58b2b8a7e7c66924c53632de338b4056cc32b54583649cad0cc942485bad8fc4",
-        // todo v1.0
-        "todo:1000000" to "393789629584c9300dd62aa579889af6cd55fba4bac721e8d9034f1ad499efb6",
+        "music-keyboard:2000000" to "9c47c3640e712bd41295bc9c8651220de74f8759c36139ae98356f27901ff885",
+        // todo v1.1：首屏改为「快速添加 + 今日概览 + 提醒/任务直出」，空列表给上手引导
+        "todo:1001000" to "091a97f6c5198afc50579811b3d0c6c175cf7ad5591769ec26820a0f9aeb857e",
         // translate v2.0：中英日韩互译 + 双语/三语显示，面板内可直接改引擎/目标语言/样式
         "translate:2000000" to "e163f6f08cc30c094a8ac3fd0c8f3c33bc837540d51f02fc75e1e3b821a3f3b3",
         // wanxiang-assistant v1.14：v1.12/1.13/1.13.1 累积后合入正式版
