@@ -160,7 +160,33 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     // 链路：读取输入框全文 → 系统 TTS 合成音频 → commitContent 提交回当前输入框（目标应用按语音消息处理）。
     // 注意：不做 supportsAudioCommit 前置拦截——目标是否收音频由 commitContent 现场判定，
     // 失败时 TtsAudioCommit 内部 Toast「当前输入框不支持语音」，不浪费合成。
-    private fun sendTtsAudio() {
+    /**
+     * 转语音：先试听，确认后再发。
+     *
+     * 【为什么必须先试听】合成参数（引擎、发音人、语速、音调）是上一次设置时定的，
+     * 用户点这个按钮时并不知道「这段声音是什么样」。直接发出去，效果不好就只剩
+     * 撤回——而语音消息撤回在多数应用里是有痕迹的，社交场合很不合适。
+     * 所以这一步给三条路：听一遍、直接就发、不发。
+     *
+     * 【为什么用 PopupMenu 而不是 AlertDialog】这里是 IME 的 service context，
+     * 直接 AlertDialog.Builder(context).show() 会抛 BadTokenException
+     * （没有 Activity 的 window token）。PopupMenu 锚在点击的 view 上，
+     * 用这个 context 是安全的——本文件里其它菜单也是这么做的。
+     */
+    private fun showTtsAudioMenu(anchor: View, text: String) {
+        PopupMenu(context, anchor).apply {
+            menu.add(context.getString(R.string.tts_menu_preview)).setOnMenuItemClickListener {
+                TtsAudioCommit.preview(text, service)
+                true
+            }
+            menu.add(context.getString(R.string.tts_menu_send)).setOnMenuItemClickListener {
+                TtsAudioCommit.commit(text, service)
+                true
+            }
+        }.show()
+    }
+
+    private fun sendTtsAudio(anchor: View) {
         android.util.Log.i("MengTts", "sendTtsAudio tapped")
         val text = service.readCurrentEditorTextForPlugin().also {
             android.util.Log.i("MengTts", "readEditorText=${it?.take(50) ?: "null"}")
@@ -172,10 +198,7 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             Toast.makeText(service, R.string.tts_read_failed, Toast.LENGTH_SHORT).show()
             return
         }
-        val ok = TtsAudioCommit.commit(text, service)
-        if (!ok) {
-            Toast.makeText(service, R.string.tts_target_unsupported, Toast.LENGTH_SHORT).show()
-        }
+        showTtsAudioMenu(anchor, text)
     }
 
     private fun showMessagePhraseCipherMenu(anchor: View) {
@@ -344,7 +367,7 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
                         KeyboardPosition -> service.showKeyboardPositionMenu()
                         ThemeList -> AppUtil.launchMainToThemeList(context)
                         MessagePhraseCipher -> showMessagePhraseCipherMenu(view)
-                        TtsAudio -> sendTtsAudio()
+                        TtsAudio -> sendTtsAudio(view)
                         Plugin -> entry.pluginId?.let { id ->
                             val isPanel = PluginHost.snapshot()
                                 .firstOrNull { it.manifest.id == id }

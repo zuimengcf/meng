@@ -84,6 +84,11 @@ object KeySoundBridge {
      * 【为什么只节流这里】字母键没有 repeat 行为（按住不会连发），
      * 而正常打字的间隔远大于这个阈值。把节流加在通用路径上只会误伤真实敲击。
      *
+     * 【为什么这里不等音频播完】这条路径本质上就是「连发」，用户按住退格
+     * 是要连续反馈，不是要听 20 个完整的 1.4 秒音。若在这里也套「等播放完」
+     * 的冷却，按住退格会变成每 1.4 秒才响一下——比原来更糟。
+     * 所以传 waitFull=false：冷却不参与，纯靠上面的 110ms 节流控制密度。
+     *
      * @return true = 有发声
      */
     fun playRandom(context: Context?): Boolean {
@@ -106,7 +111,11 @@ object KeySoundBridge {
         // 单次点按时仍尊重延音开关：用户点两下退格、中间有间隔，
         // 那就是两次独立敲击，和敲字母一样该有回响。
         val cascade = sinceLast < RANDOM_CASCADE_WINDOW_MS
-        KeySoundPlayer.play(sound, KeySoundConfig.sustain() && !cascade)
+        KeySoundPlayer.play(
+            sound,
+            sustain = KeySoundConfig.sustain() && !cascade,
+            waitFull = false,
+        )
         return true
     }
 

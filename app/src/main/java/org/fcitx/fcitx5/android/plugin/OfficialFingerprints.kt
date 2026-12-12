@@ -45,22 +45,22 @@ object OfficialFingerprints {
     private val Fingerprints: Map<String, String> = mapOf(
         // ai-assistant v1.16（图标 smart_toy）
         "ai-assistant:1016000" to "dee1166542e20714e86726e17239b19fa51d865b6ffadc3c0826e66c853ac5ec",
-        // api-console v2.3（图标 terminal）
-        "api-console:2003000" to "204e4c627dc514f2573aca7d23f5e7cbb2f0085822241538200b6885bb732dd8",
+        // api-console v3.1（图标 terminal）
+        "api-console:3001000" to "198aaa8bdcbad58eb981cc18d283f1d79bea8d339307f34fd56264a4000d97cf",
         // art-symbols v2.2（图标 style）
         "art-symbols:2002000" to "aae295a3f27b82fe7e5f1697e93f724a87361f8f33f6485b2527d87748f571de",
         // auto-pair v1.4（图标 format_quote）
         "auto-pair:1004000" to "78d1a6a4dfffb8de93202503d63d28eb126755d21cffb0b06af52d70fb793327",
         // barcode v1.11（图标 qr_code）
         "barcode:1011000" to "d41533928def24c1da5bd9d58e07f23cdedae52096432f6a00da040578dcf006",
-        // dreamworks v1.2（图标 auto_fix_high）
-        "dreamworks:1002000" to "e44717f5fecb7e6b8522478f8ebb095130ecc8aa36eea6e595e113b7d8d27ea0",
+        // dreamworks v1.3（图标 auto_fix_high）
+        "dreamworks:1003000" to "730df63404d4ce94c339669d0874de4cd88da9b78e655f68612cb368055530ec",
         // juxueli v1.1（图标 gif）
         "juxueli:1001000" to "fc1db756593397b0dabeb1065ade081ebb1e93b3c362575722ac567d0d8ceada",
         // link-tools v1.8（图标 insert_link）
         "link-tools:1008000" to "c4f5ceabdcb744da2c5dbd71a14ae505450e3d9e240770bec3f2f25fbc2f14a6",
-        // music-keyboard v2.3（图标 piano）
-        "music-keyboard:2003000" to "ad289f5f075b32de24bc868b954600d36f768d8c64a97ad65d4496266cce1344",
+        // music-keyboard v2.5（图标 piano）
+        "music-keyboard:2005000" to "a311ff9ea96558a5bae3ce492f3d633571bf80634bc4feedda39f7b1758b141b",
         // repeater v1.3（图标 repeat）
         "repeater:1003000" to "81740041fb4288b537b617f8381cbbeeba516fd76128b4b0de28323f303fb7ad",
         // smart-dict v1.3（图标 library_books）
@@ -75,10 +75,10 @@ object OfficialFingerprints {
         "text-tools:1003000" to "cafb602c4671e4efe7741b4c78c7e41f335c2293652cdb2b3a8d09ccc4f46270",
         // todo v1.4（图标 checklist）
         "todo:1004000" to "1c3de9b62e3f02dc324d4bb6e3bfb997d3806bd56ce309aa7ec264e3fd49e465",
-        // translate v2.3（图标 translate）
-        "translate:2003000" to "b5e5620918ba01e0503bd56bd7b4f974d90542263e2fdc5bf794027c88c088a0",
-        // tts-voice v1.6（图标 record_voice_over）
-        "tts-voice:1006000" to "52a6738c2d742fd0ff7026acb87e0e0266f2cd0555526c08618a8a3d4464eeb0",
+        // translate v2.7（图标 translate）
+        "translate:2007000" to "ca82eb5b2b97be3d04c3b255c655c8f64e066bfe9ff23b2a2621f28d3bf443d0",
+        // tts-voice v1.9（图标 record_voice_over）
+        "tts-voice:1009000" to "92a9a871c3cd92d20dfb7bf529f7b469ee374ef741dbcc77b649419e357c02cf",
         // wanxiang-assistant v1.15（图标 widgets）
         "wanxiang-assistant:1015000" to "00db2d5fd6ebab829d9fda3a81d39d862f3dc62dc52a470cafce9015ce8ba1ed",
     )

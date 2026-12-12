@@ -6,6 +6,7 @@ package org.fcitx.fcitx5.android.ui.main
 
 import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.preference.isEmpty
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import org.fcitx.fcitx5.android.R
@@ -41,6 +42,22 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
     }
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+        // 有意留空：这里读不到路由参数。
+        //
+        // MainActivity 重建（进程被回收、改语言、深色模式切换等）时，
+        // super.onCreate 会先 restoreChildFragmentState 把 NavHostFragment 的子页恢复出来，
+        // 那时 MainActivity.onCreate 还没跑到 `navController.graph = ...`。
+        // 一旦在这里碰 args（lazyRoute 会调 getBackStackEntry），就是
+        // IllegalStateException: You must call setGraph() before calling getGraph()，
+        // 整个应用起不来。同类问题 FcitxPreferenceFragment 已有先例，照它的做法挪到
+        // onViewCreated——那时 graph 一定已就位。
+        //
+        // 代价是 onViewCreated 每次回到前台都会被调用，所以下面要判一次「已经建过就跳过」。
+    }
+
+    override fun onViewCreated(view: android.view.View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        if (preferenceScreen?.isEmpty() == false) return
         preferenceScreen = createPreferenceScreen()
     }
 

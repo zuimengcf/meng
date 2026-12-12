@@ -6,6 +6,7 @@ package org.fcitx.fcitx5.android.ui.main
 
 import androidx.fragment.app.Fragment
 import androidx.preference.PreferenceCategory
+import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.plugin.PluginHost
 import org.fcitx.fcitx5.android.plugin.PluginManifest
 import org.fcitx.fcitx5.android.plugin.PluginOptionFetcher
@@ -26,6 +27,52 @@ class PluginSettingPrefs(
     /** 保存设置后的整屏重建（就地刷新不可用时的兜底） */
     private val rebuild: () -> Unit,
 ) {
+    /**
+     * 宿主支持的动作白名单。
+     *
+     * 【为什么是白名单而不是插件随意指定】动作是在宿主进程里执行的，
+     * 插件若能在 manifest 里写任意动作名，就等于让插件指挥宿主做任何事。
+     * 只认这里列出的名字，插件只能「请求已实现的功能」，不能扩展它。
+     *
+     * 新增动作时要同时：① 在这里登记；② 在 [runAction] 里分支实现；
+     * ③ 在 check_settings.py 的白名单里登记（否则打包校验会拦）。
+     */
+    private companion object {
+        val SUPPORTED_ACTIONS = setOf("ttsPreview")
+    }
+
+    /**
+     * 执行一个动作型设置。
+     *
+     * 【为什么放在设置页而不是插件面板】这些设置是「设置页上的旋钮」，
+     * 用户在这里调完参数，紧接着就想听效果。跳去别处试听再回来，
+     * 调一次参数要来回两次，这个功能就等于没用。
+     */
+    private fun runAction(action: String, ctx: android.content.Context) {
+        // 【必须留痕】这个动作跨了三层：设置页点击 → 宿主动作分发 → TtsAudioCommit
+        // 合成 → 播放器。任一层没接上，现象都是「点了没反应」或「走了别的路」，
+        // 而设置页不会报错。logcat 里留下这一行，就能判断是「没点到」还是
+        // 「点到了但动作名对不上」——否则只能靠猜。
+        android.util.Log.i("MengTts", "action=$action plugin=$pluginId")
+        when (action) {
+            "ttsPreview" -> {
+                // 试听文本：优先用当前设置里的示例文本，没有就用一句通用话术。
+                // 不读输入框——设置页里没有输入框，读出来的是别的应用的文本，
+                // 用户会听到一段跟自己无关的话。
+                val text = PluginHost.settingOf(pluginId, "previewText", "").trim()
+                    .ifEmpty { "这是一段语音试听，用来确认音色和语速。" }
+                android.util.Log.i("MengTts", "preview text(${text.length})=${text.take(30)}")
+                android.widget.Toast.makeText(ctx, R.string.tts_previewing, android.widget.Toast.LENGTH_SHORT).show()
+                // TtsAudioCommit 需要 InputMethodService；设置页没有，用应用上下文
+                // 走同一个 object 的合成能力（合成不依赖 service，只有提交才依赖）。
+                org.fcitx.fcitx5.android.input.TtsAudioCommit.previewInBackground(text, ctx)
+            }
+            else -> android.widget.Toast.makeText(
+                ctx, R.string.tts_action_unknown, android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     /** 密钥类设置：摘要只露末四位（完整值绝不写进 summary） */
     private fun maskSecret(raw: String): String = when {
         raw.isBlank() -> "未填"
@@ -101,6 +148,27 @@ class PluginSettingPrefs(
                         }
                     }
                     category.addPreference(op)
+                }
+            }
+            // 动作型设置：点一下执行一件事，不存值
+            //
+            // 「试听」是典型例子：它不是可保存的配置，是一个动作。
+            // 用 switch 表达就要「打开再关掉」，语义完全错位。
+            // 动作名由宿主定义白名单——插件只能请求宿主已经实现的动作，
+            // 否则一个恶意/过期的插件就能让设置页去执行任意操作。
+            "action" -> {
+                val known = st.doAction in SUPPORTED_ACTIONS
+                category.addPreferenceEx(
+                    st.label,
+                    st.hint.ifBlank { if (known) null else "动作 ${st.doAction} 宿主不认识" },
+                ) {
+                    if (!known) {
+                        android.widget.Toast.makeText(
+                            ctx, R.string.tts_action_unknown, android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        return@addPreferenceEx
+                    }
+                    runAction(st.doAction, ctx)
                 }
             }
             // 多条目配置：插件声明字段，宿主出原生列表+编辑界面
@@ -269,8 +337,14 @@ class PluginSettingPrefs(
         }
         // 占位替换读的是「同插件其它设置」的当前值：音色列表要跟引擎代码走，
         // token 头要跟访问 token 走——两者都是用户此刻填在别的设置项里的内容。
+        //
+        // 【回退值必须取 manifest 声明的默认值，不能给空串】用户没碰过「mtts 服务地址」
+        // 时，存储里没有这一项；若这里回退成 ""，`{mttsUrl}/api/v1/voices` 就变成
+        // `/api/v1/voices?engine=`——不是合法 URL，一拉就失败。而设置页面上显示的
+        // 明明是默认地址，用户看到的和请求实际用的不是同一个值，于是「拉不到发音人」
+        // 且看不出原因。给 settingDefaultOf，页面上显示什么就请求什么。
         val resolve: (String) -> String = { key ->
-            PluginHost.settingOf(m.id, key, "")
+            PluginHost.settingOf(m.id, key, PluginHost.settingDefaultOf(m.id, key, ""))
         }
         Thread({
             val result = PluginOptionFetcher.fetch(src, resolve)

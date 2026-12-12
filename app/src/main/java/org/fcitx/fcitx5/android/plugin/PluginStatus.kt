@@ -264,6 +264,17 @@ data class PluginSetting(
      * 就必然过期，写成 text 就等于让用户背 API 参数——这里把「拉列表」交给宿主。
      */
     val optionsFrom: PluginOptionSource? = null,
+    /**
+     * type="action" 时执行什么动作。
+     *
+     * 【为什么需要 action 类型】「试听」不是可存储的配置，它是一个**动作**：
+     * 点一下、听一下、没了。用 switch 或 text 都表达不了，只能每次新建一条
+     * 「开关」让用户开了再关，语义完全是错的。
+     *
+     * 动作名由宿主定义（插件不能凭空要求宿主执行任意操作），插件只负责声明
+     * 「我要那个叫 ttsPreview 的动作」，不认识的动作宿主直接禁用该行并提示。
+     */
+    val doAction: String = "",
 )
 
 /**

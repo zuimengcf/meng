@@ -398,6 +398,11 @@
     <string name="plugin_setting_rejected">Plugin setting key not declared in its manifest</string>
     <string name="tts_audio_sent">Voice sent</string>
     <string name="tts_read_failed">Nothing to read from input field</string>
+    <string name="tts_menu_preview">▶ 先试听</string>
+    <string name="tts_menu_send">直接发送</string>
+    <string name="tts_preview_failed">Could not play preview</string>
+    <string name="tts_previewing">Synthesizing preview…</string>
+    <string name="tts_action_unknown">This action is not supported by the app</string>
     <string name="hide_keyboard">Hide keyboard</string>
     <string name="private_mode">Private mode (tap to toggle toolbar)</string>
     <string name="hide_toolbar">Hide toolbar</string>

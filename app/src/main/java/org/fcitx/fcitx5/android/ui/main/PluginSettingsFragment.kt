@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.ui.main
 
 import android.os.Bundle
+import androidx.preference.isEmpty
 import androidx.preference.PreferenceScreen
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.plugin.PluginHost
@@ -27,8 +28,14 @@ class PluginSettingsFragment : PaddingPreferenceFragment() {
 
     private fun currentPlugin(): PluginInfo? =
         PluginHost.snapshot().firstOrNull { it.manifest.id == args.pluginId }
-
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+        // 有意留空，理由同 PluginDetailFragment：MainActivity 重建时这里读不到路由参数。
+    }
+
+    override fun onViewCreated(view: android.view.View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        // onViewCreated 每次回到前台都会调用，已经建过就别重建（重建会丢滚动位置和展开状态）
+        if (preferenceScreen?.isEmpty() == false) return
         preferenceScreen = createPreferenceScreen()
     }
 

@@ -88,6 +88,10 @@ fastlane/screenshots
 fastlane/test_output
 fastlane/readme.md
 
+# Python
+__pycache__/
+*.pyc
+
 # Version control
 vcs.xml
 

@@ -74,6 +74,19 @@ object KeySoundConfig {
     private var sustainFlag: Boolean = true
 
     /**
+     * 不延音时的冷却（毫秒），由插件声明。
+     *
+     * 【为什么上限是插件给的】采样长度、音色特性都不一样：音乐键盘要留半秒
+     * 尾巴才像打击音，换一个 200ms 的短促点击音则根本不需要冷却。
+     * 只有插件知道自己给了什么样的采样，所以冷却由它说，宿主只做夹取。
+     *
+     * 【0 是合法值】0 = 不冷却，每一下都立刻发声并掐断上一个。
+     * 所以这里用 -1 表示「插件没声明」，与 0 区分开。
+     */
+    @Volatile
+    private var cooldownFlag: Long = -1L
+
+    /**
      * 随机数发生器。
      *
      * 【为什么不在字段里缓存 ThreadLocalRandom.current()】它返回的是**当前线程**的
@@ -97,6 +110,8 @@ object KeySoundConfig {
         randomPool = emptyList()
         cachedPluginId = null
         loading = false
+        sustainFlag = true
+        cooldownFlag = -1L
     }
 
     /**
@@ -125,6 +140,7 @@ object KeySoundConfig {
             var map: Map<String, Sound> = emptyMap()
             var pool: List<Sound> = emptyList()
             var sustain = true
+            var warm = -1L
             try {
                 if (candidate != null) {
                     val json = PluginHost.keySoundsOf(candidate.manifest.id)
@@ -134,6 +150,7 @@ object KeySoundConfig {
                             map = p.map
                             pool = p.pool
                             sustain = p.sustain
+                            warm = p.cooldownMs
                         }
                     }
                 }
@@ -164,6 +181,7 @@ object KeySoundConfig {
             cached = map
             randomPool = pool
             sustainFlag = sustain
+            cooldownFlag = warm
             // 映射与采样必须同时就位：只缓存映射而不加载音频的话，
             // 按键会查到参数却播不出声（sampleId 表是空的）。
             // 放在同一处做完，任何失效路径都不会漏掉加载。
@@ -231,6 +249,14 @@ object KeySoundConfig {
     fun sustain(): Boolean = sustainFlag
 
     /**
+     * 不延音时的冷却（毫秒）。
+     *
+     * @return ≥0 = 插件声明的冷却；<0 = 插件没声明，播放层退回自己的兜底值。
+     *   0 是合法值（不冷却），不能当缺失标志用。
+     */
+    fun cooldownMs(): Long = cooldownFlag
+
+    /**
      * 按键路径专用：确认采样已在 SoundPool 里排队（映射已有、只是还没就绪时调用）。
      *
      * 【为什么单独给一个入口】[reload] 是 suspend 且带「已缓存就返回」的短路；
@@ -274,11 +300,13 @@ object KeySoundConfig {
         reload()
     }
 
-    /** 解析结果：固定表 + 随机池 + 延音语义。三者都来自插件同一次返回。 */
+    /** 解析结果：固定表 + 随机池 + 延音语义 + 冷却。四者都来自插件同一次返回。 */
     internal data class Parsed(
         val map: Map<String, Sound>,
         val pool: List<Sound>,
         val sustain: Boolean,
+        /** 不延音时的冷却毫秒；<0 表示插件没声明，退回宿主兜底值 */
+        val cooldownMs: Long = -1L,
     )
 
     /**
@@ -320,7 +348,11 @@ object KeySoundConfig {
                 }
             }
         }
-        return Parsed(out, pool, root.optBoolean("sustain", true))
+        // 冷却：插件没声明时给 -1（负数），调用方据此退回宿主兜底值。
+        // optLong 的默认值必须是「不可能的值」而不是 0——0 是合法设置（不冷却），
+        // 用它当缺失标志就分不出「插件要求不冷却」和「插件没说」。
+        val warm = root.optLong("cooldownMs", -1L).coerceIn(-1L, 10_000L)
+        return Parsed(out, pool, root.optBoolean("sustain", true), warm)
     }
 
     /** 解析单个 {file, rate, volume} 对象；文件名非法或字段缺失返回 null。 */

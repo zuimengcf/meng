@@ -29,12 +29,9 @@ import java.util.concurrent.Executors
 object MttsTtsClient {
 
     private const val TAG = "MengTts"
-
     /** 设置来源插件：语音参数 */
     private const val PLUGIN_ID = "tts-voice"
 
-    private const val DEFAULT_URL = "http://127.0.0.1:8000"
-    private const val DEFAULT_ENGINE = "edgetts"
 
     /** 连接超时：本机/局域网服务，握手应当很快 */
     private const val CONNECT_TIMEOUT_MS = 6_000
@@ -69,8 +66,15 @@ object MttsTtsClient {
         PluginHost.settingOf(PLUGIN_ID, "ttsEngine", "system").trim() == "mtts"
 
     fun configOf(): Config = Config(
-        baseUrl = PluginHost.settingOf(PLUGIN_ID, "mttsUrl", DEFAULT_URL).trim(),
-        engine = PluginHost.settingOf(PLUGIN_ID, "mttsEngine", DEFAULT_ENGINE).trim(),
+        // 默认值一律向 manifest 要，宿主不再自带一份。
+        //
+        // 之前这里写死 DEFAULT_URL = "http://127.0.0.1:8000"、DEFAULT_ENGINE = "edgetts"，
+        // 而 manifest 声明的是 8080 与 gtts：两边的默认值各说各话。用户没碰过设置时，
+        // 取到的是宿主那份 8000，请求打到一个没人监听的端口，面板里的「拉取发音人」
+        // 于是永远拉不到——看上去像插件坏了，其实是两个默认值在打架。
+        // settingDefaultOf 读的就是插件自己声明的 defaultValue，插件改默认值宿主跟着变。
+        baseUrl = PluginHost.settingOf(PLUGIN_ID, "mttsUrl", PluginHost.settingDefaultOf(PLUGIN_ID, "mttsUrl", "")).trim(),
+        engine = PluginHost.settingOf(PLUGIN_ID, "mttsEngine", PluginHost.settingDefaultOf(PLUGIN_ID, "mttsEngine", "")).trim(),
         voice = PluginHost.settingOf(PLUGIN_ID, "mttsVoice", "").trim(),
         token = PluginHost.settingOf(PLUGIN_ID, "mttsToken", "").trim(),
     )
@@ -93,6 +97,9 @@ object MttsTtsClient {
             onResult(null, "服务地址或引擎为空")
             return
         }
+        // 文件主名先算好：合成用的是截断后的原文，文件名也要跟着同一份，
+        // 否则「说的」和「文件叫的」会不一致（正文里 800 字截断后差别不小）。
+        val base = TtsAudioName.core(text, "mtts_${System.currentTimeMillis()}")
         pool.execute {
             var conn: HttpURLConnection? = null
             var tmp: File? = null
@@ -116,7 +123,7 @@ object MttsTtsClient {
                     return@execute
                 }
                 dir.mkdirs()
-                tmp = File(dir, "mtts_${System.currentTimeMillis()}.part")
+                tmp = File(dir, "$base.part")
                 val total = copyCapped(conn, tmp)
                 if (total <= 0L) {
                     tmp.delete()
@@ -210,8 +217,24 @@ object MttsTtsClient {
             else -> "mp3"
         }
         val target = File(dir, src.nameWithoutExtension + ".$ext")
-        val moved = runCatching { src.renameTo(target) }.getOrDefault(false)
-        return if (moved && target.exists()) target else src
+        // 同名文件已存在：加序号而不是覆盖。
+        // 同一句话连发两次很常见（用户重试、或给两个人各发一次），而第一次的文件
+        // 可能还被上一条消息的发送队列读着——覆盖会让「已经发出去的那条」突然变成
+        // 第二段音频。这里只挪名字，不动已有文件。
+        val unique = if (!target.exists()) target else uniqueIn(dir, src.nameWithoutExtension, ext)
+        val moved = runCatching { src.renameTo(unique) }.getOrDefault(false)
+        return if (moved && unique.exists()) unique else src
+    }
+
+    /** 在 [dir] 里找一个不冲突的 `base (2).ext` / `base (3).ext` … */
+    private fun uniqueIn(dir: File, base: String, ext: String): File {
+        var i = 2
+        while (i < 1000) {
+            val f = File(dir, "$base ($i).$ext")
+            if (!f.exists()) return f
+            i++
+        }
+        return File(dir, "$base ${System.currentTimeMillis()}.$ext")
     }
 
     /**

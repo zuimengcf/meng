@@ -7,6 +7,7 @@ package org.fcitx.fcitx5.android.input.keysound
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.SoundPool
+import android.os.SystemClock
 import timber.log.Timber
 import java.io.File
 
@@ -47,6 +48,33 @@ object KeySoundPlayer {
      * 死音的故障就是这么来的）。
      */
     private var lastStreamId = 0
+
+    /**
+     * 上一条流「该响到什么时候」（uptimeMillis）。0 = 没有正在响的流。
+     *
+     * 【为什么需要它】不延音时每次按键都会停掉上一条流。如此快速的连击
+     * （比如长按退格 50ms 一次、或打字手速 10 次/秒）里，每一下都在上一声
+     * 刚起头时就掐断它——用户听到的是碎成一片的残响，而不是一个个音。
+     *
+     * 【冷却从哪来】采样时长由插件给的 rate 决定（rate 越大播得越快），
+     * 这里记住「这条流按当前 rate 还能响多久」，冷却期内直接拒绝新音。
+     * 冷却上限另有 [MAX_COOLDOWN_MS] 兜底：实际冷却取
+     * `min(采样时长 / rate, 500ms)`。
+     */
+    private var lastStreamUntil = 0L
+
+    /**
+     * 冷却兜底值（毫秒）：插件没声明 `cooldownMs` 时用它。
+     *
+     * 【为什么还要兜底】冷却语义由插件决定（它知道自己给的采样多长），
+     * 但旧插件可能不声明这个字段。没有兜底的话冷却会变成 0，
+     * 等于「每一下都掐断上一个」——那正是这个功能要解决的问题。
+     *
+     * 500 是个安全的中间值：正常打字 8～10 次/秒（间隔 100～130ms），
+     * 一按就有反馈；同时让每个音留出半秒尾巴，听感不碎。
+     */
+    private const val FALLBACK_COOLDOWN_MS = 500L
+
     /**
      * 已经真正加载完成（onLoadComplete 回调过）的 sampleId 集合。
      *
@@ -136,21 +164,35 @@ object KeySoundPlayer {
      *
      * 只播 [readyIds] 里的采样：load() 返回的 id 在 onLoadComplete 之前不可播，
      * 强行 play 会静默失败。加载期间按键静音，但不卡顿。
+     *
+     * @param sustain 多个音能否同时衰减到自然结束
+     * @param waitFull 不延音时，是否「等上一个音响完再发新音」。
+     *   true（默认）= 用户真的关掉了延音，每个音要听得完整，冷却期内直接不出声；
+     *   false = 连发场景（按住退格之类），要的是高频替换，不等冷却、直接顶掉上一个。
+     *   两者是不同诉求：「打字每个音都完整」与「连发有连续反馈」不能用一个策略。
      */
-    fun play(sound: KeySoundConfig.Sound, sustain: Boolean = true) {
+    fun play(sound: KeySoundConfig.Sound, sustain: Boolean = true, waitFull: Boolean = true) {
         val p = pool ?: return
         val id = sampleIds[sound.file] ?: return
         // 未就绪：静默跳过（加载只在预热时发生，几百毫秒后自然恢复）
         if (!readyIds.contains(id)) return
+
+        // 【不延音 + 要播完整：冷却期内直接不出声】
+        //
+        // 旧实现是「新音起来后停掉上一个」，所以每一下都在上一声刚起头时把它掐断。
+        // 采样有 1400ms，手速快时 100ms 一次——听到的永远是起音和一截残响，
+        // 不是完整的音。用户要的是「关掉延音后，每个音响完整」，
+        // 而「响完整」与「新音立刻压掉旧音」本来就不相容，只能二选一：
+        //   · 要完整 → 旧音还在响时不发新音（本实现，waitFull=true）；
+        //   · 要即时反馈 → 继续掐断（连发场景，waitFull=false）。
+        val now = SystemClock.uptimeMillis()
+        if (!sustain && waitFull && now < lastStreamUntil) return
         runCatching {
             val streamId = p.play(id, sound.volume, sound.volume, 1, 0, sound.rate)
-            // 【不延音：新音起来之后，再把上一个停掉】
-            //
-            // 顺序必须是「先 play 新的，再 stop 旧的」，不能反过来。
-            // 反过来写（先 stop 再 play）曾经造成两个明显故障：
-            //   ① 快速打字时只剩一个音——每次都在掐掉上一条流，听感是断的；
-            //   ② 长按退格一直重复同一个音——每 50ms 一次的重复里，
-            //      刚起的音立刻被下一轮 stop 掐成碎片，只剩起音的那一下。
+            // 【不延音：还要把上一条清掉】
+            // 冷却已过时上一条按理已响完；但量不出时长（非 WAV）时冷却退化成
+            // 固定上限，可能比实际采样短，所以仍然 stop 一次，
+            // 保证「同一时刻只有一个音」这条语义不被破。
             //
             // 【为什么还要比对 lastStreamId != streamId】
             // SoundPool 的 streamId 是在 1..MAX_STREAMS 里**复用**的：
@@ -161,17 +203,40 @@ object KeySoundPlayer {
             if (!sustain) {
                 val prev = lastStreamId
                 if (prev != 0 && prev != streamId) runCatching { p.stop(prev) }
+                // 只有「等它响完」的模式才记冷却；连发模式下一按就该立刻顶掉
+                lastStreamUntil = if (waitFull) now + cooldownOf() else 0L
             }
             if (streamId != 0) lastStreamId = streamId
         }.onFailure { Timber.w(it, "key-sound: play failed") }
     }
+/**
+     * 这个音「该冷却多久」——用于不延音时保证它响得完整。
+     *
+     * 【插件的声明优先】插件通过 `cooldownMs` 说多长时间合适，宿主照办；
+     * 旧插件没这个字段时退回 [FALLBACK_COOLDOWN_MS]。
+     *
+     * 【为什么不再按采样时长算】1400ms 的采样按实际长度冷却，打字就变成
+     * 一秒一下，反馈全没了。实测下来冷却该由「手速」决定而不是「采样长度」：
+     * 让每个音留半秒尾巴，听感连续，比强行播完整更符合打字场景。
+     * 用户想听完整就在插件设置里把冷却填到 1400。
+     *
+     * @return 0 = 不冷却（插件显式要求），每次按键都立刻发声
+     */
+    private fun cooldownOf(): Long {
+        val declared = KeySoundConfig.cooldownMs()
+        if (declared >= 0L) return declared
+        return FALLBACK_COOLDOWN_MS
+    }
 
-    /** 释放全部采样（插件关掉/换音色时调用） */
+    /**
+     * 释放全部采样（插件关掉/换音色时调用）
+     */
     fun release() {
         runCatching { pool?.release() }
         pool = null
         sampleIds.clear()
         lastStreamId = 0
+        lastStreamUntil = 0L
         readyIds.clear()
         loadedPluginId = null
         loadedSignature = null

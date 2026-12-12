@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # v4：种子 ≤4万行（给用户学习留 1 万行余量），每组至少 1 实词，虚词兜底
+import os
 from collections import defaultdict
 
 lines = open('/tmp/predict_dump.txt', encoding='utf-8').read().splitlines()
@@ -92,7 +93,7 @@ while remain_cap > 0:
 print('第2轮轮转补足后:', len(sel), '（共', round_idx, '轮）')
 
 # 合并原种子（种子频次 86-100 保持优先）
-seed = open('/data/data/com.ai.assistance.operit/files/workspace/输入法/meng/app/src/main/assets/smart-input/suggestion.tsv', encoding='utf-8').read().splitlines()
+seed = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'app', 'src', 'main', 'assets', 'smart-input', 'suggestion.tsv'), encoding='utf-8').read().splitlines()
 seed_map = {}
 for ln in seed:
     p = ln.split('\t')
@@ -110,7 +111,6 @@ print('合并后总行数:', len(out), '（原种子', len(seed), '行全部保�
 with open('/tmp/suggestion_final.tsv', 'w', encoding='utf-8') as f:
     for a, b, fr in out:
         f.write('%s\t%s\t%d\n' % (a, b, fr))
-import os
 print('输出 /tmp/suggestion_final.tsv: %.1f KB / %d 行' % (os.path.getsize('/tmp/suggestion_final.tsv') / 1024, len(out)))
 
 print('\n=== 质量抽查 ===')

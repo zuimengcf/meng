@@ -91,10 +91,19 @@ object PluginOptionFetcher {
     /** 把响应 JSON 按声明解析成选项列表 */
     private fun parse(body: String, src: PluginOptionSource): Result {
         val root = runCatching { JSONObject(body) }.getOrNull()
+        // 【200 也可能是失败】mtts 这类服务对「引擎不存在」这类逻辑错误照样回 200，
+        // 错误信息放在 body 的 error 字段里：
+        //   {"error":"引擎 gtts 不存在","available":["microsoft",...]}
+        // 不先看 error 的话，下面会报「响应里没有 voices」——用户完全看不懂，
+        // 而这句 error 已经把该改什么写清楚了。
+        if (root != null && root.has("error")) {
+            return Result.Fail(brief(body))
+        }
         val arr: JSONArray = when {
             src.list.isEmpty() -> runCatching { JSONArray(body) }.getOrNull()
                 ?: return Result.Fail("响应不是 JSON 数组")
-            else -> root?.optJSONArray(src.list) ?: return Result.Fail("响应里没有 ${src.list}")
+            else -> root?.optJSONArray(src.list)
+                ?: return Result.Fail("响应里没有 ${src.list}（${brief(body)}）".trim())
         }
         val out = ArrayList<Option>(arr.length())
         for (i in 0 until arr.length()) {
@@ -122,7 +131,15 @@ object PluginOptionFetcher {
         // 去重（同 value 只留第一条）：上游列表偶尔有重复 id
         val seen = HashSet<String>()
         val uniq = out.filter { seen.add(it.value) }
-        if (uniq.isEmpty()) return Result.Fail("列表为空")
+        if (uniq.isEmpty()) {
+            // 空列表也可能是「服务端有话要说」：sherpa 没装模型时回
+            //   {"engine":"sherpa","count":0,"voices":[],"hint":"先到 设置 → Sherpa 模型下载 装一个"}
+            // 只说「列表为空」等于把唯一的指引扔了。
+            val hint = root?.optString("hint").orEmpty()
+            return Result.Fail(
+                if (hint.isNotBlank()) "列表为空 —— $hint" else "列表为空"
+            )
+        }
         return Result.Ok(uniq)
     }
 
@@ -154,9 +171,23 @@ object PluginOptionFetcher {
     /** 错误体摘要：压成一行、截断 */
     private fun brief(body: String): String {
         if (body.isBlank()) return ""
-        val fromJson = runCatching {
-            JSONObject(body).optString("error").takeIf { it.isNotEmpty() }
-        }.getOrNull()
-        return (fromJson ?: body).replace(Regex("\\s+"), " ").trim().take(120)
+        // 【hint 必须一起显示】mtts 这类服务的错误响应是两个字段：
+        //   {"error":"未授权：缺少或错误的令牌",
+        //    "hint":"请求头填 X-Auth-Token: <令牌>…；令牌见 App 设置 → HTTP 网关"}
+        // 只取 error 的话用户只看到「未授权」，不知道去哪儿拿令牌——
+        // 提示的价值全在 hint 里，丢掉它等于让用户卡在一个没有出口的对话框。
+        val o = runCatching { JSONObject(body) }.getOrNull()
+        if (o != null) {
+            val err = o.optString("error")
+            val hint = o.optString("hint")
+            val msg = when {
+                err.isNotEmpty() && hint.isNotEmpty() -> "$err —— $hint"
+                err.isNotEmpty() -> err
+                hint.isNotEmpty() -> hint
+                else -> ""
+            }
+            if (msg.isNotEmpty()) return msg.replace(Regex("\\s+"), " ").trim().take(300)
+        }
+        return body.replace(Regex("\\s+"), " ").trim().take(160)
     }
 }

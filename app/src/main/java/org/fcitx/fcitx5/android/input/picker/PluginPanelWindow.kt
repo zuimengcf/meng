@@ -200,6 +200,25 @@ class PluginPanelWindow(
     }
 
     /**
+     * 覆盖输入框全文：REPLACE 与 REPLACE_RAW 两条通道共用。
+     *
+     * 【降级规则】replaceCurrentEditorTextForPlugin 在三种情况下会失败：
+     * 密码/敏感框（不允许读全文）、没有输入框、读不到完整全文。
+     * 这三种都不是「用户不该上屏」，只是「换不了全文」，所以降级为普通插入：
+     * 内容照样进得去，只是原文还留在旁边——总比点了没反应好。
+     * 敏感框里插入也是用户自己点的，不算越权（既没读取、也没替换原文）。
+     */
+    private fun commitEditorReplacement(replacement: String) {
+        val ok = FcitxInputMethodService.instance
+            ?.replaceCurrentEditorTextForPlugin(replacement) == true
+        if (!ok) {
+            commonKeyActionListener.listener.onKeyAction(
+                KeyAction.CommitAction(replacement), KeyActionListener.Source.Keyboard
+            )
+        }
+    }
+
+    /**
      * ACTION 重渲染通道：点按带 ACTION_PREFIX 前缀的格子，把 JSON 参数回喂插件
      * 重新渲染（panelModel(ctxJson=…) 显式传入，绕过自动注入）。
      * AI 类插件用它实现「点按功能 → 发 net 请求（搜索→AI）→ 渲染结果」：
@@ -291,6 +310,14 @@ class PluginPanelWindow(
                                     org.fcitx.fcitx5.android.input.keyboard.KeyboardWindow
                                 )
                             }
+                            return@PluginPanelRenderer
+                        }
+                        // 原样替换通道：REPLACE_RAW 前缀之后的全部字符不做占位符求值，直接覆盖输入框全文。
+                        // 顺序必须在 RAW_PREFIX 与 REPLACE_PREFIX 两者之前判断：
+                        // 三条前缀互不为前缀（首字符分别是 \uE012 / \uE00C / \uE000），
+                        // 但 REPLACE_PREFIX 的判断在后面那个 else 分支里，先拦下最省事、也最不会漏。
+                        if (raw.startsWith(REPLACE_RAW_PREFIX)) {
+                            commitEditorReplacement(raw.removePrefix(REPLACE_RAW_PREFIX))
                             return@PluginPanelRenderer
                         }
                         // 原样上屏通道：RAW 前缀之后的全部字符**不做占位符求值**直接提交。
@@ -634,14 +661,7 @@ class PluginPanelWindow(
                             val text = PluginPanelEvaluator.evaluate(raw)
                             if (text.startsWith(REPLACE_PREFIX)) {
                                 // 完整替换输入框全文（词典点按场景：避免"插入"导致词条重复）
-                                val replacement = text.removePrefix(REPLACE_PREFIX)
-                                val ok = FcitxInputMethodService.instance?.replaceCurrentEditorTextForPlugin(replacement) == true
-                                if (!ok) {
-                                    // 替换失败（无全文/敏感框）：降级为普通插入
-                                    commonKeyActionListener.listener.onKeyAction(
-                                        KeyAction.CommitAction(replacement), KeyActionListener.Source.Keyboard
-                                    )
-                                }
+                                commitEditorReplacement(text.removePrefix(REPLACE_PREFIX))
                             } else {
                                 // 含 {caret} 的提交（成对输入"（）"等）：由 service 摆光标到中间。
                                 // 无标记时与普通 CommitAction 完全等价，老插件不受影响。
@@ -2388,6 +2408,17 @@ companion object {
         const val EXTRA_ASSET_NAME = "com.meng.ime.extra.ASSET_NAME"
         /** 点按 commit 前缀：以它开头 = 完整替换输入框全文（词典词条点按用） */
         const val REPLACE_PREFIX = "\uE000REPLACE\uE000"
+        /**
+         * 点按 commit 前缀：原样替换输入框全文——**先按字节取内容，不做占位符求值**。
+         *
+         * 【为什么在 REPLACE 之外还要一条】REPLACE 通道拿到的是求值后的文本。
+         * 对词典、装饰、定式话术这类「模板」内容是对的，模板里写 {editor} 就该换成输入框内容。
+         * 但翻译译文是**别人（模型）写好的正文**：一段 JSON 里完全可能带着
+         * `{"count": 3}` 或 `见 {editor} 字段` 这样的字面文本，求值后就上了另一段文字，
+         * 而且不报错——用户只会以为模型翻错了，去换引擎重试。
+         * 所以「机器生成的外部内容回填输入框」走这条：字节即所见。
+         */
+        const val REPLACE_RAW_PREFIX = "\uE012REPLACERAW\uE012"
         /**
          * 点按 commit 前缀：以它开头 = **原样**上屏（跳过占位符求值）。
          *

@@ -607,6 +607,8 @@ if (imageEntries.isNotEmpty()) {
                                             .coerceIn(1_000L, 60_000L),
                                     )
                                 },
+                                // type="action" 的动作名（宿主定义的白名单）
+                                doAction = so.optString("action", ""),
                             )
                         )
                     }
