@@ -65,6 +65,20 @@ class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
         setPaddingDp(6, 6, 6, 6)
     }
 
+    /**
+     * 同步按钮（双箭头）。就在搜索放大镜左边，位置与搜索按钮同级。
+     *
+     * 【为什么放在这一行】用户翻剪切板时最常做的两件事：找东西（放大镜）和
+     * 「另一台设备的剪切板怎么还没过来」（同步）。后者原先埋在设置 → 剪切板 →
+     * 管理页里，要连点三层才能看到，且看不到当前是否在房间里。放在顶栏，
+     * 一眼可见、一点就有反应。
+     */
+    val syncToggleButton = ImageView(ctx).apply {
+        setImageResource(R.drawable.ic_baseline_sync_24)
+        contentDescription = ctx.getString(R.string.clipboard_sync)
+        setPaddingDp(6, 6, 6, 6)
+    }
+
     val enableUi = ClipboardInstructionUi.Enable(ctx, theme)
 
     val emptyUi = ClipboardInstructionUi.Empty(ctx, theme)
@@ -98,10 +112,13 @@ class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
     }
 
     /** 输入法顶栏（TitleUi）扩展区，与「剪切板」标题同一行呈现：
-     * 分组筛选栏（横向滚动） + 搜索开关（放大镜，点击弹独立输入窗口） + 删除全部。 */
+     * 分组筛选栏（横向滚动） + 同步（双箭头） + 搜索开关（放大镜，点击弹独立输入窗口） + 删除全部。 */
     val extension = horizontalLayout {
         add(groupFilterScroll, lParams(0, matchParent) {
             weight = 1f
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        })
+        add(syncToggleButton, lParams(dp(40), matchParent) {
             gravity = android.view.Gravity.CENTER_VERTICAL
         })
         add(searchToggleButton, lParams(dp(40), matchParent) {

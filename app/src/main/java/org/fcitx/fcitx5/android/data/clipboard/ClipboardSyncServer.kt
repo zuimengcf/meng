@@ -109,6 +109,35 @@ object ClipboardSyncServer {
     private class Rejected(val code: Int, val errorCode: String, message: String) : Exception(message)
 
     val isRunning get() = running.get()
+    /**
+     * 是否有客户端正在这次连接上工作。
+     *
+     * `onlineClientIds` 靠心跳，粒度是秒级，刚连上的几百毫秒内还看不到；
+     * `activeSockets` 是 accept 到 close 之间一直挂着的真实 TCP 连接，
+     * 「有人在跟我说话」用它判断最准。
+     *
+     * 临时房间的关闭窗口靠它决定要不要等：正在传的东西不能被掐断，
+     * 但也不能因为一直有人挂着就永远不关——上层只在窗口内看它。
+     */
+    val activeConnectionCount get() = activeSockets.size
+    /**
+     * 最近一次有连接被 accept 的时刻（elapsedRealtime），0 表示本次房间还没人来过。
+     *
+     * 【为什么光靠 activeConnectionCount 不够】一次 syncOnce 不是一个 TCP 连接，
+     * 而是一串：engine_hello → engine_pull → engine_push → …，每条都短连接。
+     * 两个请求之间必然有一小段「一条连接都没有」的空隙。上层若只在窗口到点时
+     * 看了一眼 activeConnectionCount，恰好落在空隙里就会以为「没人了」，立刻
+     * stop() 把服务器关掉——然后客户端发第二条请求时，端口已经没了，报
+     * 「找不到连接」。这就是「同步只消耗了第一个请求」的真实原因。
+     *
+     * 所以要有一个时间戳：最近 X 毫秒内还有人来过，就说明这一串请求还没走完，
+     * 不能关。它比 activeConnectionCount 更能代表「对话是否还在进行」。
+     */
+    @Volatile var lastAcceptAt = 0L
+        private set
+    /** 最近一次连接的来源地址（调试/日志用，不参与判定）。 */
+    @Volatile var lastAcceptFrom = ""
+        private set
     val port get() = serverPort
     /** 优先 Wi-Fi/以太网上的私网地址，避免把蜂窝或 VPN 地址展示给同局域网设备。
      *  网卡枚举在部分 ROM 上偶发阻塞数秒，绝不能放在主线程；这里缓存 30 秒，start() 时在 IO 线程预热。 */
@@ -159,6 +188,10 @@ object ClipboardSyncServer {
                     while (isActive && running.get() && socket === ss) {
                         try {
                             val client = ss.accept()
+                            // 记下「刚有人来过」：一次同步是一串短连接，请求之间的空隙
+                            // 不能当成「对话结束」，上层靠这个时间戳判断要不要关。
+                            lastAcceptAt = android.os.SystemClock.elapsedRealtime()
+                            lastAcceptFrom = client.inetAddress?.hostAddress ?: ""
                             if (clients.tryAcquire()) {
                                 activeSockets.add(client)
                                 launch { try { handle(client, onClientSynced) } finally { activeSockets.remove(client); runCatching { client.close() }; clients.release() } }
@@ -182,6 +215,7 @@ object ClipboardSyncServer {
 
     fun stop() {
         running.set(false); acceptJob?.cancel(); acceptJob = null
+        lastAcceptAt = 0L; lastAcceptFrom = ""
         runCatching { socket?.close() }; socket = null; serverPort = 0; password = ""
         activeSockets.forEach { runCatching { it.close() } }; activeSockets.clear()
         ClipboardSyncDiscovery.stopDiscovery(); online.clear(); waitClients.clear(); clientAddrs.clear(); requestIds.clear(); offeredDeliveries.clear(); offeredBlobs.clear(); engineOffers.clear(); kickPending.clear()

@@ -97,10 +97,18 @@ object StatusAreaOrder {
             R.drawable.ic_baseline_code_24,
             StatusAreaEntry.Android.Type.MessagePhraseCipher
         ),
+        // 【常亮】转语音是内置能力，不是可开关的插件：它永远可用，所以恒 active。
+        //
+        // 这一格以前不传 active（默认 false），于是图标一直是 keyTextColor 那个
+        // 暗色，和旁边「未启用的插件」看起来一模一样。用户会以为它没生效、
+        // 或者以为点了才会亮。但它是常驻功能，没有「关」这个状态。
+        // 插件格子的 active 反映「是否启用」，内置功能格子的 active 应当反映
+        // 「是否可用」——内置功能恒可用，那就恒亮。
         StatusAreaEntry.Android(
             ctx.getString(R.string.tts_audio_send),
             R.drawable.ic_baseline_keyboard_voice_24,
-            StatusAreaEntry.Android.Type.TtsAudio
+            StatusAreaEntry.Android.Type.TtsAudio,
+            active = true
         )
     )
 

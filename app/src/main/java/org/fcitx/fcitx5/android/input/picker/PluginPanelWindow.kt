@@ -1676,9 +1676,31 @@ class PluginPanelWindow(
      * 范围内自由排版，但出不了会让下游应用加载失败的极端值（超大位图、全透明底）。
      * 任何一项解析失败或越界，就退回该字段的默认值——一张图不该因为一个参数坏了就出不来。
      */
-    /** 逐行颜色段（pngSpans）：text-to-file 的行级颜色指令。
- *  color/grad 为 null = 该段用全局字色/字渐变。 */
-    private data class PngSpan(val text: String, val color: Int?, val grad: Pair<Int, Int>?)
+    /**
+     * 逐段样式（pngSpans）：text-to-file 的颜色指令 + 行内 Markdown。
+     *
+     * color/grad 为 null = 该段用全局字色/字渐变。
+     *
+     * 【bold/italic/strike/code 为什么不改度量】粗体、斜体在 Android 上是
+     * 「合成字形」（Typeface fake bold / skew），不改字符前进宽度；删除线是
+     * 纯装饰；行内代码只加底色、**故意不换等宽字体**——等宽字体的字符宽度
+     * 与正文字体不同，一旦换了，renderSpansToPng 里「先用纯文本量宽」那一步
+     * 量出来的就不是真实宽度，autoFit 会把图收窄到装不下。
+     * 这也是为什么标题、列表缩进这些「改度量」的语法没做：那需要连量宽一起改。
+     */
+    private data class PngSpan(
+        val text: String,
+        val color: Int?,
+        val grad: Pair<Int, Int>?,
+        /** 粗体（合成加粗，不改前进宽度） */
+        val bold: Boolean = false,
+        /** 斜体（合成倾斜，不改前进宽度） */
+        val italic: Boolean = false,
+        /** 删除线（纯装饰） */
+        val strike: Boolean = false,
+        /** 行内代码（深色底块，不改字体） */
+        val code: Boolean = false,
+    )
 
     private data class PngStyle(
         val width: Int = PNG_WIDTH,
@@ -1832,7 +1854,17 @@ class PluginPanelWindow(
                                     if (a != null && b != null) a to b else null
                                 }
                             }
-                            PngSpan(t, c, g)
+                            // 行内样式：只认 true，别的值（"1"、"yes"、缺失）一律当否。
+                            // 【为什么不用 optBoolean】它接受 "true"/"false" 字符串，
+                            // 也接受 1/0 数字，但插件传的是 JSON true；两者等价，
+                            // 只是显式写出来比一个 optBoolean 更容易看出「缺省是 false」。
+                            PngSpan(
+                                t, c, g,
+                                bold = s.optBoolean("b", false),
+                                italic = s.optBoolean("i", false),
+                                strike = s.optBoolean("s", false),
+                                code = s.optBoolean("code", false),
+                            )
                         }
                     }.getOrDefault(emptyList()),
                 )
@@ -2030,6 +2062,31 @@ class PluginPanelWindow(
                 ss.setSpan(android.text.style.ForegroundColorSpan(col), rng.first, rng.last + 1,
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+            // —— 行内 Markdown：全部是「不改度量」的样式 ——
+            // 粗体与斜体可以同时挂，StyleSpan 会叠加成合成粗斜体。
+            if (span.bold || span.italic) {
+                val style = when {
+                    span.bold && span.italic -> Typeface.BOLD_ITALIC
+                    span.bold -> Typeface.BOLD
+                    else -> Typeface.ITALIC
+                }
+                ss.setSpan(android.text.style.StyleSpan(style), rng.first, rng.last + 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (span.strike) {
+                ss.setSpan(android.text.style.StrikethroughSpan(), rng.first, rng.last + 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (span.code) {
+                // 行内代码：深色底块 + 四周一点内边距。
+                // 【为什么不换等宽字体】见 PngSpan 的注释：等宽会改字符前进宽度，
+                // 让前面「先用纯文本量宽」那一步失真，autoFit 收窄后右端会被裁掉。
+                // 单独一种底色已经足够让读者看出「这是代码」，不需要字体参与。
+                ss.setSpan(
+                    android.text.style.BackgroundColorSpan(codeBackgroundColor(style)),
+                    rng.first, rng.last + 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
         }
         val layout = buildTextLayout(ss, base, textWidth, style.lineSpacing, style.alignCenter)
         val height = (layout.height + style.padding * 2).coerceIn(style.minHeight, heightCap)
@@ -2065,6 +2122,29 @@ class PluginPanelWindow(
         override fun updateDrawState(tp: TextPaint) {
             tp.shader = shader
         }
+    }
+
+    /**
+     * 行内代码的底色：取文字色的 12% 盖在背景色上。
+     *
+     * 【为什么不用固定灰】白底深字配固定灰没问题，但深底白字时固定灰就成了
+     * 「深底上的一块灰」，比背景还亮，看起来像挖了个洞。用文字色做淡底则是
+     * 反过来的：白字→淡白块（在深底上略亮，正是想要的），黑字→浅灰块（在白底上
+     * 略暗）。一个算法两种主题都对，也不用插件多传一个参数。
+     */
+    private fun codeBackgroundColor(style: PngStyle): Int {
+        val fg = style.textColor
+        val bg = style.bgColor
+        val ratio = 0.12f
+        fun mix(a: Int, b: Int, t: Float): Int {
+            val ch = { sh: Int ->
+                val va = (a shr sh) and 0xFF
+                val vb = (b shr sh) and 0xFF
+                ((va + (vb - va) * t).toInt()).coerceIn(0, 255)
+            }
+            return android.graphics.Color.argb(255, ch(16), ch(8), ch(0))
+        }
+        return mix(bg, fg, ratio)
     }
 
     private fun buildTextLayout(

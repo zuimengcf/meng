@@ -128,6 +128,49 @@ object ClipboardSyncClient {
     @Volatile private var generation = 0L
     private val requestLock = Mutex()
 
+    /**
+     * 一次性连上并同步，**不建立常驻会话**。
+     *
+     * 【为什么不用 joinRoom】joinRoom 会拉起三个常驻作业：loop（周期同步）、
+     * waitLoop（长轮询）、suspendMonitor（冻结检测）。顶栏按钮的语义是
+     * 「现在把东西同步一次」，不是「长期驻留在这个房间」。若调用 joinRoom，
+     * 手动那次 syncOnce 之外，loop 醒来还会再同步一遍——用户看到的就是
+     * 「同步完成之后又同步了一次」。
+     *
+     * 这里只做一次握手 + 一次 syncOnce，然后把临时设的 currentRoom 清掉，
+     * 不启动任何后台作业。返回值是本次同步写入的条目数。
+     */
+    suspend fun syncOnceByAddress(addr: String, pwd: String): Int {
+        require(pwd.isNotEmpty()) { "房间密码不能为空" }
+        val normalized = normalizeBaseUrl(addr)
+        ClipboardManager.enableSyncRetention()
+        // 临时把自己当作这个房间的成员，让 syncOnce 走 engine/1 增量协议
+        // （engineMode 需要 sameRoom 才成立）。会话结束后立刻 leaveRoom。
+        val hadRoom = currentRoom
+        val hadPwd = currentPassword
+        try {
+            synchronized(this) {
+                generation++
+                currentRoom = normalized; currentPassword = pwd
+                peerInventory = null; hostCapabilities = emptySet(); clockOffsetMs = 0L; lastLinkFailAt = 0L
+                lastUploadedLocalFingerprint = ""; lastSeenServerFingerprint = ""
+                lastSyncError = null; lastSyncNotice = null; lastSyncSummary = null; onlineDeviceIds = emptySet()
+            }
+            return syncOnce(normalized, pwd)
+        } finally {
+            if (hadRoom.isEmpty()) {
+                // 原本不在任何房间：用完就退，不留常驻作业
+                leaveRoom()
+            } else {
+                // 原本就在房间里：把状态还回去，房间照旧（那条 loop 有自己的 generation 守卫）
+                synchronized(this) {
+                    generation++
+                    currentRoom = hadRoom; currentPassword = hadPwd
+                }
+            }
+        }
+    }
+
     fun joinRoom(addr: String, pwd: String) {
         require(pwd.isNotEmpty()) { "房间密码不能为空" }
         val normalized = normalizeBaseUrl(addr)
