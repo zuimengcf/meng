@@ -70,6 +70,12 @@ object MengPackage {
         val official: Boolean = false,
         /** true = 首次安装（此前无此插件目录）；false = 升级已有插件。用于 UI 区分文案 */
         val firstInstall: Boolean = false,
+        /** 插件显示名（manifest.name），安装成功时带出，供导入清单展示 */
+        val pluginName: String? = null,
+        /** 升级前的旧版本文本（如 "1.3"）；新装为 null。导入清单的 A→B 之 A */
+        val oldVersionText: String? = null,
+        /** 新版本文本（如 "1.4"）。导入清单的 A→B 之 B */
+        val newVersionText: String? = null,
     )
 
     /** 从文件选择器 Uri 安装 .meng 包（先拷临时文件再解析，避免流式 zip 兼容问题） */
@@ -189,6 +195,17 @@ object MengPackage {
         }
         // 拒绝降级
         val dir = File(context.filesDir, "plugins/${manifest.id}")
+        // 【内置保护】原生插件随 APK 编译进来，磁盘上那份外部包不得覆盖它。
+        // 否则任何人打个同名包就能顶掉内置那份——用户在列表里看到的到底是哪一个
+        // 就说不清了。想让位给第三方版本，正确做法是停用内置那个（它仍在列表里，
+        // 状态显示为已停用），而不是覆盖它的实现。
+        if (PluginHost.isNative(manifest.id)) {
+            return InstallResult(
+                false,
+                pluginId = manifest.id,
+                error = "该 id 由宿主内置插件占用，不可被外部包覆盖（如需使用第三方版本请先停用内置插件并更换 id）",
+            )
+        }
         val existingMf = File(dir, ENTRY_MANIFEST)
         if (existingMf.exists()) {
             val old = parseManifest(existingMf.readText())
@@ -199,6 +216,12 @@ object MengPackage {
         // 首次安装（目录不存在）→ 默认关闭，用户在插件列表手动开启后才参与管线。
         // 官方/第三方一视同仁：插件能力包括读输入框全文等，首次装机不静默生效。
         val firstInstall = !dir.exists()
+        // 旧版本文本：升级时读旧 manifest 带出（导入清单 A→B 的 A）；读不到就退数字版
+        val oldVerText = if (!firstInstall) {
+            runCatching {
+                parseManifest(File(dir, ENTRY_MANIFEST).readText())?.versionText
+            }.getOrNull()
+        } else null
         // 原子安装：先写临时目录再整体替换
         val tmpDir = File(context.cacheDir, "meng_install_${manifest.id}_${System.currentTimeMillis()}")
         // 【升级保值】整体替换会删掉插件目录里的一切。要搬回的东西分两类：
@@ -238,8 +261,30 @@ object MengPackage {
         //
         // 按正则收而不写死名字：文件名由插件自己声明（dict_car / dict_person …），
         // 枚举不全会漏。包里自带的 dict*.txt 会在解压时覆盖同名文件，搬回来不会盖掉新版。
+        // dict_*.txt 分两类，升级保值语义完全不同：
+        //
+        //  ① 转换产物（RimeLuaDict 从 rime 资源转出的 dict_car.txt 等）：
+        //     包里没有，不搬回就永久丢失——必须保值。判据是 dictsync.json
+        //     里登记了它（键 = 产物文件名），登记即「本机生成过」的事实。
+        //  ② 包内容（smart-dict 这类插件，词库本身就是包的一部分）：
+        //     新包刚写进目录，旧文件搬回会以 copyTo(overwrite=true)
+        //     【覆盖掉新版的干净词库】。曾经只按文件名 regex 判「是 dict_*.txt
+        //     就搬」，用户装了修好词库的新插件包，装完仍是坏数据——
+        //     「装了没生效」最难排查：包是干净的、代码是对的、机器上是旧的。
+        //     判据收紧为「指纹登记过才算产物」，未登记的 dict_*.txt 视为包内容，
+        //     让新包覆盖，不保值。
+        val syncFile = File(dir, "dictsync.json")
+        val registeredOutputs = runCatching {
+            if (syncFile.isFile) {
+                val o = org.json.JSONObject(syncFile.readText(Charsets.UTF_8))
+                val keys = HashSet<String>()
+                val it = o.keys()
+                while (it.hasNext()) keys.add(it.next())
+                keys
+            } else emptySet()
+        }.getOrDefault(emptySet())
         val runtimeDictFiles = dir.listFiles { f ->
-            f.isFile && DICT_ENTRY.matches(f.name)
+            f.isFile && DICT_ENTRY.matches(f.name) && f.name in registeredOutputs
         }?.map { it.name } ?: emptyList()
         // 包内图片资产（贴纸包）：这些属于包内容，不搬
         val packagedImages = imageEntries.toSet()
@@ -396,7 +441,17 @@ if (imageEntries.isNotEmpty()) {
             // 首次安装：写 enabled=false，管线/面板在用户手动开启前不生效
             PluginHost.markNewInstall(manifest.id)
         }
-        return InstallResult(true, pluginId = manifest.id, version = manifest.version, official = official, firstInstall = firstInstall)
+        return InstallResult(
+            true,
+            pluginId = manifest.id,
+            version = manifest.version,
+            official = official,
+            firstInstall = firstInstall,
+            pluginName = manifest.name,
+            oldVersionText = oldVerText?.takeIf { it.isNotEmpty() },
+            newVersionText = manifest.versionText.takeIf { it.isNotEmpty() }
+                ?: manifest.version.toString(),
+        )
     }
 
     /**
@@ -589,6 +644,8 @@ if (imageEntries.isNotEmpty()) {
                                 optionsFrom = so.optJSONObject("optionsFrom")?.let { oo ->
                                     val u = oo.optString("url", "")
                                     if (u.isEmpty()) null else PluginOptionSource(
+                                        // 归属插件：联网权限与审计日志都以它为准
+                                        pluginId = id,
                                         url = u,
                                         headers = oo.optJSONObject("headers")?.let { ho ->
                                             buildMap {
@@ -629,6 +686,28 @@ if (imageEntries.isNotEmpty()) {
                     }
                 }
             } ?: emptyList(),
+            // 通用命令名：commands:["calc","c"] → 输入框里 `.calc 1+1` 点「更多」直接进本插件面板。
+            // 【为什么不复用 menus】menus 是「详情页里的入口列表」，是给用户点的；commands 是
+            // 「输入框里敲的名字」，是给宿主路由的。两者数据源不同、生命周期不同（菜单项要
+            // 有标题和图标，命令名只有一串字符），合在一起会让两边都别扭。
+            // 【为什么去重】同一插件里写 `["calc","Calc"]` 是笔误，不是两个别名——
+            // 大小写不敏感意味着它们本就是同一个入口，留着会让「最长别名优先」算错长度。
+            commands = o.optJSONArray("commands")?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        // 只接受真正的字符串项。
+                        // 【为什么不用 optString】org.json 的 optString 会把数字 5 变成 "5"、
+                        // 把对象变成 "{...}"，于是 `"commands":[5]` 会悄悄注册一条叫 `5` 的命令。
+                        // 它虽然永远命中不到（命令名首字符必须是字母），但会让插件详情页
+                        // 「这个插件接哪些命令」的展示里出现一条不存在的命令。
+                        val raw = arr.opt(i) as? String ?: continue
+                        val c = raw.trim().removePrefix(".").removePrefix("/").removePrefix("。")
+                        // 只收「能直接当命令名用」的串：非空、且不含空白（`"calc 1+1"` 是误写）
+                        if (c.isEmpty() || c.any { it.isWhitespace() }) continue
+                        if (none { it.equals(c, ignoreCase = true) }) add(c)
+                    }
+                }
+            } ?: emptyList(),
             // 词典能力声明：dict:{"defSearch":true} → 释义列纳入宿主搜索（通用能力，插件自声明）
             dictDefSearch = o.optJSONObject("dict")?.optBoolean("defSearch", false) ?: false,
             // 面板一次查询条数上限：dict:{"panelMax":200} → 覆盖默认 60（夹在 1..500）
@@ -639,6 +718,16 @@ if (imageEntries.isNotEmpty()) {
             netEnabled = o.optJSONObject("net")?.optBoolean("enabled", true) ?: false,
             netTimeoutMs = o.optJSONObject("net")?.let { n ->
                 if (n.has("timeoutMs")) n.optLong("timeoutMs", 0L) else null
+            },
+            // 短链展开声明：shortLink:true → 粘贴前把 t.cn/b23.tv 这类短链换成真实地址。
+            // 【为什么要一个开关而不是发现短链就展开】展开要发一次 HTTP，属于「会对外
+            // 发起网络请求」的行为。默认不做，只有插件明确声明时才做——用户的粘贴内容
+            // 不该因为装了输入法就被静默地上报给某个短链服务。
+            // 也接受 shortLink:{"enabled":true} 的对象写法，与 net/dict 的声明风格一致。
+            shortLink = when (val sl = o.opt("shortLink")) {
+                is Boolean -> sl
+                is JSONObject -> sl.optBoolean("enabled", false)
+                else -> false
             },
             // Lua 数据同步声明：rimeLua:[{from,prefix,out,...}] → 宿主开面板前自动搬运。
             // 缺失/空数组 = 不需要同步（普通插件不受影响）。

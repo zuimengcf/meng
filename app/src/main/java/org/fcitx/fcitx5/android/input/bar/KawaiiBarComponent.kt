@@ -315,7 +315,44 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     windowManager.attachWindow(ClipboardWindow())
                 }
                 moreButton.setOnClickListener {
-                    windowManager.attachWindow(StatusAreaWindow())
+                    // 通用命令入口：输入框以 `.` `/` `。` 开头且命令已注册 → 直接进插件面板；
+                    // 否则照常弹「更多」。
+                    //
+                    // 【为什么挂在「更多」上，而不是单独加一个按钮、也不是在输入时拦截】
+                    //   ① 不在输入时拦截：`.` 是英文句号，`。` 是中文句号，`/` 是斜杠。
+                    //      用户打「好。明天见」时宿主若抢走输入，等于把他的标点吃掉——
+                    //      这是最不该发生的一类错误，宁可要一次额外点按。
+                    //   ② 不加油门按钮：「更多」本来就是「我要用插件」的动作，命令入口
+                    //      正是插件的一种；再开一个按钮会把同一件事拆成两个入口，
+                    //      用户还得记住「哪个入口对应哪种插件」。
+                    //
+                    // 【为什么这里读输入框】点按发生在主线程，读一次全文很快；
+                    // 而解析与查表都在 [CommandRouter] 里，本处只做「照着结果走」。
+                    val q = service.readCurrentEditorTextForPlugin()
+                    when (val routed = org.fcitx.fcitx5.android.plugin.CommandRouter.route(q)) {
+                        null -> windowManager.attachWindow(StatusAreaWindow())
+                        is org.fcitx.fcitx5.android.plugin.CommandRouter.Route.Unknown ->
+                            windowManager.attachWindow(StatusAreaWindow())
+                        is org.fcitx.fcitx5.android.plugin.CommandRouter.Route.Ok ->
+                            windowManager.attachWindow(
+                                org.fcitx.fcitx5.android.input.picker.PluginPanelWindow(
+                                    routed.pluginId, routed.parsed,
+                                )
+                            )
+                        // 冲突：谁都不打开，把撞名的插件 id 念出来。
+                        //
+                        // 【为什么必须让用户看见，而不是静默退回「更多」】静默的话，
+                        // 用户敲 `.c` 只会觉得「这条命令坏了」，而实际是两个插件抢名字。
+                        // 报出来他才能去关掉一个——那是他自己能解决的。
+                        is org.fcitx.fcitx5.android.plugin.CommandRouter.Route.Conflict ->
+                            android.widget.Toast.makeText(
+                                context,
+                                "命令「${routed.cmd}」被多个插件同时声明：${
+                                    routed.pluginIds.joinToString("、")
+                                }。已停用这条命令，请关闭其中一个插件。",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                    }
                 }
             }
             clipboardUi.suggestionView.apply {
@@ -498,7 +535,18 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         when (window) {
             is InputWindow.ExtendedInputWindow<*> -> {
                 titleUi.setTitle(window.title)
-                window.onCreateBarExtension()?.let { titleUi.addExtension(it, window.showTitle, window.anchorExtensionStart) }
+                // 【返回键可见性必须每个窗口进来都重设】它原先只在 addExtension 里设，
+                // 而 addExtension 只对提供扩展视图的窗口调用。插件面板与选择器都不提供，
+                // 于是返回键的可见性会一直沿用上一个窗口留下的值：
+                // 开过一次选择器（showTitle=false → 隐藏）之后，所有插件面板都没返回键，
+                // 且再也恢复不了——用户只能靠系统手势收起输入法。
+                // 这里无条件设一次，窗口自己的 showBackButton 说了算。
+                titleUi.setBackButtonVisible(window.showBackButton)
+                window.onCreateBarExtension()?.let {
+                    titleUi.addExtension(
+                        it, window.showTitle, window.anchorExtensionStart, window.showBackButton
+                    )
+                }
                 titleUi.setReturnButtonOnClickListener {
                     windowManager.attachWindow(KeyboardWindow)
                 }

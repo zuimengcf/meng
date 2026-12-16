@@ -47,6 +47,17 @@ object TtsAudioCommit {
         if (PluginHost.settingOf("tts-voice", "oggExt", "false") == "true") "ogg" else "wav"
 
     /**
+     * 生成后是否清空输入框：tts-voice 插件设置 clearAfterSend（默认关）。
+     *
+     * 【为什么默认关】发送音频只是用户当下的一步操作，输入框里那段文字他可能还要
+     * 再发一遍、或者改几个字再生成第二条。默认清掉等于替他做决定，而且他回到
+     * 输入框发现字没了，多半会以为是自己发消息时被吞了。
+     * 想要「发完就清」的人在插件设置里开一次即可，选择权交给用户。
+     */
+    private fun shouldClearAfterSend(): Boolean =
+        PluginHost.settingOf("tts-voice", "clearAfterSend", "false") == "true"
+
+    /**
      * 提交音频给当前输入框；目标不收时按 tts-voice 的 shareFallback 决定弹分享还是只提示。
      *
      * 系统 TTS 与 mtts 两条链路都走这里，保证兜底行为一致。
@@ -54,9 +65,9 @@ object TtsAudioCommit {
     private fun deliver(service: FcitxInputMethodService, target: File, mime: String) {
         val ok = target.length() > 0 && service.commitAudio(target.absolutePath, mime)
         android.util.Log.i("MengTts", "commitAudio ok=$ok size=${target.length()} mime=$mime")
+        // 兜底：当前输入框不支持直插音频 → 按 tts-voice 插件设置决定是否弹分享
+        val shareFallback = PluginHost.settingOf("tts-voice", "shareFallback", "true") == "true"
         if (!ok) {
-            // 兜底：当前输入框不支持直插音频 → 按 tts-voice 插件设置决定是否弹分享
-            val shareFallback = PluginHost.settingOf("tts-voice", "shareFallback", "true") == "true"
             if (!shareFallback) {
                 target.delete()
                 Toast.makeText(service, R.string.tts_target_unsupported, Toast.LENGTH_SHORT).show()
@@ -65,6 +76,12 @@ object TtsAudioCommit {
             }
         } else {
             Toast.makeText(service, R.string.tts_audio_sent, Toast.LENGTH_SHORT).show()
+        }
+        // 清空只在**音频真的交出去了**之后做：直插成功，或分享面板已经起来了，
+        // 才算这段文字已经变成了别的东西。两者都没成时输入框里那段文字是唯一
+        // 还能重试的副本，清掉就得让用户重新打一遍。
+        if (shouldClearAfterSend() && (ok || shareFallback)) {
+            service.clearEditorTextForPlugin()
         }
     }
 

@@ -49,7 +49,23 @@ class StatusAreaOrderFragment : Fragment() {
         val ctx = requireContext()
         val fgColor = themeColor(android.R.attr.textColorPrimary)
         val subColor = themeColor(android.R.attr.textColorSecondary)
-        adapter = OrderAdapter(items) { fgColor }
+        adapter = OrderAdapter(
+            items,
+            { fgColor },
+            // 收纳状态每次都从存储读：用户可能刚在别处改过（面板里长按收纳）。
+            // 这里只读 SharedPreferences 的一个 StringSet，代价可以忽略。
+            isTucked = { e -> StatusAreaOrder.isTucked(requireContext(), e.orderKey) },
+            onToggleTuck = { e ->
+                val now = !StatusAreaOrder.isTucked(requireContext(), e.orderKey)
+                StatusAreaOrder.setTucked(requireContext(), e.orderKey, now)
+                adapter.notifyDataSetChanged()
+                Toast.makeText(
+                    requireContext(),
+                    if (now) "已收纳：不在「更多」面板显示" else "已恢复显示",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+        )
 
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
@@ -154,12 +170,14 @@ class StatusAreaOrderFragment : Fragment() {
 
     private class OrderAdapter(
         private val items: List<StatusAreaEntry>,
-        private val labelColor: () -> Int
+        private val labelColor: () -> Int,
+        /** 收纳状态查询与切换：由宿主页面注入，适配器不认识存储细节 */
+        private val isTucked: (StatusAreaEntry) -> Boolean,
+        private val onToggleTuck: (StatusAreaEntry) -> Unit,
     ) : RecyclerView.Adapter<OrderAdapter.Holder>() {
 
-        class Holder(val root: LinearLayout, val icon: TextView, val label: TextView) :
+        class Holder(val root: LinearLayout, val icon: TextView, val label: TextView, val tuck: TextView) :
             RecyclerView.ViewHolder(root)
-
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
             val ctx = parent.context
             val root = LinearLayout(ctx).apply {
@@ -183,11 +201,18 @@ class StatusAreaOrderFragment : Fragment() {
                 textSize = 16f
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
+            // 【为什么每行一个收纳按钮而不是长按】本页长按已经是「拖动排序」，
+            // 再抢长按会变成两件事靠同一下手势，用户没法表达。
+            // 收纳与拖动是并列的两个操作，各占一个手势区最清楚。
+            val tuck = TextView(ctx).apply {
+                textSize = 13f
+                setPadding(ctx.dp(12), ctx.dp(6), 0, ctx.dp(6))
+            }
             root.addView(icon)
             root.addView(label)
-            return Holder(root, icon, label)
+            root.addView(tuck)
+            return Holder(root, icon, label, tuck)
         }
-
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val entry = items[position]
             holder.label.text = entry.label
@@ -197,10 +222,19 @@ class StatusAreaOrderFragment : Fragment() {
             val d = entry.drawable(ctx)
             // 多色自绘图（manifest.iconTint=false）不染色，其余跟随标签颜色
             val noTint = (entry as? StatusAreaEntry.Android)?.iconTint == false
-            if (!noTint) d?.setTint(holder.label.currentTextColor)
+if (!noTint) d?.setTint(holder.label.currentTextColor)
             holder.icon.setCompoundDrawablesWithIntrinsicBounds(d, null, null, null)
-        }
 
+            val tucked = isTucked(entry)
+            // 收纳后的条目在面板里不出现，所以这里必须给出可见的区别，
+            // 否则用户在这一页看到它好好的，回到面板却找不到，会以为是 bug。
+            holder.label.alpha = if (tucked) 0.45f else 1f
+            holder.icon.alpha = if (tucked) 0.45f else 1f
+            holder.tuck.text = if (tucked) "已收纳 · 点按恢复" else "收纳"
+            holder.tuck.setTextColor(holder.label.currentTextColor)
+            holder.tuck.alpha = if (tucked) 1f else 0.6f
+            holder.tuck.setOnClickListener { onToggleTuck(entry) }
+        }
         override fun getItemCount() = items.size
     }
 }

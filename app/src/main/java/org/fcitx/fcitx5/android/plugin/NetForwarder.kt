@@ -89,15 +89,18 @@ object NetForwarder {
      *  （真要解决「看不到进度」得改流式，那是另一件事；这轮先让长回答不被误杀。） */
     private const val MAX_TIMEOUT_MS = 180_000L
     /** 响应体截断上限。
-     *  必须小于引擎单次调用输入限制（面板插件已放宽到 8MB，见
+     *  必须小于引擎单次调用输入限制（面板插件已放宽到 64MB，见
      *  ScriptPlugin.PANEL_INPUT_LIMIT_BYTES），留出 ctx JSON 外层开销。
      *  原来是 1MB —— 那是按「搜索接口返回几条摘要」估的。但同一个转发器
      *  也要转发 AI 的 chat/completions 响应：推理型模型一条完整回答加上
      *  reasoning_content 轻松超过 1MB（尤其中文，3 字节/字），被截断后
      *  JSON 解析直接失败，插件只能显示「AI 响应无法解析」。
-     *  放宽到 4MB：单条回答正常在 100KB 以内，4MB 足以覆盖极端长文，
-     *  又不会让一次响应把 8MB 的面板输入预算吃光。 */
-    private const val MAX_RESPONSE_BYTES = 4L * 1024 * 1024
+     *  4MB → 32MB：图床/画集插件要取的是**原图**，而原图动辄十几 MB
+     *  （实测 wallhaven 单张 16MB、yande.re 7MB、pixiv original 常 10MB+）。
+     *  4MB 时代这些图全被截断成半张，且不报错，只是静静地给坏图——
+     *  比取不到更糟。32MB 覆盖了主流图站的原图，同时对 64MB 的引擎
+     *  预算还留着一半（二进制响应要 base64 膨胀 4/3，32MB → 约 43MB）。 */
+    private const val MAX_RESPONSE_BYTES = 32L * 1024 * 1024
     private const val MAX_REQUEST_BYTES = 2L * 1024 * 1024
     private const val MAX_REQUESTS_PER_ROUND = 8
     /** 重定向手动跟随上限：图床/短链两三跳是常态，5 跳足以覆盖，超了多半是环。 */
@@ -105,7 +108,14 @@ object NetForwarder {
     /** 滑动窗口限额：60s 内每插件请求数 / 累计下载字节 */
     private const val QUOTA_WINDOW_MS = 60_000L
     private const val QUOTA_WINDOW_REQ = 30
-    private const val QUOTA_WINDOW_BYTES = 20L * 1024 * 1024
+    /** 20MB → 96MB：与 [MAX_RESPONSE_BYTES] 同步放宽。
+     *  窗口限额的本意是「防一个插件在后台无限跑流量」，不是「限制单次取图」。
+     *  单条响应上限提到 32MB 后，如果窗口还卡在 20MB，那么取一张 16MB 原图
+     *  就会把整个窗口额度吃掉大半，紧接着的第二张直接被拒——用户看到的是
+     *  「第一张能显示，点下一页就没反应了」，很难联想到是配额。
+     *  96MB ≈ 三张 32MB 满额响应，既容得下连续取图，又不至于让失控的插件
+     *  在一分钟内刷出几百 MB。 */
+    private const val QUOTA_WINDOW_BYTES = 96L * 1024 * 1024
     /** 请求日志环形缓冲容量（内存热数据；同时落盘，见 appendLogFile） */
     private const val LOG_CAPACITY = 200
 
@@ -369,7 +379,15 @@ object NetForwarder {
         result.put("id", req.id)
         val target = targetOf(req.url)
         val started = System.nanoTime()
-        // 三层开关检查（全局 → 插件）
+        // 三层开关检查（声明 → 全局 → 插件）
+        //
+        // 第一层「声明」在沙箱路径上本来是天然成立的（ScriptPlugin 只有在
+        // manifest.netEnabled 为真时才会解析 net 指令，否则 maxRounds=0 直接跳过），
+        // 但仍然在这里显式写一遍：本函数是 execute 的唯一落点，将来有人从别处
+        // 调进来（比如给原生插件开一条转发通道），规则不该依赖调用方记得。
+        if (!pluginDeclaredNet(pluginId)) {
+            return denied(result, pluginId, req, target, started, "net not declared", "net_not_declared")
+        }
         if (!globalEnabled(ctx)) {
             return denied(result, pluginId, req, target, started, "net disabled globally", "net_disabled_global")
         }
@@ -494,6 +512,9 @@ object NetForwarder {
             "联网总开关是关的。到「设置 → 输入法插件 → 联网总开关」打开后重试。"
         "net_disabled_plugin" ->
             "这个插件还没被允许联网。到「插件详情页 → 允许联网」打开后重试。"
+        "net_not_declared" ->
+            "这个插件没有申请联网，请求已被拦下。它需要在 manifest 里声明 net 才能使用网络" +
+                "——这是插件自身的问题，不是设置没开。请向插件作者反馈。"
         "quota" ->
             "触发了单插件限额（每分钟请求数或流量）。等一分钟再试，或降低刷新频率。"
         "no_permission" ->
@@ -643,7 +664,17 @@ object NetForwarder {
         // responseCode 一旦返回过，就说明请求已经到达对端，重试会有副作用。
         var reachedServer = false
         return try {
-            conn = URL(req.url).openConnection() as HttpURLConnection
+            // 【代理接入点：插件请求的唯一出口】
+            // 代理只挂在这里——宿主自己的剪贴板同步与短链解析不走这条路径，
+            // 所以「配错代理」不会顺带弄坏同步。参数判定用 NetProxySettings.proxyFor
+            // （已含总开关 + 每插件三态 + 地址合法性），返回 null 即直连。
+            val proxyCfg = NetProxySettings.proxyFor(ctx, pluginId)
+            val proxy = proxyCfg?.let {
+                java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(it.host, it.port))
+            }
+            val url = URL(req.url)
+            conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection())
+                as HttpURLConnection
             // 连接超时必须远小于读取超时：
             // - 握手阶段对端通常几十毫秒回 SYN-ACK，等 120s 毫无意义，
             //   只会把「本该 8 秒失败并重试」拖成「硬卡两分钟」；
@@ -820,7 +851,6 @@ object NetForwarder {
         }
         return Attempt.FailureKind.OTHER
     }
-
     /** 从 URL 提取 host+path+query（截断 200 字符）作为追踪目标——元数据，不碰内容 */
     private fun targetOf(url: String): String {
         return runCatching {
@@ -830,6 +860,105 @@ object NetForwarder {
             t.take(200)
         }.getOrDefault(url.take(200))
     }
+
+    // ===== 宿主代发的插件请求：统一的权限与审计出口 =====
+
+    /**
+     * 宿主替某个插件发一次 HTTP 之前的**唯一放行入口**。
+     *
+     * 【为什么需要它】插件联网有两道开关——全局 `net_forwarder_enabled` 与插件级
+     * `plugin_<id>_net_enabled`（默认关闭）。但那只拦得住沙箱里发出的 `net` 指令。
+     * 宿主里凡是「某个插件声明了能力 → 宿主替它发请求」的功能，如果不显式经过这里，
+     * 就拥有了一个**绕过用户授权**的网络出口：用户以为关掉了插件联网，实际上自己的
+     * IP 仍在往外连。
+     *
+     * 短链展开（[ShortLinkResolver]）就是这样一个功能：manifest 里 `shortLink:true`
+     * 一句声明，宿主就在粘贴前发 HEAD 请求。它曾经直接 `URL.openConnection()`，
+     * 吃 APK 的 INTERNET 权限，与插件层的两道开关毫无关系。
+     *
+     * 【口径】凡是「因插件而产生、目标是外网」的请求，一律经由本函数判定，
+     * 拒绝时按 [REJECTED]（-1）落一条日志，与沙箱插件的拒绝记录同形——
+     * 这样用户在一次日志里就能看到「谁的请求、被什么挡下的」。
+     *
+     * @return true = 允许发出；false = 被开关拒绝，调用方必须安静放弃（不重试、不报错）
+     */
+    fun authorizeHostRequest(ctx: Context, pluginId: String): Boolean {
+        // 【第一道：这个插件到底有没有申请过联网】manifest 里的 `net` 声明是插件
+        // 向宿主提出的申请。没申请就一律不发——哪怕用户曾把 plugin_<id>_net_enabled
+        // 置成 true（例如旧版本装过、或手改过偏好），也不能凭一个残留的开关值
+        // 就给它开网络。开关是「同意」，声明是「申请」，缺一不可。
+        if (!pluginDeclaredNet(pluginId)) return false
+        return globalEnabled(ctx) && pluginEnabled(ctx, pluginId)
+    }
+
+    /**
+     * 该插件是否在 manifest 里声明了联网（`net.enabled`）。
+     *
+     * 【为什么「查不到」按 false 处理】插件未安装、解析失败、或 manifest 里没有 net
+     * 字段，三种情况都取不到「已申请」的证据。这里不能宽容——一次误判为 true
+     * 就是一个无授权的网络出口，而误判为 false 最多是功能不工作（用户会发现并来问）。
+     */
+    fun pluginDeclaredNet(pluginId: String): Boolean = runCatching {
+        PluginHost.snapshot().any { it.manifest.id == pluginId && it.manifest.netEnabled }
+    }.getOrDefault(false)
+
+    /**
+     * 记录一条**被拒绝**的宿主代发请求。
+     *
+     * 走与沙箱插件完全相同的日志与统计通道，只是请求没有真的发出：
+     * `status` 用 [-1]（与 [denied] 同一个值，日志页据此显示为「被拒绝」）、
+     * 字节数为 0。用户在「插件联网」页能看见它，也能在插件使用统计里看出
+     * 「这个插件试过发请求但没被授权」。
+     */
+    fun recordHostRequestRejected(pluginId: String, url: String, reason: String) {
+        val started = System.nanoTime()
+        runCatching {
+            record(
+                pluginId = pluginId,
+                req = NetRequest(id = "host", method = "HEAD", url = url, headers = emptyMap(), body = null),
+                target = targetOf(url),
+                status = -1,
+                reqBytes = 0,
+                respBytes = 0,
+                startedNanos = started,
+                error = reason,
+            )
+        }
+    }
+
+    /**
+     * 记录一条**已发出**的宿主代发请求。
+     *
+     * 【为什么要由调用方回报状态码】宿主代发的请求（如短链 HEAD 探针）不读 body、
+     * 只看到第一个 3xx 的 Location 就停，形态与沙箱插件的转发不同，无法复用
+     * [executeOne] 的内部记账。[record] 只关心「谁、打到哪、什么结果、多久」，
+     * 这四个字段宿主角色的调用方都拿得到，所以直接开放这一层，而不是复制一套统计。
+     */
+    fun recordHostRequest(
+        pluginId: String,
+        url: String,
+        method: String,
+        status: Int,
+        reqBytes: Long,
+        respBytes: Long,
+        startedNanos: Long,
+        error: String?,
+    ) {
+        runCatching {
+            record(
+                pluginId = pluginId,
+                req = NetRequest(id = "host", method = method, url = url, headers = emptyMap(), body = null),
+                target = targetOf(url),
+                status = status,
+                reqBytes = reqBytes,
+                respBytes = respBytes,
+                startedNanos = startedNanos,
+                error = error,
+            )
+        }
+    }
+
+
 
     /** 记录一条请求日志（环形缓冲 FIFO）+ 持久化累计统计 */
     private fun record(
@@ -902,6 +1031,21 @@ object NetForwarder {
             totalFailures = sp.getLong("plugin_${pluginId}_net_fail", 0L),
             totalBytesDown = sp.getLong("plugin_${pluginId}_net_down", 0L),
         )
+    }
+
+    /**
+     * 从备份写回累计统计（数据管理页的「恢复」用）。
+     *
+     * 【为什么是覆盖】累计统计说的是「这台设备上这个插件联网过几次」。
+     * 恢复的语义是「把这台设备的状态变成备份里那台的样子」，所以是覆盖：
+     * 叠加上去会得到一个既不属于这台也不属于那台的数，比不恢复更糊涂。
+     */
+    fun importStats(ctx: Context, pluginId: String, s: NetPluginStats) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong("plugin_${pluginId}_net_req", s.totalRequests)
+            .putLong("plugin_${pluginId}_net_fail", s.totalFailures)
+            .putLong("plugin_${pluginId}_net_down", s.totalBytesDown)
+            .apply()
     }
 
     // ===== 滑动窗口限额 =====

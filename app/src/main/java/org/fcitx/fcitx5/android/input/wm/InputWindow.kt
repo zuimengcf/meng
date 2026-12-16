@@ -78,6 +78,16 @@ sealed class InputWindow : Dependent {
             return null
         }
 
+        /**
+         * 顶栏返回键是否显示。默认跟随 [showTitle]，即「有标题才有返回键」的老语义。
+         *
+         * 【为什么必须能单独指定】插件面板恰恰是「没有标题、却必须有返回键」：
+         * 它整块区域自绘，顶栏那行是唯一露出来的宿主控件，返回键是退回键盘的唯一入口。
+         * 绑在 showTitle 上的话，这类窗口的返回键会被一起藏掉，用户被困在面板里。
+         */
+        open val showBackButton: Boolean
+            get() = showTitle
+
         override val type: KClass<out IUniqueComponent<*>> by lazy { defaultType() }
 
         override fun equals(other: Any?): Boolean = defaultEquals(other)

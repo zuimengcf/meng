@@ -48,9 +48,21 @@ object PluginOptionFetcher {
     fun fetch(src: PluginOptionSource, resolve: (String) -> String): Result {
         val url = substitute(src.url, resolve)
         if (url.isBlank()) return Result.Fail("地址为空")
+        // 【联网权限】这是「因插件而产生的请求」（插件设置项声明的动态选项拉取）。
+        // 虽然请求由宿主发出、URL 也写在 manifest 里，但访问的地址、鉴权头都来自
+        // 插件声明——它是插件能力的延伸，必须过插件联网的两道开关。
+        // 未授权时返回可读的失败原因，设置页会把这句话直接显示给用户。
+        val appCtx = org.fcitx.fcitx5.android.utils.appContext
+        if (!NetForwarder.authorizeHostRequest(appCtx, src.pluginId)) {
+            runCatching {
+                NetForwarder.recordHostRequestRejected(src.pluginId, url, "net disabled for plugin")
+            }
+            return Result.Fail(NetForwarder.hintOf("net_disabled_plugin"))
+        }
         var conn: HttpURLConnection? = null
+        val started = System.nanoTime()
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = (NetProxySettings.open(appCtx, src.pluginId, url) as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = src.timeoutMs.toInt()
                 readTimeout = src.timeoutMs.toInt()
@@ -66,22 +78,39 @@ object PluginOptionFetcher {
                 val body = runCatching {
                     conn.errorStream?.bufferedReader()?.use { it.readText() }
                 }.getOrNull().orEmpty()
+                NetForwarder.recordHostRequest(
+                    src.pluginId, url, "GET", code, 0, 0, started, "HTTP $code"
+                )
                 Result.Fail("HTTP $code ${brief(body)}".trim())
             } else {
                 val body = conn.inputStream.bufferedReader().use { r ->
                     val sb = StringBuilder()
                     val buf = CharArray(8192)
+                    var cut = false
                     while (true) {
                         val n = r.read(buf)
                         if (n <= 0) break
                         sb.append(buf, 0, n)
-                        if (sb.length > MAX_BODY_BYTES) return Result.Fail("响应过大")
+                        if (sb.length > MAX_BODY_BYTES) { cut = true; break }
                     }
-                    sb.toString()
+                    if (cut) null else sb.toString()
+                } ?: run {
+                    NetForwarder.recordHostRequest(
+                        src.pluginId, url, "GET", code, 0, MAX_BODY_BYTES.toLong(), started, "响应过大"
+                    )
+                    return Result.Fail("响应过大")
                 }
+                NetForwarder.recordHostRequest(
+                    src.pluginId, url, "GET", code, 0, body.length.toLong(), started, null
+                )
                 parse(body, src)
             }
         } catch (e: Exception) {
+            runCatching {
+                NetForwarder.recordHostRequest(
+                    src.pluginId, url, "GET", 0, 0, 0, started, e.message?.take(120)
+                )
+            }
             Result.Fail(e.message ?: e.javaClass.simpleName)
         } finally {
             conn?.disconnect()

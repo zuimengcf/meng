@@ -4,6 +4,8 @@
  */
 package org.fcitx.fcitx5.android.plugin
 import android.content.Context
+import org.fcitx.fcitx5.android.plugin.native.NativePanelHook
+import org.fcitx.fcitx5.android.plugin.native.NativePlugins
 import org.fcitx.fcitx5.android.utils.appContext
 import timber.log.Timber
 import java.io.File
@@ -45,6 +47,9 @@ object PluginHost {
     fun ensureInitialized() {
         if (initialized) return
         initialized = true
+        // 【顺序有意义】内置源先注册：reloadFrom 里「id 已存在就跳过」，
+        // 于是同 id 时内置那份胜出。外部目录里即便残留同名目录也不会顶掉内置版。
+        registerSource(NativeSource)
         registerSource(ExternalSource)
     }
 
@@ -230,6 +235,28 @@ object PluginHost {
         return runCatching { plugin.keySounds() }.getOrNull()
     }
 
+    /**
+     * 短链展开：取「第一个声明了 shortLink 且当前可用」的插件 id，用于记账与日志。
+     *
+     * 【为什么返回 id 而不是布尔】实现完全在宿主（[ShortLinkResolver]），
+     * 但「谁声明的这件事」要落到这个插件头上：它的统计里应当能看到这次调用，
+     * 用户关掉它之后短链就不再展开。返回 id 而不是 true，是为了让调用点
+     * 能在一次粘贴里只问一次、把 id 传下去，同时不把「是否可用」的判定
+     * 分散到粘贴路径里。
+     *
+     * 门禁与 [pairRulesOf] 一致：兼容 / 用户启用 / 未熔断。三者缺一不可——
+     * 一个被熔断的插件不该还能改变用户上屏的文字。
+     *
+     * @return 插件 id；无可用声明者返回 null
+     */
+    fun shortLinkOwner(): String? {
+        ensureInitialized()
+        return all.firstOrNull { p ->
+            val m = p.manifest
+            m.shortLink && compatible(p) && userEnabled(m) && !PluginPipeline.shouldTrip(m.id)
+        }?.manifest?.id
+    }
+
     /**【.meng 安装】安装成功后重扫 */
     fun installMeng(uri: android.net.Uri): MengPackage.InstallResult {
         ensureInitialized()
@@ -305,9 +332,16 @@ object PluginHost {
 
     /** 兼容别名：批量容器安装 */
     fun installMengZip(uri: android.net.Uri): ZipInstallResult = installMengOrZip(uri)
-    /**【.meng 卸载】删除插件目录，恢复未装状态 */
+/**
+     * 【.meng 卸载】删除插件目录，恢复未装状态。
+     *
+     * 【原生插件不能这样卸】它们的实现是编进 dex 的 Kotlin 类，磁盘上没有对应目录。
+     * 删掉无从谈起，而且那等于删掉宿主自己的功能——重装应用才会回来。
+     * 对内置插件，正确的动作是「停用」。这里直接拒绝，避免一条指令造成不可恢复的状态。
+     */
     fun uninstall(pluginId: String): Boolean {
         ensureInitialized()
+        if (isNative(pluginId)) return false
         val dir = File(appContext.filesDir, "plugins/$pluginId")
         if (!dir.exists()) return false
         prefEdit().remove(pluginKey(pluginId)).commit()
@@ -316,6 +350,15 @@ object PluginHost {
             if (it) invalidate()
         }
     }
+
+    /**
+     * 该插件是否由宿主原生实现（随 APK 内置）。
+     *
+     * 【为什么由 id 判定而不是查内存里的实例】安装流程（[MengPackage]）在落盘之前
+     * 就要拒绝「覆盖内置插件」，那时新插件还没进 [all]。用注册表判定与装载状态无关，
+     * 两处结论天然一致。
+     */
+    fun isNative(pluginId: String): Boolean = NativePlugins.isNative(pluginId)
 
     /**【首次安装默认关闭】新装插件（官方/第三方一视同仁）默认 enabled=false，
      *  用户在插件列表手动开启后才参与粘贴管线/面板。升级（目录已存在）不受影响，
@@ -355,6 +398,24 @@ object PluginHost {
     ): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
+        // 原生插件：直接调 Kotlin，不经解释器。它没有引擎可预热、没有网络轮次可回喂，
+        // 一次调用就是一次函数返回 —— 所以放在 ScriptPlugin 分支**之前**，
+        // 而不是在脚本分支里加个 if。两者是并列的实现路径，不是特例。
+        if (plugin is NativePanelHook) {
+            val started = System.nanoTime()
+            var err: Throwable? = null
+            try {
+                return plugin.panelModel(query, ctxJson)
+            } catch (e: Throwable) {
+                err = e
+                throw e
+            } finally {
+                // 与脚本插件共用同一套记账：面板型插件的 calls 才不会是 0
+                PluginPipeline.recordPanelCall(
+                    pluginId, (System.nanoTime() - started) / 1_000_000, err,
+                )
+            }
+        }
         // 【这里不再同步 rimeLua】
         //
         // 原实现在每次渲染面板前无条件 syncDeclared：把万象 tips_show.txt 全表
@@ -757,6 +818,71 @@ object PluginHost {
     }
     private fun menuKey(pluginId: String, menuId: String) = "plugin_${pluginId}_menu_${menuId}"
 
+    // ===== 快捷命令的用户覆盖（改名/停用）：详情页编辑，CommandRouter 路由时生效 =====
+    //
+    // 【为什么存覆盖而不是改 manifest】manifest 是插件作者的声明，宿主只读不写；
+    // 用户的改动是叠加在其上的「本地偏好」，升级插件后覆盖仍然成立——这与
+    // 设置项（plugin_<id>_setting_<key>）的分层完全一致。
+    //
+    // 【存储格式】plugin_<id>_cmd_<原名> 一个键承载两种状态：
+    //   - 值 = "__off__"  → 该命令已停用（不响应、不出现在冲突判定里）
+    //   - 值 = 别名       → 用户改名（与原名相同视为没改，读取时清掉）
+    //   - 键不存在        → 原名原样生效
+    private const val CMD_OFF = "__off__"
+    private fun cmdKey(pluginId: String, orig: String) = "plugin_${pluginId}_cmd_${orig}"
+
+    /** 读某条命令的用户别名；未改名返回 null */
+    fun commandAlias(pluginId: String, orig: String): String? {
+        val v = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(cmdKey(pluginId, orig), null) ?: return null
+        if (v == CMD_OFF) return null
+        val a = v.trim().lowercase()
+        return if (a.isEmpty() || a == orig.lowercase()) null else a
+    }
+
+    /** 读某条命令是否被用户停用 */
+    fun commandDisabled(pluginId: String, orig: String): Boolean =
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(cmdKey(pluginId, orig), null) == CMD_OFF
+
+    /** 设置别名；与原名相同或为空 = 清除覆盖 */
+    fun setCommandAlias(pluginId: String, orig: String, alias: String) {
+        val a = alias.trim().lowercase()
+        val pref = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (a.isEmpty() || a == orig.lowercase()) {
+            // 只在当前不是「停用」时才清：停用状态下保存空名不应把停用也一起抹掉
+            if (pref.getString(cmdKey(pluginId, orig), null) != CMD_OFF) {
+                pref.edit().remove(cmdKey(pluginId, orig)).commit()
+            }
+        } else {
+            pref.edit().putString(cmdKey(pluginId, orig), a).commit()
+        }
+    }
+
+    /** 停用/恢复某条命令 */
+    fun setCommandDisabled(pluginId: String, orig: String, disabled: Boolean) {
+        val pref = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = cmdKey(pluginId, orig)
+        if (disabled) {
+            pref.edit().putString(key, CMD_OFF).commit()
+        } else {
+            // 恢复时只清「停用」标记；若用户还改过名，名字保留
+            if (pref.getString(key, null) == CMD_OFF) pref.edit().remove(key).commit()
+        }
+    }
+
+    /**
+     * 一个插件「实际生效」的命令名列表（原名经用户覆盖后）。
+     * 详情页展示与 CommandRouter 路由共用这一份判定，保证「页面上看到的」
+     * 与「敲下去命中的」永远是同一批名字。
+     */
+    fun effectiveCommands(m: PluginManifest): List<String> = m.commands.mapNotNull { c ->
+        when {
+            commandDisabled(m.id, c) -> null
+            else -> commandAlias(m.id, c) ?: c
+        }
+    }
+
     // ===== 插件设置项「单次生效」标记（宿主通用能力，插件零改动）=====
     // 「单次」是独立于常开开关的一次性授权：开启时记下开关原值并临时置 true，
     // 下一次粘贴管线消费后恢复原值。与「常开」开关互不干扰：
@@ -870,5 +996,17 @@ object PluginHost {
                 ScriptPlugin.from(dir) ?: DataPlugin.from(dir)
             } ?: emptyList()
         }
+    }
+
+    /**
+     * 内置来源：随 APK 编译进来的原生插件。
+     *
+     * 【为什么它不读磁盘】这些插件的实现是 Kotlin 类（[NativePlugins]），
+     * 代码已经在 dex 里，没有任何目录可读。这里只是把它们实例化出来，
+     * 与外部插件放进同一条纳管流程——校验、开关、熔断、面板、设置，全部共用。
+     */
+    object NativeSource : PluginSource {
+        override val kind = PluginSourceKind.Native
+        override fun discover(): List<Plugin> = NativePlugins.discover()
     }
 }

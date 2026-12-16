@@ -22,6 +22,7 @@ import org.fcitx.fcitx5.android.ui.main.AboutFragment
 import org.fcitx.fcitx5.android.ui.main.DeveloperFragment
 import org.fcitx.fcitx5.android.ui.main.LicensesFragment
 import org.fcitx.fcitx5.android.ui.main.MainFragment
+import org.fcitx.fcitx5.android.ui.main.PluginCommandsFragment
 import org.fcitx.fcitx5.android.ui.main.PluginDetailFragment
 import org.fcitx.fcitx5.android.ui.main.PluginFragment
 import org.fcitx.fcitx5.android.ui.main.PluginNetworkFragment
@@ -103,10 +104,17 @@ sealed class SettingsRoute : Parcelable {
     /** 插件设置的分组子页：详情页设置太多时，每组折叠成入口行，点按进入这里 */
     @Serializable
     data class PluginSettings(val pluginId: String, val group: String) : SettingsRoute()
+    /** 插件快捷命令的二级页：命令多时折叠成入口行，点按进入这里改名/停用 */
+    @Serializable
+    data class PluginCommands(val pluginId: String) : SettingsRoute()
     @Serializable
     data object StatusAreaOrder : SettingsRoute()
     @Serializable
     data object PluginNetwork : SettingsRoute()
+
+    /** 插件数据管理：使用记录、备份/恢复、目录浏览 */
+    @Serializable
+    data object PluginData : SettingsRoute()
     @Serializable
     data object Advanced : SettingsRoute()
     @Serializable
@@ -268,11 +276,17 @@ sealed class SettingsRoute : Parcelable {
             fragment<PluginSettingsFragment, PluginSettings> {
                 label = ctx.getString(R.string.plugins)
             }
+            fragment<PluginCommandsFragment, PluginCommands> {
+                label = ctx.getString(R.string.plugins)
+            }
             fragment<org.fcitx.fcitx5.android.ui.main.StatusAreaOrderFragment, StatusAreaOrder> {
                 label = "更多面板排序"
             }
             fragment<PluginNetworkFragment, PluginNetwork> {
                 label = "插件联网"
+            }
+            fragment<org.fcitx.fcitx5.android.ui.main.PluginDataFragment, PluginData> {
+                label = "插件数据"
             }
             fragment<AdvancedSettingsFragment, Advanced> {
                 label = ctx.getString(R.string.advanced)

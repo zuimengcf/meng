@@ -227,6 +227,62 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         return true
     }
 
+    /**
+     * 清空当前输入框全部内容（供面板型插件 CLEAR 通道用，如生图/生语音成功后清掉提示词）。
+     *
+     * 【为什么不复用 [replaceCurrentEditorTextForPlugin]("")】
+     * 那条路全选之后 `commitText("", 1)`。空串 commit 在多数 App 里是空操作：
+     * `InputConnection.commitText` 返回 false，或者返回 true 但什么都不删。
+     * 宿主拿到 false 会降级成 `CommitAction("")`，仍然什么都不发生——
+     * 用户点「清空」看到的是一点反应都没有，还以为是自己没点中。
+     * 所以这里改成三段式，从「最像用户按删除键」的做法开始试：
+     *
+     *   1. 有选区 → `commitText("")`：这是文本框里真实按下删除键时的等价操作，
+     *      支持选区的 App 一律吃这一条。
+     *   2. 没选区或第 1 步失败 → `deleteSurroundingText(len, len)`：
+     *      一次删掉光标前后各 len 个字符，覆盖「光标在文中任意位置」的情形。
+     *   3. 还不行就退回 `setComposingText("", 1)` ——某些输入法自绘输入框只认组合文本通道。
+     *
+     * 任一成功即返回 true。密码/敏感框一律不动（与读取侧同一道 gate）：
+     * 清空属于写操作，比读更该拦，不能因为「只是删」就放行。
+     *
+     * 注意 NoSpellCheck **不在**拦截之列——聊天 App 输入框几乎都带这个标志，
+     * 拦了就等于清空在绝大多数实际场景里失效（与 [readCurrentEditorTextForPlugin] 一致）。
+     */
+    fun clearEditorTextForPlugin(): Boolean {
+        if (capabilityFlags.has(CapabilityFlag.Password) ||
+            capabilityFlags.has(CapabilityFlag.Sensitive)
+        ) return false
+        val ic = currentInputConnection ?: return false
+        val snapshot = readCurrentEditorTextForPlugin() ?: return false
+        val len = snapshot.length
+        if (len == 0) return true   // 本来就是空的，算清空成功（不是失败）
+        var done = false
+        ic.withBatchEdit {
+            // ① 全选 + commitText("")：等价于「选中全部再按删除」
+            if (ic.setSelection(0, len)) {
+                resetComposingState()
+                done = runCatching { ic.commitText("", 1) }.getOrDefault(false)
+            }
+            // ② 兜底：光标前后各删 len 个字符
+            if (!done) {
+                ic.setSelection(len, len)
+                done = runCatching { ic.deleteSurroundingText(len, len) }.getOrDefault(false)
+            }
+            // ③ 再兜底：某些自绘输入框只认组合文本通道
+            if (!done) {
+                done = runCatching {
+                    ic.setComposingText("", 1)
+                    true
+                }.getOrDefault(false)
+            }
+        }
+        if (!done) return false
+        resetComposingState()
+        selection.predict(0)
+        return true
+    }
+
     private val composing = CursorRange()
     private var composingText = FormattedText.Empty
 

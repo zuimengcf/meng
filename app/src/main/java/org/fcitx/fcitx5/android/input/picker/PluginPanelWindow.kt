@@ -27,6 +27,9 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyActionListener
 import org.fcitx.fcitx5.android.input.pair.CARET_MARK
 import org.fcitx.fcitx5.android.input.wm.InputWindow
+import org.fcitx.fcitx5.android.plugin.CommandRouter
+import org.fcitx.fcitx5.android.plugin.NetForwarder
+import org.fcitx.fcitx5.android.plugin.NetProxySettings
 import org.fcitx.fcitx5.android.plugin.PluginHost
 import org.fcitx.fcitx5.android.plugin.PluginPanelRenderer
 import org.fcitx.fcitx5.android.ui.main.TodoFormActivity
@@ -49,6 +52,19 @@ import org.mechdancer.dependency.manager.must
  */
 class PluginPanelWindow(
     private val pluginId: String,
+    /**
+     * 由宿主命令入口（[CommandRouter]）带进来的参数；普通打开面板时为 null。
+     *
+     * 【为什么不在窗口里自己再读一次输入框】能进来这个构造，说明「看」和「用」之间
+     * 隔了一次点按：用户敲 `.calc 1+1` 时输入框是这句话，点「更多」的瞬间宿主已经
+     * 把它解析成 `cmd=calc, arg="1+1"`。若面板再从输入框读一次，读到的是**同一句话**，
+     * 于是路由白做——命令名又混回参数里，插件还得自己再剥一遍。
+     * 所以解析结果必须随窗口一起进来，而不是在窗口里重新发明。
+     *
+     * 首屏（[loadPanelAsync]）与每次点按重渲染（[handleAction]）都要带上它，
+     * 否则插件点一下就把参数丢了——「1+1=2」点完变成空面板，是最难解释的 bug。
+     */
+    private val command: CommandRouter.Parsed? = null,
 ) : InputWindow.ExtendedInputWindow<PluginPanelWindow>() {
 
     private val theme by manager.theme()
@@ -96,8 +112,14 @@ class PluginPanelWindow(
      * 键是标签路径（各级 label 用 / 连接），所以一级/三级分类各自独立。
      */
     private val panelTabState = PluginPanelRenderer.TabState()
-
     override val showTitle = false
+    /**
+     * 插件面板没有标题，但必须有返回键。
+     *
+     * 面板整块区域由插件自绘，顶栏那行是唯一露出来的宿主控件；
+     * 返回键没了就退不回键盘，只能靠系统手势把输入法整个收起再唤起。
+     */
+    override val showBackButton = true
     override val title: String = ""
     override fun enterAnimation(lastWindow: InputWindow): Transition? = null
     override fun exitAnimation(nextWindow: InputWindow): Transition? = null
@@ -134,13 +156,52 @@ class PluginPanelWindow(
         return container
     }
 
+    /**
+     * 把命令解析结果写进 ctxJson 的公共片段。
+     *
+     * 【为什么放在窗口侧、而不是 ScriptPlugin 里自动读输入框】见 [command] 的注释：
+     * 路由结果是一次性的、属于「这一次点按」，宿主必须在打开窗口时把它钉住；
+     * ScriptPlugin 每次渲染都重新读输入框，读到的是实时内容，跟路由时那一刻可能已经不同
+     * （用户点完面板又改了输入框）。钉住的语义必须由发起方负责。
+     *
+     * 【为什么字段名是 arg/argv/cmd 而不是照搬 query】query 是「输入框全文」的既有语义，
+     * 已有几十个插件在读它，含义不能改。新字段是「**剥掉前缀与命令名之后**的干净参数」，
+     * 与 query 并存、互不覆盖：插件想自己看原文读 query，想直接用参数读 arg。
+     */
+    private fun commandCtx(o: org.json.JSONObject): org.json.JSONObject {
+        val c = command ?: return o
+        // 已有同名键则不动：ACTION 通道（点按重渲染）由插件自己决定透传什么，
+        // 宿主不该在那条路径上把它覆盖成首屏的旧参数。
+        if (!o.has("cmd")) o.put("cmd", c.cmd)
+        if (!o.has("arg")) o.put("arg", c.rest)
+        if (!o.has("argv")) o.put("argv", org.json.JSONArray(c.argv))
+        // 插件要在提示里复述命令（如「未知参数，用法：.calc 表达式」）时可以带上原始前缀，
+        // 这样用户敲的是 `／calc` 就回显 `／calc`，不会显示成他没敲过的 `.`。
+        if (!o.has("cmdPrefix")) o.put("cmdPrefix", c.prefix.toString())
+        return o
+    }
+
     private fun loadPanelAsync(container: FrameLayout, onModel: () -> Unit = {}) {
         // 词典类面板：用当前输入框全文作为查询词（主线程只读一次输入框，很快）
         val query = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
+        // 命令入口进来的面板：query 换成「干净参数」，让读 query 的老插件也拿到正确值。
+        //
+        // 【为什么连 query 一起换掉】新插件该读 ctx.arg，但免不了有插件历史上就是
+        // 拿 query 当参数的（`calc` 这类单参数命令尤其如此）。若 query 仍是
+        // `.calc 1+1`，它就得多写一遍剥前缀的逻辑——正是这套机制要消灭的东西。
+        // 所以：命令入口进来时 query = 参数，与 arg 一致；非命令入口时 query 保持原文。
+        val effQuery = command?.rest ?: query
         scope.launch {
             // 后台线程：宿主侧词典搜索 + 脚本 renderPanel（53MB dict 流式扫描，不碰主线程）
             val model = withContext(Dispatchers.Default) {
-                PluginHost.panelModelOf(pluginId, query, onNetStart = { hint ->
+                // 命令入口才带 ctxJson；普通打开时传 null 保持原样。
+                //
+                // 【为什么普通打开不硬塞一个 "{}"】ScriptPlugin 内部对 ctxJson 的处理是
+                // 「以它为底、缺什么补什么」，所以 "{}" 与 null 对它等价；但原生插件
+                // （NativePanelHook）拿到的是原始字符串，null 与 "{}" 在那边可能是两种语义。
+                // 命令入口是本次新增的能力，只在新路径上附加，不去动老路径的入参形态。
+                val ctxJson = command?.let { commandCtx(org.json.JSONObject()).toString() }
+                PluginHost.panelModelOf(pluginId, effQuery, ctxJson, onNetStart = { hint ->
                     // 插件要发请求了：此后十几秒不会有任何内容可渲染，把等待动画挂上。
                     // 文案来自插件自己（net 指令的 "waiting" 字段）；没写就用中性提示。
                     // 这个回调在后台线程触发，换 UI 必须回主线程。
@@ -219,6 +280,26 @@ class PluginPanelWindow(
     }
 
     /**
+     * 清空输入框（CLEAR 通道）。
+     *
+     * 【为什么不用 commitEditorReplacement("")】那条路是「全选 + commitText(空串)」，
+     * 而多数 App 收到空串 commit 会当作空操作（InputConnection.commitText 返回 false
+     * 或干脆什么都不做）。宿主拿到 false 就降级成 CommitAction("")，同样无效——
+     * 用户点「清空」看到的是毫无反应。所以这里直接调服务端的三段式兜底实现。
+     *
+     * 失败时留一句提示，不要静默：清空是用户主动要求的动作，没清掉必须让他知道，
+     * 否则他会以为已经清了，接着往下粘贴，旧内容就带进新消息里了。
+     */
+    private fun clearEditorForPlugin() {
+        val ok = FcitxInputMethodService.instance?.clearEditorTextForPlugin() == true
+        if (!ok) {
+            android.widget.Toast.makeText(
+                context, "当前输入框不支持清空", Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    /**
      * ACTION 重渲染通道：点按带 ACTION_PREFIX 前缀的格子，把 JSON 参数回喂插件
      * 重新渲染（panelModel(ctxJson=…) 显式传入，绕过自动注入）。
      * AI 类插件用它实现「点按功能 → 发 net 请求（搜索→AI）→ 渲染结果」：
@@ -230,6 +311,8 @@ class PluginPanelWindow(
         // 真正要等网络的时候，插件会在发出请求的那一刻回调 onNetStart，
         // 由 [showWaitingIn] 挂带秒表的等待动画——不猜、不等错。
         val query = FcitxInputMethodService.instance?.readCurrentEditorTextForPlugin()
+        // 命令入口的面板：点按重渲染也必须带着同一套参数（见 [command] 的注释）。
+        val effQuery = command?.rest ?: query
         // 新动作开始：取消上一条还在跑的渲染链（它可能正卡在网络请求上）。
         // 不取消的话，两条链会同时占用连接池并各自计费，见 renderJob 的注释。
         renderJob?.cancel()
@@ -245,10 +328,12 @@ class PluginPanelWindow(
                     o.put("formItem", TodoFormActivity.result)
                     TodoFormActivity.result = ""
                 }
-                o.toString()
+                // 命令参数一并带上：插件点一次格子就重渲染，若这里不带，
+                // 第二次渲染就只剩 action、参数全丢——面板会「点一下就变空」。
+                commandCtx(o).toString()
             }
             val model = withContext(Dispatchers.Default) {
-                PluginHost.panelModelOf(pluginId, query, ctxJson, onNetStart = { hint ->
+                PluginHost.panelModelOf(pluginId, effQuery, ctxJson, onNetStart = { hint ->
                     scope.launch { showWaitingIn(container, hint) }
                 })
             }
@@ -261,8 +346,10 @@ class PluginPanelWindow(
 
     /** 把面板模型渲染进容器（加载态替换为真实内容/错误提示） */
     private fun renderModelInto(container: FrameLayout, model: String?) {
-        // 自动留存：插件在结果页模型里带 autoStore 指令（如 AI 历史记录），
-        // 宿主在渲染前执行一次（不重渲染当前结果页，避免死循环）。
+        // 插件在结果页模型里放一次性指令，宿主在渲染前执行掉、再从模型里剥掉。
+        // 目前两条：autoStore（自动留存，如 AI 历史记录）、autoClear（生成后清空输入框）。
+        // 都只执行一次、都不回给渲染器——渲染器不认识这些键，留着只是脏数据。
+        var effectiveModel = model
         if (model != null && model.isNotBlank()) {
             runCatching {
                 val root = org.json.JSONObject(model)
@@ -271,8 +358,35 @@ class PluginPanelWindow(
                     root.remove("autoStore")
                     applyStore(auto.toString(), container, reRender = false)
                 }
+                // 生成后清空：只有插件在**产物已经落地**的那一刻才会带这条，
+                // 生成失败自然不带，所以宿主不需要再判断「这次算不算成功」。
+                //
+                // 【为什么用模型指令而不是做成可点按的格子】清空必须在「生成成功之后」
+                // 发生。做成格子就把时机交给了用户——生成完不点，提示词就一直留着；
+                // 先点别的再回头点，清掉的就是另一段内容。放在结果页模型里，
+                // 时机由插件掌握。
+                //
+                // 【为什么宿主不自己判断该不该清】宿主不知道插件这一次做了什么。
+                // 文本类插件（词典、复读、高级短语）的产物就是输入框内容本身，
+                // 替它猜只会把用户刚打的字删掉。开不开、成不成功，插件比宿主清楚。
+                if (root.optBoolean("autoClear", false)) {
+                    root.remove("autoClear")
+                    if (FcitxInputMethodService.instance?.clearEditorTextForPlugin() == false) {
+                        // 清不掉要说一声，不能静默：用户以为清了，接着往下粘贴，
+                        // 旧内容就带进新消息里了。
+                        android.widget.Toast.makeText(
+                            context, "当前输入框不支持清空", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                effectiveModel = root.toString()
             }
         }
+        renderPanelModel(container, effectiveModel)
+    }
+
+    /** 真正做渲染的那一层（模型里的一次性指令已在 [renderModelInto] 剥掉） */
+    private fun renderPanelModel(container: FrameLayout, model: String?) {
         scope.launch {
             val rendered: android.view.View = if (model == null || model.isBlank()) {
                 // 面板模型缺失：给出可读提示而非静默空面板（脚本 renderPanel 失败/超时/未定义）
@@ -287,6 +401,7 @@ class PluginPanelWindow(
                     context.filesDir, "plugins/$pluginId"
                 ).takeIf { it.isDirectory }?.absolutePath
                 val renderer = PluginPanelRenderer(context, theme,
+                    pluginId = pluginId,
                     commit = { raw ->
                         // KEY 通道：把内容逐字符当作物理按键注入 fcitx5 编码流
                         // （区别于 CommitAction 的直接 commitText 上屏——后者绕过引擎，
@@ -310,6 +425,14 @@ class PluginPanelWindow(
                                     org.fcitx.fcitx5.android.input.keyboard.KeyboardWindow
                                 )
                             }
+                            return@PluginPanelRenderer
+                        }
+                        // 清空输入框通道：前缀之后不带内容，发来即清。
+                        // 判断放在原样替换/RAW 之前——它的首字符是 \uE013，与前缀们
+                        // （\uE012 / \uE00C / \uE000）互不为前缀，靠前靠后都不会误判，
+                        // 但清空是「动作」而不是「一段要上屏的文本」，理应先拦。
+                        if (raw.startsWith(CLEAR_PREFIX)) {
+                            clearEditorForPlugin()
                             return@PluginPanelRenderer
                         }
                         // 原样替换通道：REPLACE_RAW 前缀之后的全部字符不做占位符求值，直接覆盖输入框全文。
@@ -337,6 +460,44 @@ class PluginPanelWindow(
                         if (raw.startsWith(ACTION_PREFIX)) {
                             val params = raw.removePrefix(ACTION_PREFIX)
                             handleAction(container, params)
+                            return@PluginPanelRenderer
+                        }
+                        // 收纳箱：点某一项 → 切到那个插件的面板。
+                        //
+                        // 【为什么是「切」而不是「叠」】收纳的作用是「一层入口」，
+                        // 用户点进去就是要用那个插件；再叠一层窗口，返回时还要退两次。
+                        // 这里直接替换当前面板窗口，返回即回到键盘，路径最短。
+                        if (raw.startsWith(OPEN_PLUGIN_PREFIX)) {
+                            val target = raw.removePrefix(OPEN_PLUGIN_PREFIX)
+                            // 目标必须是「存在的面板型插件」：收纳箱可能缓存了旧 id，
+                            // 或指向一个没有面板的插件（settings/data 型）。
+                            val canOpen = target.isNotEmpty() && PluginHost.snapshot().any {
+                                it.manifest.id == target && it.manifest.action == "panel"
+                            }
+                            if (canOpen) {
+                                windowManager.attachWindow(
+                                    org.fcitx.fcitx5.android.input.picker.PluginPanelWindow(target)
+                                )
+                            } else {
+                                Toast.makeText(
+                                    context, "这个插件没有面板入口", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            return@PluginPanelRenderer
+                        }
+                        // 收纳箱：全部取回 → 清空收纳集合后重渲染（盒子会变空态）。
+                        //
+                        // 清的是 StatusAreaOrder 里那份唯一真相，所以「更多」面板
+                        // 下次打开时这些插件就已经回到原位了 —— 两处不会不一致。
+                        if (raw.startsWith(UNTUCK_ALL_PREFIX)) {
+                            val keys = org.fcitx.fcitx5.android.input.status.StatusAreaOrder
+                                .tuckedKeys(context)
+                            keys.forEach {
+                                org.fcitx.fcitx5.android.input.status.StatusAreaOrder
+                                    .setTucked(context, it, false)
+                            }
+                            Toast.makeText(context, "已全部取回", Toast.LENGTH_SHORT).show()
+                            handleAction(container, "{}")
                             return@PluginPanelRenderer
                         }
                         // 通用导出通道：EXPORT 前缀 + JSON 参数（任意插件可用，非 text-to-file 专属）
@@ -535,12 +696,122 @@ class PluginPanelWindow(
                             }
                             return@PluginPanelRenderer
                         }
+                        // 带说明分享（v1.8）：下载原图 → 落盘 → 拉起系统分享面板，图与文字一起交出。
+                        // 与 IMAGE_URL 的分工是「发出去」vs「插进来」，详见前缀处的注释。
+                        if (raw.startsWith(PluginPanelRenderer.IMAGE_SHARE_COMMIT_PREFIX)) {
+                            val json = raw.removePrefix(PluginPanelRenderer.IMAGE_SHARE_COMMIT_PREFIX)
+                            val o = runCatching { org.json.JSONObject(json) }.getOrNull()
+                            val cap = o?.optString("cap", "").orEmpty()
+                            val wantName = o?.optString("name", "").orEmpty()
+                            /* 【单文件与多文件两个入口】
+                             * `url` 是单文件（旧契约，音频/视频分享一直用它）；
+                             * `urls` 是数组，用于「一次分享一组图」（Pixiv/X 九宫格）。
+                             * 合并成一个列表处理：只有 1 个就照旧 ACTION_SEND，
+                             * 多个就走 ACTION_SEND_MULTIPLE。
+                             *
+                             * 【为什么不强制插件改用数组】旧插件只传 url，改了就要同步改
+                             * 所有插件。两条都认，谁在用什么就用什么。 */
+                            val rawUrls = mutableListOf<String>()
+                            val single = o?.optString("url", "").orEmpty()
+                            if (single.isNotEmpty()) rawUrls.add(single)
+                            val arr = o?.optJSONArray("urls")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val s = arr.optString(i, "")
+                                    if (s.isNotEmpty()) rawUrls.add(s)
+                                }
+                            }
+                            // 只认 http/https：file/content 意味着插件在探测本地文件
+                            val urls = rawUrls.filter {
+                                it.startsWith("http://") || it.startsWith("https://")
+                            }.take(MEDIA_SHARE_MAX_FILES)
+                            if (urls.isEmpty()) {
+                                android.widget.Toast.makeText(
+                                    context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT
+                                ).show()
+                                return@PluginPanelRenderer
+                            }
+                            if (!NetForwarder.authorizeHostRequest(context, pluginId)) {
+                                runCatching {
+                                    NetForwarder.recordHostRequestRejected(
+                                        pluginId, urls.first(), "net disabled for plugin"
+                                    )
+                                }
+                                android.widget.Toast.makeText(
+                                    context, NetForwarder.hintOf("net_disabled_plugin"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@PluginPanelRenderer
+                            }
+                            val referer = o?.optString("ref", "").orEmpty()
+                                .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                                .orEmpty()
+                            Thread {
+                                /* 【从「图」扩到「媒体」（v1.12），再从「一个」扩到「一组」】
+                                 *
+                                 * 这条通道的语义是「把远端的东西交给系统分享」，本就
+                                 * 不该限定是图还是片、是一个还是一组。下载那段（流式写盘、
+                                 * 魔数判格式、命名去重、超限中止）已抽进 downloadShareMedia，
+                                 * 这里只负责「把一组地址逐个下下来，然后一次性交出去」。
+                                 *
+                                 * 【多文件命名】每个文件都带序号前缀（1of9_…），这样落在
+                                 * 接收端消息里的顺序与面板里看到的顺序一致，不会因为文件名
+                                 * 排序而被搅乱；wantName 里本来就有标题，前缀只补序号。 */
+                                val files = ArrayList<java.io.File>(urls.size)
+                                val multi = urls.size > 1
+                                for (idx in urls.indices) {
+                                    val nm = if (multi && wantName.isNotEmpty()) {
+                                        "${idx + 1}of${urls.size}_$wantName"
+                                    } else {
+                                        wantName
+                                    }
+                                    val f = downloadShareMedia(context, pluginId, urls[idx], referer, nm)
+                                    if (f != null) files.add(f)
+                                }
+                                android.os.Handler(context.mainLooper).post {
+                                    if (files.isEmpty()) {
+                                        android.widget.Toast.makeText(
+                                            context, R.string.plugin_image_unsupported,
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else if (files.size == 1) {
+                                        shareImageWithCaption(context, files[0], cap)
+                                    } else {
+                                        shareFilesWithCaption(context, files, cap)
+                                    }
+                                }
+                            }.apply { isDaemon = true }.start()
+                            return@PluginPanelRenderer
+                        }
                         // 网络图片格子（v1.5）：点按后由宿主下载字节，魔数校验后落盘直插。
                         // 与 IMAGE_DATA 的分工：数据在远端（url）还是已在手（base64）。
+                        /* 【v1.14：这条通道也能带说明文字】
+                         *
+                         * 在推文解析里「点缩略图」想要的其实是「把这张原图连正文一起发出去」，
+                         * 但 IMGURL 原来是纯图片直插：图进输入框，正文留在面板上，用户还得
+                         * 自己回去复制一遍。之前只在 IMGSHARE（分享通道）上补了文字，漏了这条
+                         * 更常用的「直接发送」路径——用户看到的正是「发送没带文字」。
+                         *
+                         * cap 的处理与分享通道同一口径：能随图交出去的地方都放一份（分享面板的
+                         * EXTRA_TEXT / 剪贴板），接收端读哪处就哪处生效。cap 为空时行为与旧版
+                         * 完全一致，老插件不受影响。 */
                         if (raw.startsWith(PluginPanelRenderer.IMAGE_URL_COMMIT_PREFIX)) {
                             val json = raw.removePrefix(PluginPanelRenderer.IMAGE_URL_COMMIT_PREFIX)
                             val o = runCatching { org.json.JSONObject(json) }.getOrNull()
                             val url = o?.optString("url", "").orEmpty()
+                            val cap = o?.optString("cap", "").orEmpty()
+                            /* 【复制放在点按入口，而不是下载回调里】
+                             *
+                             * 原来这段在 post 回调里写成 `if (okImg) copyCaption(...)`，
+                             * 于是只有「图片确实插进输入框」那一次才复制：第二张图点下去时
+                             * 输入框里已经有图了，commitImage 的返回值不再是成功，或者
+                             * 走的是分享兜底，用户看到的就是「只有第一张复制了」。
+                             *
+                             * 说明文字与「这张图最终以什么方式交出去」无关——用户点这张图，
+                             * 要的就是「这张图配这段文案」。所以在解析出 cap 的那一刻就复制，
+                             * 下载失败、直插失败、转分享，文字都已经在剪贴板里了。
+                             * 每次点按都会走一遍这里，第几张都一样。 */
+                            copyCaptionForShare(context, pluginId, "", cap)
                             if (url.isEmpty()) return@PluginPanelRenderer
                             // 只允许 http/https：file/content 意味着插件在探测本地文件
                             if (!url.startsWith("http://") && !url.startsWith("https://")) {
@@ -549,13 +820,40 @@ class PluginPanelWindow(
                                 ).show()
                                 return@PluginPanelRenderer
                             }
+                            // 【联网权限】这是「因插件而产生的请求」：图片地址来自插件面板模型。
+                            // 与缩略图那条路径（PluginPanelRenderer.loadUrlThumbnail）同一口径——
+                            // 未授权就不下载，并落一条拒绝日志。缩略图被拦、点按却能下，
+                            // 等于留了一个后门：插件只要把真图放在 commit 里就能绕过开关。
+                            if (!NetForwarder.authorizeHostRequest(context, pluginId)) {
+                                runCatching {
+                                    NetForwarder.recordHostRequestRejected(
+                                        pluginId, url, "net disabled for plugin"
+                                    )
+                                }
+                                android.widget.Toast.makeText(
+                                    context, NetForwarder.hintOf("net_disabled_plugin"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@PluginPanelRenderer
+                            }
+                            // 【Referer 由插件按需指定】部分图床把 Referer 当必填项：
+                            // Pixiv 的 i.pximg.net 不带 Referer 一律 403（带不带都能下的是
+                            // pbs.twimg.com 那类公开 CDN）。宿主编不出「该带什么 Referer」，
+                            // 只有插件知道这张图来自哪个站，所以由插件的 commit JSON 传 ref。
+                            // 只认 http/https：别让它变成给任意地址加任意头的开关。
+                            val referer = o?.optString("ref", "").orEmpty()
+                                .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                                .orEmpty()
                             Thread {
                                 val bytes = runCatching {
-                                    val conn = java.net.URL(url).openConnection()
+                                    val conn = NetProxySettings.open(context, pluginId, url)
                                         as java.net.HttpURLConnection
                                     conn.connectTimeout = 8_000
                                     conn.readTimeout = 15_000
                                     conn.setRequestProperty("User-Agent", "Mozilla/5.0 (MengIME plugin)")
+                                    if (referer.isNotEmpty()) {
+                                        conn.setRequestProperty("Referer", referer)
+                                    }
                                     if (conn.responseCode !in 200..299) return@runCatching null
                                     conn.inputStream.use { s ->
                                         val buf = java.io.ByteArrayOutputStream()
@@ -596,7 +894,17 @@ class PluginPanelWindow(
                                     val okImg = FcitxInputMethodService.instance?.commitImage(
                                         f.absolutePath, ""
                                     ) == true
-                                    if (!okImg) shareGeneratedImage(context, pluginId, f)
+                                    /* 【图片进输入框的同时把正文放进剪贴板】
+                                     *
+                                     * 「点缩略图」在推文解析里的意思就是「这张图连正文一起发」。
+                                     * 图插进输入框了，正文却没进任何地方——用户还得回面板找那一格
+                                     * 复制。所以图插成功后顺手把 cap 写进剪贴板：用户按下发送，
+                                     * 再粘贴一次就是完整的一条。
+                                     *
+                                     * 图片本身走的是输入框直插而不是 ACTION_SEND，没有
+                                     * EXTRA_TEXT 这个槽位，剪贴板是唯一能捎带文字的地方。
+                                     * 直插失败转分享时交给 shareGeneratedImage 负责，它会把 cap 带上。 */
+                                    if (!okImg) shareGeneratedImage(context, pluginId, f, cap)
                                 }
                             }.apply { isDaemon = true }.start()
                             return@PluginPanelRenderer
@@ -604,6 +912,20 @@ class PluginPanelWindow(
                         // 图片格子：IMAGE 前缀 → 拼插件目录绝对路径 → commitImage 图片直插
                         if (raw.startsWith(PluginPanelRenderer.IMAGE_COMMIT_PREFIX)) {
                             val imageName = raw.removePrefix(PluginPanelRenderer.IMAGE_COMMIT_PREFIX)
+                            /* 【本地图格子也支持带说明】
+                             *
+                             * 老契约里 IMAGE 前缀只有文件名，没有文字槽位。但事件分发是同
+                             * 一个落点：插件完全可能把「本地图片 + 正文」一起交出去（例如
+                             * 已经下载好的推文图）。支持 `{"name":"x.jpg","cap":"…"}` 这种
+                             * JSON 写法，纯文件名时退回原名——老插件一行不用改。
+                             *
+                             * 解析自己写，不复用 JSONObject 的宽松行为：名字里可能有 `{`
+                             * `"` 之类字符，先试 JSON 解析失败就当纯文件名。 */
+                            val cap2 = runCatching {
+                                if (imageName.startsWith("{")) {
+                                    org.json.JSONObject(imageName).optString("cap", "")
+                                } else ""
+                            }.getOrDefault("")
                             // 路径穿越防护：文件名不允许带路径分隔符
                             if (imageName.contains('/') || imageName.contains('\\') ||
                                 imageName.contains("..")) {
@@ -615,6 +937,8 @@ class PluginPanelWindow(
                             val ok = FcitxInputMethodService.instance?.commitImage(
                                 absPath.absolutePath, ""
                             ) == true
+                            // 点按即复制，与 IMGURL 同一口径：第几张图都复制
+                            copyCaptionForShare(context, pluginId, absPath.name, cap2)
                             if (!ok) {
                                 // 图片直插失败（目标不支持）：按插件设置决定是否弹系统分享面板
                                 val shareFallback =
@@ -707,6 +1031,7 @@ class PluginPanelWindow(
     override fun onDetached() {
     }
 
+
     /**
      * 把插件目录里的一个文件「交出去」。
      *
@@ -778,7 +1103,6 @@ class PluginPanelWindow(
         b[0] == 0x52.toByte() && b[8] == 0x57.toByte() -> "webp"
         else -> "jpg"
     }
-
     private fun looksLikeImage(b: ByteArray): Boolean {
         if (b.size < 12) return false
         fun at(i: Int) = b[i].toInt() and 0xFF
@@ -796,12 +1120,315 @@ class PluginPanelWindow(
     }
 
     /**
-     * 生图直插失败时的兜底：按插件设置 shareFallback 决定弹系统分享还是只提示。
+     * 按魔数认「可以拿去分享的媒体」，返回扩展名；认不出返回 null。
      *
-     * 与贴纸包的兜底保持同一语义（同一份设置键），用户不用为两种图片
-     * 分别学一遍行为差异。
+     * 【实现已抽到 [PluginMediaSniff]】这里是 View 层，跑不起单元测试；
+     * 而「mp4 认不认得出」这种判断一旦错了，用户只看到一句「不支持的图片格式」，
+     * 写代码的人永远不知道是哪条分支拒的。所以判定逻辑搬进一个纯函数对象，
+     * 用真实文件头字节直接测（见 PluginMediaSniffTest）。此处只保留委托。
      */
-    private fun shareGeneratedImage(context: android.content.Context, pluginId: String, file: java.io.File) {
+    private fun sniffMediaExt(b: ByteArray, len: Int = b.size): String? =
+        org.fcitx.fcitx5.android.plugin.PluginMediaSniff.sniffExt(b, len)
+    // 分享通道的准入判据就是 sniffMediaExt(...) != null：认得出来就能发图片或视频，
+    // 认不出来一律拒。不另包一个 Boolean 函数——那只会让「认不出」这条唯一重要的
+    // 信息在中转时被压成一个 false，调用方还得回头再猜一次。
+
+    /**
+     * 分享媒体的落盘名。插件可给一个语义名（歌名/标题），宿主直接用它当文件名，
+     * 不再缀内容哈希——用户明确过「歌名 + 歌手基本不可能重复」，重复时宿主会
+     * 覆盖同名旧文件并分享新内容，符合「分享的是最新的」直觉。
+     *
+     * 语义名要清洗：去掉路径分隔、控制字符和文件系统保留字符，防目录穿越与
+     * 隐藏文件；扩展名一律以魔数识别为准（不信任插件传入的扩展名，免得被
+     * 注入 .html 之类）。空语义名退回原来的 gen_<哈希16>_<字节> 形式。
+     */
+    private fun shareFileName(want: String, hex: String, total: Long, ext: String): String {
+        val b = StringBuilder()
+        for (c in want) {
+            if (c.code < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' ||
+                c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+            ) continue
+            if (b.length >= 96) break
+            b.append(c)
+        }
+        var base = b.toString().trim().trim('.').trim()
+        val dot = ".$ext"
+        if (base.endsWith(dot, ignoreCase = true)) {
+            base = base.dropLast(dot.length).trimEnd('.', ' ')
+        }
+        if (base.isEmpty()) return "gen_" + hex.take(16) + "_" + total + "." + ext
+        return base + "." + ext
+    }
+
+    /**
+     * 把一张图连同说明文字一起交给系统分享。
+     *
+     * 【为什么必须有独立函数】IMAGE_SHARE 通道下载完要把「图 + 说明」一起送出去，
+     * 而现有 [shareGeneratedImage] 只图纸、不带任何文字。两者不能合并：
+     * shareGeneratedImage 是「直插失败后的兜底」（用户本来想要的只是插进输入框），
+     * 此时塞一段说明进去会莫名其妙多出一段用户没要求的文字；
+     * 本函数是「用户明确要求分享并配文」，说明就是他要的一部分。
+     *
+     * 【caption 走 EXTRA_TEXT】Android 的 ACTION_SEND 没有 caption 槽位，只有
+     * EXTRA_TEXT 一个文本出口。接收端各自解释：WhatsApp/Telegram 显示在图下方，
+     * Gmail 进正文，微信/QQ 可能拆条或丢弃。宿主只负责「把文字放进去」。
+     *
+     * 【ClipData 必须设】部分接收端（尤其 8.0+ 的 targetSdk 检查）只从 ClipData
+     * 取 URI 权限授予，只有 EXTRA_STREAM 时会出现「图打不开」的偶发失败。
+     *
+     * @param caption 说明文字；空串表示不带（退化成纯图分享）
+     */
+    private fun shareImageWithCaption(
+        context: android.content.Context,
+        file: java.io.File,
+        caption: String,
+    ) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context, "${context.packageName}.fileprovider", file
+            )
+            val mime = org.fcitx.fcitx5.android.plugin.PluginMediaSniff.mimeOf(file.extension)
+            val subject = caption.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                if (caption.isNotEmpty()) {
+                    putExtra(android.content.Intent.EXTRA_TEXT, caption)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, subject)
+                    putExtra(android.content.Intent.EXTRA_TITLE, subject)
+                }
+                clipData = android.content.ClipData.newRawUri(
+                    if (caption.isNotEmpty()) caption else file.name, uri
+                )
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            /* 微信发单图同样不读 EXTRA_TEXT，只在输入框里留一行「发送给谁」。
+             * 所以这里和 [shareFilesWithCaption] 一样先把说明写进剪贴板：
+             * 图发出去之后长按粘贴即可，不用回面板找复制按钮。 */
+            copyCaptionForShare(context, pluginId, file.name, caption)
+            context.startActivity(
+                android.content.Intent.createChooser(intent, file.name)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * 下载一个远端媒体到插件 gen 目录，返回落盘文件；失败返回 null。
+     *
+     * 【抽成独立函数的原因】分享通道现在既支持单文件（url），也支持多文件（urls）。
+     * 两条路径的下载部分完全一样（流式写盘、魔数判格式、命名去重、超限中止），
+     * 留在分支里就得复制一份，两边任意一处改了另一处忘了。
+     *
+     * 【边下边写盘】不整段读进内存：视频动辄几十 MB，一次性 ByteArray 加上之后的
+     * 落盘拷贝，低端机上直接 OOM。哈希流式喂 MessageDigest，只为命名去重。
+     * 先写 .part 再改名，中途超时/超限留下的半截文件不会顶着正式文件名。
+     */
+    private fun downloadShareMedia(
+        context: android.content.Context,
+        pluginId: String,
+        url: String,
+        referer: String,
+        wantName: String,
+    ): java.io.File? = runCatching {
+        val conn = NetProxySettings.open(context, pluginId, url) as java.net.HttpURLConnection
+        conn.connectTimeout = 8_000
+        conn.readTimeout = 30_000
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (MengIME plugin)")
+        if (referer.isNotEmpty()) {
+            conn.setRequestProperty("Referer", referer)
+        }
+        if (conn.responseCode !in 200..299) return@runCatching null
+        val dir = java.io.File(context.filesDir, "plugins/$pluginId/gen")
+        if (!dir.isDirectory && !dir.mkdirs()) return@runCatching null
+        val tmp = java.io.File.createTempFile("dl_", ".part", dir)
+        val head = ByteArray(16)
+        var headLen = 0
+        var total = 0L
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        try {
+            conn.inputStream.use { s ->
+                java.io.FileOutputStream(tmp).use { out ->
+                    val chunk = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = s.read(chunk)
+                        if (n < 0) break
+                        if (headLen < head.size) {
+                            val m = minOf(n, head.size - headLen)
+                            System.arraycopy(chunk, 0, head, headLen, m)
+                            headLen += m
+                        }
+                        md.update(chunk, 0, n)
+                        total += n
+                        if (total > MEDIA_SHARE_MAX_BYTES) return@runCatching null
+                        out.write(chunk, 0, n)
+                    }
+                }
+            }
+        } finally {
+            // 失败路径（含超限提前 return）都要把 .part 清掉
+            if (tmp.isFile && tmp.length() != total) tmp.delete()
+        }
+        if (total <= 0) return@runCatching null
+        val ext = sniffMediaExt(head, headLen) ?: run {
+            tmp.delete()
+            return@runCatching null
+        }
+        val hex = md.digest().joinToString("") { "%02x".format(it) }
+        val f = java.io.File(dir, shareFileName(wantName, hex, total, ext))
+        if (f.isFile && f.length() == total) {
+            tmp.delete()          // 已经下过同一份内容
+        } else {
+            if (f.isFile) f.delete()
+            if (!tmp.renameTo(f)) {
+                tmp.delete()
+                return@runCatching null
+            }
+        }
+        f
+    }.getOrNull()
+
+    /**
+     * 把多个文件连同说明文字一次性交给系统分享。
+     *
+     * 【为什么单开一个函数而不是改 shareImageWithCaption】
+     * Android 的两个 Action 是分开的：单文件 ACTION_SEND 带 EXTRA_STREAM，
+     * 多文件 ACTION_SEND_MULTIPLE 带 EXTRA_STREAM 的 ArrayList<Uri>。混在一个函数里
+     * 用一个布尔参数切换，只会让「单发」那条最常用的路径也去背多文件的分支。
+     *
+     * 【说明文字要三处都放】多图分享里「文字丢了」是这套 Intent 最典型的翻车点，
+     * 而且不是宿主漏写：
+     *   - 有的接收端只读 EXTRA_TEXT（Telegram 会把图与图注一起发）；
+     *   - 有的只读 EXTRA_SUBJECT / EXTRA_TITLE；
+     *   - 微信/QQ 这类多图接收端**完全不读 EXTRA_TEXT**，只认 EXTRA_STREAM；
+     *   - 系统分享面板的预览只取 ClipData 的 label，label 空着时连预览都是空的。
+     * 所以三处都写一遍，能读到哪处就哪处生效。接收端自己全都不读的（微信多图），
+     * 宿主没法替它读——插件侧另给一格「复制说明文字」兜底。
+     *
+     * 【ClipData 是多个 Uri 拼的】ACTION_SEND_MULTIPLE 下 ClipData 必须逐个 newUri
+     * 再 addItem，漏一个那个文件在接收端就打不开。FLAG_GRANT_READ_URI_PERMISSION
+     * 同时给在 Intent 和 ClipData 上，覆盖不同接收端的读取方式。
+     *
+     * 【MIME 收敛到大类】分享面板按 type 过滤候选 App。一组图都是图片时写成
+     * image 通配就够；不要写成全通配 —— 那样连「发给通讯录」都会冒出来。组内 MIME 不一致时
+     * （首张 png、其余 jpg）也必须收敛到顶层大类，否则部分接收端会因为 type 与实际
+     * 不符而拒收。
+     *
+     * @param caption 说明文字；空串表示不带
+     */
+    private fun shareFilesWithCaption(
+        context: android.content.Context,
+        files: List<java.io.File>,
+        caption: String,
+    ) {
+        if (files.isEmpty()) return
+        try {
+            val auth = "${context.packageName}.fileprovider"
+            val uris = files.map {
+                androidx.core.content.FileProvider.getUriForFile(context, auth, it)
+            }
+            val mime = org.fcitx.fcitx5.android.plugin.PluginMediaSniff.mimeOf(files[0].extension)
+            val commonMime = when {
+                mime.startsWith("image/") -> "image/*"
+                mime.startsWith("video/") -> "video/*"
+                mime.startsWith("audio/") -> "audio/*"
+                else -> mime
+            }
+            val title = if (files.size == 1) files[0].name else "分享 ${files.size} 个文件"
+            // 说明文字可能很长（一整条推文正文），标题槽位只要第一行
+            val subject = caption.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            val intent = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+                type = commonMime
+                putParcelableArrayListExtra(
+                    android.content.Intent.EXTRA_STREAM,
+                    java.util.ArrayList(uris)
+                )
+                if (caption.isNotEmpty()) {
+                    putExtra(android.content.Intent.EXTRA_TEXT, caption)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, subject)
+                    putExtra(android.content.Intent.EXTRA_TITLE, subject)
+                }
+                /* 【ClipData 的 label 也写说明】系统分享面板的预览区、以及一部分
+                 * 只从 ClipData 取文字的接收端，认的就是这个 label。之前传的是空串，
+                 * 于是「多图 + 说明」在那些地方看起来就像只发了图。 */
+                val label = if (caption.isNotEmpty()) caption else title
+                val cd = android.content.ClipData.newRawUri(label, uris[0])
+                for (i in 1 until uris.size) cd.addItem(android.content.ClipData.Item(uris[i]))
+                clipData = cd
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            /* 【顺手把说明文字放进剪贴板】
+              *
+              * 微信 / QQ 收多图时根本不读 EXTRA_TEXT，发过去就只有图没有字——这是
+              * 接收端的实现，宿主改不了。用户能做的只有「发完图再粘贴一段」，
+              * 而原来这一步要用户自己回面板、找那一格「复制说明文字」、再点一下，
+              * 等于把一件本来该顺手完成的事拆成了三步。
+              *
+              * 所以在拉起分享面板之前先把正文写进剪贴板：用户挑完接收端、把图发出去，
+              * 直接在输入框长按粘贴就行，不必再回来点一次。这里写入的正是用户眼前
+              * 这条推文的正文，不存在「覆盖掉他不知道的剪贴板内容」这回事。
+              */
+            copyCaptionForShare(context, pluginId, title, caption)
+            context.startActivity(
+                android.content.Intent.createChooser(intent, title)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(context, R.string.plugin_image_unsupported, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * 分享/直插时把说明文字写进剪贴板。
+     *
+     * 【为什么要有开关】绝大多数接收端（Telegram、多数社交 App）自己会读
+     * EXTRA_TEXT，文字跟着消息一起走，不需要剪贴板。而写剪贴板是**全局副作用**：
+     * 会把用户原先复制的东西顶掉，在部分输入法/应用里还会触发「已复制」提示。
+     * 用户明确要过这个能力（微信/QQ 收图不读文字），也该有权关掉它。
+     *
+     * 设置项 `autoCopyCaption`（插件 manifest 的 settings 里声明，默认开）：
+     *   - "false" 时完全不动剪贴板，只走 Intent 的文字槽位；
+     *   - 其余值（含未声明）都按开处理——老插件没这一项，行为与之前一致。
+     *
+     * 剪贴板写入本身是尽力而为：某些系统在后台线程调用会抛 SecurityException，
+     * 那不该让一次分享失效，所以整体包在 runCatching 里。
+     *
+     * @param label 剪贴板条目的标签（聊天软件会拿它当标题）
+     */
+    private fun copyCaptionForShare(
+        context: android.content.Context,
+        pluginId: String,
+        label: String,
+        caption: String,
+    ) {
+        if (caption.isEmpty()) return
+        // 默认 "true"：manifest 未声明该键的插件保持既有行为
+        if (org.fcitx.fcitx5.android.plugin.PluginHost
+                .settingOf(pluginId, "autoCopyCaption", "true") == "false"
+        ) return
+        runCatching {
+            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(label, caption))
+        }
+    }
+
+    /**
+     * 图片直插失败时的兜底：按插件设置决定是否拉起系统分享面板。
+     *
+     * @param caption 可选说明文字。直插失败的场景里，文字往往已经随 IMGURL 的 cap
+     *                传进来了，分享出去时就该一起走；不传（老调用点）时行为不变。
+     */
+    private fun shareGeneratedImage(
+        context: android.content.Context,
+        pluginId: String,
+        file: java.io.File,
+        caption: String = "",
+    ) {
         val shareFallback =
             org.fcitx.fcitx5.android.plugin.PluginHost.settingOf(pluginId, "shareFallback", "true") == "true"
         if (!shareFallback) {
@@ -812,6 +1439,7 @@ class PluginPanelWindow(
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 context, "${context.packageName}.fileprovider", file
             )
+            val subject = caption.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
             val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                 type = when (file.extension.lowercase()) {
                     "png" -> "image/png"
@@ -821,9 +1449,18 @@ class PluginPanelWindow(
                     else -> "image/*"
                 }
                 putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                if (caption.isNotEmpty()) {
+                    putExtra(android.content.Intent.EXTRA_TEXT, caption)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, subject)
+                    putExtra(android.content.Intent.EXTRA_TITLE, subject)
+                }
+                clipData = android.content.ClipData.newRawUri(
+                    if (caption.isNotEmpty()) caption else file.name, uri
+                )
                 addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            copyCaptionForShare(context, pluginId, file.name, caption)
             context.startActivity(
                 android.content.Intent.createChooser(intent, file.name)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1363,11 +2000,15 @@ class PluginPanelWindow(
                 return
             }
         // 扩展名 + MIME + 文件名兜底前缀
-        val isImage = format == "png"
+        // 【webp 与 png 同走绘制管线】renderTextToPng 只负责把文字画成 Bitmap，
+        // 输出编码在落盘处按扩展名选压缩格式，所以这里把 webp 当 isImage 看待，
+        // 下面的压缩分支据此选 CompressFormat.WEBP（见落盘处的版本分支）。
+        val isImage = format == "png" || format == "webp"
         val (ext, mime, defPrefix) = when (format) {
             "md" -> Triple("md", "text/markdown", "笔记")
             "html" -> Triple("html", "text/html", "页面")
             "png" -> Triple("png", "image/png", "文字")
+            "webp" -> Triple("webp", "image/webp", "文字")
             else -> Triple("txt", "text/plain", "文本")
         }
         val dir = java.io.File(context.filesDir, "documents").apply { mkdirs() }
@@ -1400,6 +2041,11 @@ class PluginPanelWindow(
             }
             showPngPreview(container, bmp) {
                 writePngAndCommit(bmp, file, mime)
+                // 预览确认后才真落盘：用户点「发出」才清，点「取消」什么都不该变——
+                // 取消时输入框里的正文还得留着给他重新调参数再排一次。
+                if (parsed?.third?.optBoolean("clear", false) == true) {
+                    FcitxInputMethodService.instance?.clearEditorTextForPlugin()
+                }
             }
             return
         }
@@ -1408,7 +2054,15 @@ class PluginPanelWindow(
             if (bmp == null) false else {
                 runCatching {
                     java.io.FileOutputStream(file).use { out ->
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        // 【webp 编码】PNG 保持 100 无损原样；webp 走有损 95：
+                        // Bitmap.CompressFormat.WEBP_LOSSLESS 要 API 30，
+                        // 本工程 minSdk=24，24-29 上只能用 WEBP（有损）。
+                        // 文字图是纯色块 + 大段文字，95 档的肉眼损失可忽略，
+                        // 体积比 PNG 小一个量级（实测同图 1/5 左右）——
+                        // 这正是 Telegram 语录贴纸选 webp 的原因。
+                        val cf = if (ext == "webp") Bitmap.CompressFormat.WEBP
+                                 else Bitmap.CompressFormat.PNG
+                        bmp.compress(cf, if (ext == "webp") 95 else 100, out)
                     }
                 }.also { bmp.recycle() }.isSuccess
             }
@@ -1424,6 +2078,14 @@ class PluginPanelWindow(
             runCatching { file.delete() }
             Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
             return
+        }
+        // 导出成功 → 按插件要求清空输入框。
+        // 【时机必须在这里】放在落盘并验证成功之后：写失败、图片渲染失败都在上面
+        // return 掉了，那些时候输入框里的正文还是唯一的副本，清掉就找不回来了。
+        // 【为什么用 JSON 字段而不是让插件多发一次 CLEAR】一次点按只有一个 commit
+        // 字符串，EXPORT 前缀已经占满，再想清空就得发第二次点按——用户不会点两下。
+        if (parsed?.third?.optBoolean("clear", false) == true) {
+            FcitxInputMethodService.instance?.clearEditorTextForPlugin()
         }
         // 【图片优先直插，失败才弹分享】
         // 用户点「存成图片」的意图是「把这段文字作为图片发出去」——聊天窗口、朋友圈、
@@ -1539,7 +2201,10 @@ class PluginPanelWindow(
     private fun writePngAndCommit(bmp: Bitmap, file: java.io.File, mime: String) {
         val ok = runCatching {
             java.io.FileOutputStream(file).use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                // webp 预览版与正式落盘共用此函数：编码选择见 exportVia 落盘处的注释
+                val cf = if (file.extension.equals("webp", true)) Bitmap.CompressFormat.WEBP
+                         else Bitmap.CompressFormat.PNG
+                bmp.compress(cf, if (file.extension.equals("webp", true)) 95 else 100, out)
             }
         }.isSuccess
         bmp.recycle()
@@ -1735,6 +2400,15 @@ class PluginPanelWindow(
          */
         val gradientAngle: Float = 90f,
         /**
+         * 角度是不是插件**明确指定**的。
+         *
+         * 【为什么需要这个布尔】`gradientAngle = 90` 有两种可能：一是插件没传（默认值），
+         * 二是插件就想 90°。这两者在气泡卡上画的不是同一根轴——官方预设是
+         * `createLinearGradient(0,0,w,h)` 那条对角线，而 90° 是纯纵向。
+         * 只看数值分不开，所以另立一面旗：没传就照官方对角线画，传了才按角度来。
+         */
+        val gradientAngleExplicit: Boolean = false,
+        /**
          * 背景图文件。null = 没有背景图。
          *
          * 【不裁切】铺图走「等比缩到刚好放下」（contain），不是「填满画布再切掉多余」
@@ -1742,8 +2416,101 @@ class PluginPanelWindow(
          * 代价是比例不合时四周留底色——那也比丢内容好。
          */
         val bgImageFile: java.io.File? = null,
+        /**
+         * 圆形头像图（quote 语录卡）。null = 不画。
+         *
+         * 与 [bgImageFile] 的区别：背景图铺满整卡（contain），头像是左上角的
+         * 一个圆（LyoSU/quote-api 的 avatar 列语义），文字右移让位。
+         * 同一套安全校验：只收插件目录内的文件名（basename 收敛 + canRead）。
+         *
+         * 【只在 pngSpans 路径生效】单段文字路径（renderTextToPng 无 spans）不画头像：
+         * 那条路的排版是「一段流式文字」，没有名字行也没有左列概念，硬塞一个圆
+         * 只会让文字莫名其妙右移。头像的语义是「这条消息的发送者」，属于聊天记录
+         * 形态（多段），所以只跟 spans 走。
+         */
+        val avatarFile: java.io.File? = null,
+        /**
+         * 文字头像：没有 [avatarFile] 时，用这个字符串的首字画在头像圆里。空 = 不画。
+         *
+         * 【为什么要这个】头像图要用户去相册挑一张才有，第一次用 quote 的人
+         * 手里没有图——这时候整张语录卡是「纯文字 + 左边一块空白」，看起来像
+         * 排版错了。用名字首字补上，形状和位置与图片头像完全一致，只是里面
+         * 是字不是照片；等用户真去导了图，这里自动换成图，布局一点不用动。
+         *
+         * 首字取「一个字符」不是「一个字」：emoji 是代理对（两个 Char），
+         * 按 Char 取会切出半个 emoji 画出方块。
+         */
+        val avatarText: String = "",
+        /**
+         * 文字头像的底色（#RRGGBB）。0 = 用 [bgColor] 反色。
+         *
+         * 【为什么让插件传】插件侧已有「名字 → 七色表」的稳定取色（同一名字
+         * 永远同色）。宿主自己再算一遍就得在两处维护同一张表，色值迟早飘。
+         */
+        val avatarColor: Int = 0,
+        /**
+         * 文字头像的渐变终止色（#RRGGBB）。0 = 不渐变，用 [avatarColor] 平涂。
+         *
+         * 原项目 avatar.js 的头像圆是「上浅下深」的纵向双色，七组配对写在
+         * accent-colors.js 里，且与名字色表**不是同一套**（名字 #ff8e86 对应
+         * 头像 #ff885e→#ff516a）。宿主只拿到一个主色就只能自己压暗猜副色，
+         * 猜出来的圆偏灰、跟原图放一起一眼能看出不是同一个。让插件把配对一起
+         * 传来，两边就不用各维护一份色表。
+         */
+        val avatarColor2: Int = 0,
+        /**
+         * 右上角头衔（badge）：一句话的标签，如「东坡居士」「半山」。空 = 不画。
+         *
+         * 【为什么要有它】语录卡只有「名字 + 正文」的时候，读者分不清这是引用还是
+         * 作者自称；补一个头衔就等于补上一行「他当时是什么身份」。位置订在名字行
+         * 的最右端（不是单独一行），因为语录卡高度本来就随正文长，多一行空行
+         * 会把短句撑成方片。
+         *
+         * 【宽度的账怎么算】头衔只占名字那一行，正文照旧可以铺满 contentW。
+         * 所以量宽时是 `max(正文最宽行, 名字宽 + 间隙 + 头衔宽, 最小宽)`，
+         * 不是把正文可用宽减掉头衔——减了会让长文凭空多折一行。
+         */
+        val badge: String = "",
+        /** 头衔底色（#RRGGBB）。0 = 跟名字同色（名字段自带的那一色）。 */
+        val badgeColor: Int = 0,
+        /** 头衔底色的渐变终止色。0 = 平涂 [badgeColor]。 */
+        val badgeColor2: Int = 0,
+        /**
+         * 九宫格画框：插件目录里的一张 `.9.png`。null = 不用画框。
+         *
+         * 【为什么是「画框」而不是「背景图」】背景图走 contain（等比缩到刚好放下、
+         * 四周留底色），因为它是用户挑的一整张照片；画框的语义正好相反——它必须
+         * 铺满整个卡片、只把中间那条带子拉长，四角花纹原地不动。两者的缩放规则
+         * 互斥，所以是两个字段，不是同一个字段的两种模式。
+         */
+        val frameFile: java.io.File? = null,
         /** 逐行颜色段。非空时按段绘制（每段一色），忽略 textGradient 的全局字渐变。 */
         val spans: List<PngSpan> = emptyList(),
+        /**
+         * 气泡模式：按 LyoSU/quote-api 的 glass 预设画「墙 + 气泡 + 尾巴 + 头像列」。
+         *
+         * 【为什么是一个开关而不是一堆参数】原项目的全部设计 token（radius 25 /
+         * inset 16 / tailSize 14 / avatar 50 / avatarGap 10 / shadowPad 12 /
+         * shadowPadTop 4 / name 20 / stackTight 14）都是「24px 正文基准」的逻辑值，
+         * 靠一个 scale 统一缩放。这里同样只认 textSize：k = textSize / 24，
+         * 全部尺寸由 k 折算。插件多传十个数字只会让两边慢慢飘。
+         *
+         * 【开了它，padding 与 lineSpacing 就不再生效】气泡有自己的 inset（16k）
+         * 与原项目固定的 lineHeight（1.2em）。如果还让 pngPadding=56 参与，卡片
+         * 会比原项目胖一圈——"照原项目画" 的前提就是这些值不被外部覆盖。
+         */
+        val bubble: Boolean = false,
+        /**
+         * 是否画「墙」（气泡外那一整片暗色渐变底）。
+         *
+         * 【为什么要能关掉】墙是原项目「聊天截图」形态的一部分——它假定这张图
+         * 是铺在某个界面里的。但语录卡常被直接贴到别处（聊天、文档、白底页面），
+         * 那片墙就成了一个突兀的长方块：白白多占一大圈，还自带一个跟目标页面
+         * 毫不相干的底色。关掉之后画布保留透明，只剩气泡和头像，贴到哪都融得进去。
+         *
+         * 传 `pngWall = off/false/0` 关闭；默认开，保持老插件的样子不变。
+         */
+        val wall: Boolean = true,
     ) {
         companion object {
             /**
@@ -1802,6 +2569,11 @@ class PluginPanelWindow(
                     return f.takeIf { it.isFile && it.canRead() }
                 }
                 val width = o.optInt("pngWidth", d.width).coerceIn(320, 2160)
+                // 【可读下限要跟着画布缩放】minReadableSize 是「再小就认不清」的物理底线，
+                // 它取决于字号相对画布的比例，不是绝对像素。1080 宽下 18px 尚可辨认，
+                // 但同一个 18px 放到 320 宽的小卡片上就是巨字，放到 2160 宽的大图上
+                // 又几乎看不见。按宽度等比缩放，才能让「可读」在任何宽度下同义。
+                val readable = (d.minReadableSize * width / 1080f).coerceIn(8f, 40f)
                 return PngStyle(
                     width = width,
                     padding = o.optInt("pngPadding", d.padding).coerceIn(0, width / 4),
@@ -1815,7 +2587,7 @@ class PluginPanelWindow(
                     minHeight = o.optInt("pngMinHeight", 0).coerceIn(0, width * 12),
                     // 最大高度上限 宽×12：再高下游预览基本都会失败
                     maxHeight = o.optInt("pngMaxHeight", width * 6).coerceIn(width, width * 12),
-                    minReadableSize = o.optDouble("pngMinReadableSize", d.minReadableSize.toDouble())
+                    minReadableSize = o.optDouble("pngMinReadableSize", readable.toDouble())
                         .toFloat().coerceIn(8f, 40f),
                     bgColor = color("pngBg", d.bgColor),
                     textColor = color("pngColor", d.textColor),
@@ -1833,7 +2605,36 @@ class PluginPanelWindow(
                     // 归一化只是多一次运算。只挡掉 NaN/Infinity 这种会把 shader 搞崩的值。
                     gradientAngle = o.optDouble("pngGradientAngle", 90.0)
                         .toFloat().takeIf { it.isFinite() } ?: 90f,
+                    // 插件是不是明确指定了角度：JSON 里有没有这个键。没有就走气泡卡
+                    // 的官方对角线渐变，有才按角度画（见 gradientAngleExplicit 的注释）。
+                    gradientAngleExplicit = o.has("pngGradientAngle"),
                     bgImageFile = imageFile("pngBgImage"),
+                    avatarFile = imageFile("pngAvatar"),
+                    // 文字头像兜底：只在没导图时才用。首字在这里只做 trim，
+                    // 真正切首字在绘制处做（那里才知道要不要按码点切）。
+                    avatarText = o.optString("pngAvatarText", "").trim(),
+                    // 0 = 未指定，绘制时按底色反色算
+                    avatarColor = color("pngAvatarColor", 0),
+                    /* 文字头像的渐变终止色（#RRGGBB）。0 = 不渐变，用 avatarColor 平涂。
+                     *
+                     * 【为什么要第二个色】原项目 avatar.js 的头像是一个上浅下深的
+                     * 纵向双色圆，七组配对写死在 accent-colors.js 里，且**与名字色
+                     * 表不是同一套**（名字 #ff8e86 对头像 #ff885e→#ff516a）。
+                     * 宿主只拿到一个主色就只能自己压暗一档猜副色——猜出来的圆偏灰，
+                     * 跟原图放在一起一眼能看出不是同一个。让插件把配对一起传来，
+                     * 宿主就不用再猜（那张表已经在插件侧，重复维护迟早会飘）。
+                     */
+                    avatarColor2 = color("pngAvatarColor2", 0),
+                    /* 右上角头衔：文字 + 一对底色。三个都是可选，全缺省就什么都不画。
+                     *
+                     * 【为什么底色要一对】头衔在一个小圆角块里，平涂一个色会显得比气泡
+                     * 「闷」；官方 badge 是同一色相上浅下深的短渐变。给一对色，插件那边
+                     * 直接复用名字七色表里的搭配，宿主不再自己压暗猜。
+                     */
+                    badge = o.optString("pngBadge", "").trim(),
+                    badgeColor = color("pngBadgeColor", 0),
+                    badgeColor2 = color("pngBadgeColor2", 0),
+                    frameFile = imageFile("pngFrame"),
                     // 逐行颜色段：[{t,c,g}]，c/g 是 #RRGGBB 或 "a/b" 渐变；缺省段用全局色。
                     // 全程 runCatching：一段坏了只丢那一段的颜色，图照出。
                     spans = runCatching {
@@ -1867,6 +2668,18 @@ class PluginPanelWindow(
                             )
                         }
                     }.getOrDefault(emptyList()),
+                    // 气泡模式：传 pngBubble=on/true/1 打开。默认关——老插件的卡片
+                    // 是「纯色底 + 文字」，突然多出气泡和头像列会把它挤变形。
+                    bubble = when (o.optString("pngBubble", "off").lowercase()) {
+                        "on", "true", "1", "yes" -> true
+                        else -> false
+                    },
+                    // 墙（气泡外那层暗底）：传 pngWall=off/false/0 关掉，画布留透明。
+                    // 不传就保持开——老插件的图一直是带墙的，不能悄悄换样子。
+                    wall = when (o.optString("pngWall", "on").lowercase()) {
+                        "off", "false", "0", "no" -> false
+                        else -> true
+                    },
                 )
             }
         }
@@ -1913,8 +2726,15 @@ class PluginPanelWindow(
         // 宽度超限就按比例缩小，高度交给图自己；文字放不下时是「加高画布」，
         // 不是「切掉图」也不是「切掉字」。
         val bgBitmap = style.bgImageFile?.let { decodeScaledBitmap(it, style.width) }
+        // 【画框先解析，因为它决定留白】点九图右侧、下侧的黑标记写着「作者建议的内容内缩」，
+// 但那只作参考：这套素材给的 36，而它的角花一直画到 105px。按 36 排版，
+// 第一个字就会压在角花上。真正的硬约束是「不可拉伸边带有多宽」——
+// 边带是 1:1 不缩放的死区，文字进去了就是压花纹。所以用 contentInset。
+// 与用户的 pngPadding 取大：用户想留更多白听用户的；留得比花纹还少听画框的。
+val frame = style.frameFile?.let { parseNineSlice(it) }
+        val pad = if (frame != null) maxOf(style.padding, frame.contentInset) else style.padding
         val canvasWidth = bgBitmap?.width ?: style.width
-        val maxTextWidth = (canvasWidth - style.padding * 2).coerceAtLeast(1)
+        val maxTextWidth = (canvasWidth - pad * 2).coerceAtLeast(1)
         val firstLayout = buildTextLayout(text, paint, maxTextWidth, style.lineSpacing, style.alignCenter)
         val measured = (0 until firstLayout.lineCount)
             .maxOfOrNull { firstLayout.getLineWidth(it) }?.toInt() ?: 0
@@ -1927,27 +2747,62 @@ class PluginPanelWindow(
         val fitFloor = maxOf(style.minWidth, (canvasWidth * FIT_MIN_RATIO).toInt())
         // 有背景图就不收窄：画布尺寸已被图定死，收窄会露出两条图外的底色，
         // 看起来像「图没铺满」，比多留白更难看。
-        val fittedWidth = if (bgBitmap != null || !style.autoFit) canvasWidth else {
-            (measured + style.padding * 2 + FIT_SLACK).coerceIn(
-                minOf(fitFloor, canvasWidth),
+        // 【有画框同理】画框是「一圈花纹 + 中间一片底」，收窄到只剩花纹宽度时
+        // 角花会互相挤住，看起来像两道框叠在一起。画框也必须有最小宽度：
+        // 至少装得下左右两条边（这是 NineSlice.minWidth 的物理含义）。
+        val fittedWidth0 = if (bgBitmap != null || !style.autoFit) canvasWidth else {
+            (measured + pad * 2 + FIT_SLACK).coerceIn(
+                minOf(maxOf(fitFloor, frame?.minWidth ?: 0), canvasWidth),
                 canvasWidth
             )
         }
-        val textWidth = (fittedWidth - style.padding * 2).coerceAtLeast(1)
+        // 【细条治理：宽度要为将来的高度负责】
+        //
+        // 上面算出的宽度只考虑了「最长一行有多宽」，完全没考虑「这张图将有多高」。
+        // 于是「很多行短句」的内容（诗歌、清单、逐行换行的文案）会得到一条
+        // 400 多宽、六千多高的竖条——宽度小是因为每行就几个字，高度大是因为行多。
+        // 这两件事在收窄这一步被割裂计算了，成品就成了不利阅读的细条。
+        //
+        // 修法：先按原宽度探一次高度，若高宽比会超过 MAX_ASPECT_RATIO，
+        // 就把画布加宽到「高度 ÷ 上限比例」所需的最小宽度。
+        // 加宽在这里是安全的——内容是逐行换行的短句，加宽不会改变行数
+        // （最长行 + 留白仍在），画布变宽只是左右留白多一些，成品从细条变成正常竖版。
+        // 加宽仍不够（行实在太多），才交给下面的缩字号/截断兜底去处理。
+        val fittedWidth = if (fittedWidth0 >= canvasWidth) fittedWidth0 else {
+            val probeH = buildTextLayout(
+                text, paint, (fittedWidth0 - pad * 2).coerceAtLeast(1),
+                style.lineSpacing, style.alignCenter
+            ).height
+            val needW = ((probeH + pad * 2) / MAX_ASPECT_RATIO).toInt()
+            if (needW > fittedWidth0) {
+                (needW + pad * 2 + FIT_SLACK).coerceIn(fittedWidth0, canvasWidth)
+            } else fittedWidth0
+        }
+        val textWidth = (fittedWidth - pad * 2).coerceAtLeast(1)
         // 尺寸变了就要重排——收窄后换行位置完全不同，直接复用会切错行
         var layout = if (textWidth == maxTextWidth) firstLayout
         else buildTextLayout(text, paint, textWidth, style.lineSpacing, style.alignCenter)
         // 高度上限：没背景图时 maxHeight 是硬顶；有背景图时至少要装得下整张图，
         // 否则「不裁切」就成了空话。
-        val heightCap = maxOf(style.maxHeight, bgBitmap?.height ?: 0)
+        //
+        // 【比例也要卡，不能只卡绝对值】maxHeight 默认是「满宽 × 6」这个
+        // 与画布宽度无关的绝对值。宽度一旦被收窄（短句小卡片、或 fitFloor 抬高），
+        // 就出现「400 宽却允许 6480 高」的错配，成品仍是超长条。
+        // 这里再加一道 `fittedWidth × MAX_ASPECT_RATIO` 的闸，两个上限取小的那个：
+        // 绝对值管「再长下游预览会崩」，比例管「再长就不好看了」。
+        // 背景图高度仍用 maxOf 兜在外面——图是用户选的，必须装得下。
+        val heightCap = maxOf(
+            minOf(style.maxHeight, (fittedWidth * MAX_ASPECT_RATIO).toInt()),
+            bgBitmap?.height ?: 0
+        )
         // 缩字号重排：每轮按「还差多少高度」等比缩，最多几轮就该收敛
         var guard = 0
         while (
-            layout.height + style.padding * 2 > heightCap &&
+            layout.height + pad * 2 > heightCap &&
             paint.textSize > style.minReadableSize &&
             guard < 8
         ) {
-            val inner = (heightCap - style.padding * 2).toFloat()
+            val inner = (heightCap - pad * 2).toFloat()
             val next = (paint.textSize * inner / layout.height * 0.98f)
                 .coerceAtLeast(style.minReadableSize)
             if (next >= paint.textSize) break
@@ -1957,8 +2812,8 @@ class PluginPanelWindow(
         }
         // 缩到可读下限还装不下：只保留装得下的行，尾部补省略号并明确告诉用户
         var truncated = false
-        if (layout.height + style.padding * 2 > heightCap) {
-            val maxTextH = heightCap - style.padding * 2
+        if (layout.height + pad * 2 > heightCap) {
+            val maxTextH = heightCap - pad * 2
             val lastLine = layout.getLineForVertical(maxTextH)
             val cut = layout.getLineEnd(lastLine).coerceIn(0, text.length)
             if (cut in 1 until text.length) {
@@ -1978,12 +2833,12 @@ class PluginPanelWindow(
         // 【不清洗任何正文】用户写什么就排什么：前导空格是缩进、连续空格是留白、
         // 空行是间距。StaticLayout 本身会把末尾的 \n 计入行数（"A\n" 就是两行），
         // 所以高度直接用 layout.height，不再额外加减。
-        val textHeight = (layout.height + style.padding * 2)
+        val textHeight = (layout.height + pad * 2)
             .coerceIn(style.minHeight, heightCap)
-        // 画布高度取「文字需要的」与「图本身高的」二者较大者：多了就加高，
-        // 少了就让图自己撑住——两个方向都不裁。
-        val height = maxOf(textHeight, bgBitmap?.height ?: 0)
-        val bmp = drawLayoutToBitmap(layout, fittedWidth, height, style.padding, style, bgBitmap)
+        // 画框是「必须铺满」的，所以有画框时画布不能再跟着文字收窄——一收窄，
+        // 花纹边就得压缩，那是画框最不能接受的事。
+        val height = maxOf(textHeight, bgBitmap?.height ?: 0, frame?.minHeight ?: 0)
+        val bmp = drawLayoutToBitmap(layout, fittedWidth, height, pad, style, bgBitmap, frame)
         if (truncated) {
             Toast.makeText(context, R.string.plugin_text_to_file_truncated, Toast.LENGTH_LONG).show()
         }
@@ -1997,59 +2852,30 @@ class PluginPanelWindow(
      * 再按段覆盖颜色——换行、对齐、避头尾与普通文本完全一致。
      * （早先把每段当独立块分别排版再竖着堆，颜色是对的，但每段自己换行，整图成了字幕条。）
      */
-    private fun renderSpansToPng(style: PngStyle): Bitmap? {
-        val segs = style.spans.filter { it.text.isNotEmpty() }
-        if (segs.isEmpty()) return null
-        val sb = StringBuilder()
-        val ranges = ArrayList<Pair<IntRange, PngSpan>>()
-        for (s in segs) {
-            val st = sb.length
-            sb.append(s.text)
-            ranges.add((st until sb.length) to s)
-        }
-        val plain = sb.toString()
-        if (plain.isEmpty()) return null
-        val base = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
-            color = style.textColor
-            textSize = style.textSize
-            typeface = Typeface.DEFAULT
-        }
-        // ① 先用无 Span 的纯文本量宽（Span 只改颜色，不影响行宽/行高）
-        val maxW = (style.width - style.padding * 2).coerceAtLeast(1)
-        val probe = buildTextLayout(plain, base, maxW, style.lineSpacing, style.alignCenter)
-        val measured = (0 until probe.lineCount).maxOfOrNull { probe.getLineWidth(it) }?.toInt() ?: 0
-        val fitFloor = maxOf(style.minWidth, (style.width * FIT_MIN_RATIO).toInt())
-        val fittedWidth = if (!style.autoFit) style.width else {
-            (measured + style.padding * 2 + FIT_SLACK).coerceIn(minOf(fitFloor, style.width), style.width)
-        }
-        val textWidth = (fittedWidth - style.padding * 2).coerceAtLeast(1)
-        // ② 缩字号兜高度上限（同全局路径语义）
-        val heightCap = maxOf(style.maxHeight, 1)
-        var guard = 0
-        var probeFit = if (textWidth == maxW) probe
-        else buildTextLayout(plain, base, textWidth, style.lineSpacing, style.alignCenter)
-        while (probeFit.height + style.padding * 2 > heightCap &&
-            base.textSize > style.minReadableSize && guard < 8
-        ) {
-            val inner = (heightCap - style.padding * 2).toFloat()
-            val next = (base.textSize * inner / probeFit.height * 0.98f).coerceAtLeast(style.minReadableSize)
-            if (next >= base.textSize) break
-            base.textSize = next
-            probeFit = buildTextLayout(plain, base, textWidth, style.lineSpacing, style.alignCenter)
-            guard++
-        }
-        // ③ 现在布局尺寸已定，按最终坐标造 span，重排一次（Span 不改度量，行数/高度稳定）
-        val ss = android.text.SpannableString(plain)
+    /**
+     * 把 [ranges] 里的颜色/渐变/Markdown 样式挂到 [ss] 上。
+     *
+     * 【为什么单独抽出来】「单卡片」与「气泡卡」两条绘制路径挂的是同一套样式，
+     * 早先这段是 renderSpansToPng 里的内联循环；气泡路径要复用，复制一遍等于
+     * 埋一处「两边迟早不一致」。`layout` 只被渐变轴用到（取该段的纵向包围盒）。
+     */
+    private fun applySpanStyles(
+        ss: android.text.SpannableString,
+        ranges: List<Pair<IntRange, PngSpan>>,
+        layout: StaticLayout,
+        textWidth: Float,
+        style: PngStyle,
+    ) {
         for ((rng, span) in ranges) {
             if (rng.isEmpty()) continue
             val g = span.grad
             val c = span.color
             if (g != null) {
                 // 渐变轴：该段自己的纵向包围盒，段内一条连续过渡
-                val top = probeFit.getLineTop(probeFit.getLineForOffset(rng.first)).toFloat()
-                val bottom = probeFit.getLineBottom(probeFit.getLineForOffset(rng.last)).toFloat()
+                val top = layout.getLineTop(layout.getLineForOffset(rng.first)).toFloat()
+                val bottom = layout.getLineBottom(layout.getLineForOffset(rng.last)).toFloat()
                 val shader = runCatching {
-                    gradientShader(g, textWidth.toFloat(), (bottom - top).coerceAtLeast(1f), style.gradientAngle)
+                    gradientShader(g, textWidth, (bottom - top).coerceAtLeast(1f), style.gradientAngle)
                 }.getOrNull()
                 if (shader != null) {
                     ss.setSpan(ShaderSpan(shader), rng.first, rng.last + 1,
@@ -2065,12 +2891,12 @@ class PluginPanelWindow(
             // —— 行内 Markdown：全部是「不改度量」的样式 ——
             // 粗体与斜体可以同时挂，StyleSpan 会叠加成合成粗斜体。
             if (span.bold || span.italic) {
-                val style = when {
+                val styleType = when {
                     span.bold && span.italic -> Typeface.BOLD_ITALIC
                     span.bold -> Typeface.BOLD
                     else -> Typeface.ITALIC
                 }
-                ss.setSpan(android.text.style.StyleSpan(style), rng.first, rng.last + 1,
+                ss.setSpan(android.text.style.StyleSpan(styleType), rng.first, rng.last + 1,
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             if (span.strike) {
@@ -2088,8 +2914,856 @@ class PluginPanelWindow(
                 )
             }
         }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 气泡卡（LyoSU/quote-api glass 预设）
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // 原项目的所有设计 token 都是「24px 正文基准」的逻辑 px，由 scale 统一放大。
+    // 这里保持同一套账：k = textSize / 24，下面的常量全部 = 原值 × k。
+    // 好处是插件只传一个字（pngTextSize），十来个尺寸自动成比例，不会互相飘。
+    //
+    // 尺寸的推导链（与 composer.js 完全一致）：
+    //   chrome   = avatar 50 + avatarGap 10 + inset.x*2 32 + shadowPad 12 = 104
+    //   textMax  = width - chrome*k
+    //   bubbleW  = max(正文最宽行, 名字宽, minWidth) + inset*2
+    //   bubbleH  = inset + nameCap + stackTight + 正文可见高 + inset
+    //   totalW   = (avatar + avatarGap)*k + bubbleW + shadowPad*k
+    //   totalH   = shadowPadTop*k + max(bubbleH, avatarH) + shadowPad*k
+    //   avatarY  = totalH - shadowPad*k - avatar*k - 2k      ← 头像底对齐气泡底
+    //
+    // 【正文可见高】不是 StaticLayout 的高度，而是「(行数-1)*1.2em + 大写高」：
+    // 原项目的文字画布按 cap 线/基线裁过（canvas-utils setOptical），末行的
+    // descent 是悬空留白，不算进可见高度。用 layout.height 会让气泡底部多出
+    // 一条 descender 的空。
+
+    /** 气泡卡：墙 + 气泡（含左下尾巴）+ 玻璃边 + 头像列 + 名字/正文。 */
+    private fun renderBubbleCard(style: PngStyle): Bitmap? {
+        val segs = style.spans.filter { it.text.isNotEmpty() }
+        if (segs.isEmpty()) return null
+        // 名字行：插件约定「粗体段打头，跟着一个纯换行段」。没有粗体段 = 无名卡。
+        val nameSpan = segs.first().takeIf { it.bold && segs.size >= 2 }
+        val bodyFrom = if (nameSpan != null) 1 else 0
+        val nameText = nameSpan?.text?.trim().orEmpty()
+
+        // 正文：拼成一段，同时记住每段的字符区间（颜色要按段上）。
+        val bodyBuf = StringBuilder()
+        val bodyRanges = ArrayList<Pair<IntRange, PngSpan>>()
+        for (i in bodyFrom until segs.size) {
+            val sp = segs[i]
+            var t = sp.text
+            if (bodyBuf.isEmpty()) t = t.trimStart('\n', ' ', '\t')
+            val st = bodyBuf.length
+            bodyBuf.append(t)
+            if (t.isNotEmpty()) bodyRanges.add((st until bodyBuf.length) to sp)
+        }
+        val bodyText = bodyBuf.toString().trimEnd('\n', ' ', '\t')
+        if (bodyText.isEmpty() && nameText.isEmpty()) return null
+
+        val k = style.textSize / 24f
+        val radius = 25f * k
+        val inset = 16f * k
+        val glass = 2f * k
+        val tailSize = 14f * k
+        val avatarSide = 50f * k
+        val avatarGap = 10f * k
+        val shadowPad = 12f * k
+        val shadowPadTop = 4f * k
+        val stackTight = 14f * k
+        val nameSize = 20f * k
+        val lineH = style.textSize * 1.2f
+        val minBubbleW = 100f * k
+
+        val bodyPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+            textSize = style.textSize
+            color = style.textColor
+            typeface = Typeface.DEFAULT
+        }
+        val bodyCap = capHeightOf(bodyPaint)
+        val bodyFm = bodyPaint.fontMetrics
+        // 让 StaticLayout 的行距正好等于 1.2em：行高 = (descent-ascent)*mult
+        val oneLine = (bodyFm.descent - bodyFm.ascent).coerceAtLeast(1f)
+        val lineMult = lineH / oneLine
+
+        val namePaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+            textSize = nameSize
+            color = style.textColor
+            typeface = Typeface.DEFAULT_BOLD
+            /* 【不要再加 isFakeBoldText】DEFAULT_BOLD 已经是字体的粗体字面（700 上下），
+             * 再叠一层假粗会在笔画边缘横向加描边——中文尤其明显，横画被填成一坨、
+             * 小字糊成墨块。原项目名字行只到 700，没有第二层加粗；早先两者叠用，
+             * 出来就是「名字比正文胖一圈」。 */
+        }
+        val nameCap = capHeightOf(namePaint)
+        val nameFm = namePaint.fontMetrics
+        // ── 头衔（tag）：名字行最右端的小药丸 ────────────────────────────
+        // 【照原项目的 drawTag 来，不自己设计】
+        // 原项目（composer.js / drawTag）只有下面这一种画法，参数全部来自
+        // styles.js 的 tag 段与 fonts.micro：
+        //   字号   = fonts.micro = 15（名字 20 的 0.75 倍，不是 0.8）
+        //   字重   = 常规 —— drawLabel 没传 bold，头衔从不加粗
+        //   底色   = 强调色本身，globalAlpha = tag.tint = 0.15，平涂
+        //   文字色 = 同一个强调色（不按底色明暗翻转成黑/白）
+        //   胶囊   = 圆角取 h/2，padX 8 / padY 4
+        //   无角色色（member）→ 不画块，只有 microAlpha 0.65 的灰字
+        // 之前这里是自己发挥的：0.8 倍粗体、纵向渐变、按亮度切黑白字，
+        // 出来像另一个 App 的徽章。现在逐项对齐。
+        val badgeText = style.badge
+        val badgePaint = if (badgeText.isNotEmpty()) TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+            textSize = 15f * k
+            /* 常规字重：原项目 drawLabel(text, size, color) 没有 bold 选项，
+             * 头衔是全卡片最轻的一级信息，权重靠颜色区分而不是靠加粗。 */
+            typeface = Typeface.DEFAULT
+            color = style.textColor
+        } else null
+        val badgePadX = 8f * k
+        val badgePadY = 4f * k
+        val badgeGap = 8f * k           // sp.inline = 8
+        // 有角色色才有药丸；没有角色色时只是个纯文字标签，不占左右 padding
+        val badgeIsPill = style.badgeColor != 0
+        val badgeW = badgePaint?.let {
+            val tw = it.measureText(badgeText)
+            if (badgeIsPill) Math.ceil((tw + badgePadX * 2).toDouble()).toFloat() else tw
+        } ?: 0f
+        // 原项目用 optical 裁掉上下留白：h = 字体盒高 − (ascent−cap) − descent + 2·padY
+        //                        = cap 高 + 2·padY
+        val badgeH = badgePaint?.let {
+            capHeightOf(it) + (if (badgeIsPill) badgePadY * 2 else 0f)
+        } ?: 0f
+
+
+        // ── 量宽：可用宽 = width - chrome ──────────────────────────────────
+        // 【单位】chrome 是「24px 基准」的逻辑值，而 style.width 记的是原项目的
+        // outerWidth（同样是逻辑 px，传 800 就是 800 逻辑）。两者同量纲，所以
+        // 必须先减再乘 k。旧写法把 chrome 先乘 k 再减，等于把文字预算砍到
+        // 1/k 宽（800-147=653 而不是 (800-104)*1.417=986），同一句话会多折
+        // 两行、卡片被挤高——这就是「预览和运行不是同一个」的直接来源。
+        val chromeLogical = 50f + 10f + 16f * 2 + 12f
+        val textMax = ((style.width - chromeLogical) * k).coerceAtLeast(style.textSize * 2f)
+        val probeLayout = if (bodyText.isNotEmpty())
+            buildTextLayout(bodyText, bodyPaint, textMax.toInt(), lineMult, false) else null
+        val bodyW = probeLayout?.let { lay ->
+            (0 until lay.lineCount).maxOfOrNull { lay.getLineWidth(it) } ?: 0f
+        } ?: 0f
+        val nameW = if (nameText.isNotEmpty()) namePaint.measureText(nameText) else 0f
+        // 名字行要装下「名字 + 间隔 + 头衔」三样，所以这一行的宽度单独算，
+        // 再和正文最宽行、最小宽取大。**不从正文预算里扣头衔**：正文铺满
+        // contentW 是正常的，头衔只跟名字挤在同一行末尾。
+        val nameRowW = if (badgePaint != null && nameText.isNotEmpty()) {
+            nameW + badgeGap + badgeW
+        } else maxOf(nameW, badgeW)
+        val contentW = maxOf(bodyW, nameRowW, minBubbleW - inset * 2).coerceAtLeast(1f)
+        val bubbleW = contentW + inset * 2
+
+        val textBlockH = if (probeLayout != null && bodyText.isNotEmpty()) {
+            (probeLayout.lineCount - 1) * lineH + bodyCap
+        } else 0f
+        // 名字行高 = max(名字 cap, 头衔块高)。
+        // 【为什么取大而不相加】头衔是「挂在名字那一行右端」的小药丸，不是第二行；
+        // 两者高度差不多时取大即可。头衔块略高时（小屏大字号下会出现）以它为准，
+        // 否则正文会压住药丸的下半截。
+        val nameRowH = maxOf(nameCap, badgeH)
+        /* 【名字块高度只能算一次，两处共用】「名字行 + 与正文的间隔」这段高度，
+         * 气泡高度和正文首行基线**必须用同一个值**。早先气泡高度里写成
+         * `if (有名字或头衔) nameRowH + stackTight else 0f`，而基线写成无条件的
+         * `nameRowH + stackTight`——无名卡（只写正文、不写「名字:」）时，气泡
+         * 不预留这一行，基线却照样往下顶 28k，正文整个被推到气泡下缘之外，
+         * 再被画布裁掉半截。表现就是「气泡是空的，字掉在下面」。
+         * 现在把这段高度提成一个变量，两边都读它，不会再各算各的。 */
+        val nameBlockH = if (nameText.isNotEmpty() || badgePaint != null) nameRowH + stackTight else 0f
+        val bubbleH = inset + nameBlockH + textBlockH + inset
+
+        // ── 卡片尺寸（composer.js 的 measure/place）────────────────────────
+        val bubbleX = avatarSide + avatarGap
+        val bubbleY = shadowPadTop
+        val avatarH = avatarSide + 2f * k
+        val totalW = bubbleX + bubbleW + shadowPad
+        val totalH = shadowPadTop + maxOf(bubbleH, avatarH) + shadowPad
+        val avatarY = maxOf(0f, totalH - shadowPad - avatarSide - 2f * k)
+
+        val w = totalW.toInt().coerceAtLeast(1)
+        val h = totalH.toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) ?: return null
+        val canvas = Canvas(bmp)
+
+        // 气泡两色：插件传 pngBgGradient（原项目的 backgroundColor one/two）。
+        val (one, two) = style.bgGradient ?: (style.bgColor to style.bgColor)
+
+        // ── ① 墙：从气泡色推导的暗色 + 四点自由渐变（5%）─────────────────
+        //
+        // 【墙可以关】pngWall=off 时整片底都不画，画布保持全透明。此时阴影、
+        // 玻璃边、气泡、头像照旧——「透明」指的是气泡**外面**那块地方，
+        // 不是把气泡也做成半透明。这样才能把语录卡贴到任意背景上，
+        // 而不是永远带一块跟目标页面无关的深色板。
+        if (style.wall) {
+            drawBubbleWall(canvas, bmp, w, h, one)
+        }
+
+        // ── ② 气泡路径（含左下尾巴的贝塞尔角变形）────────────────────────
+        val path = bubblePath(bubbleW, bubbleH, radius, tailSize)
+        val m = android.graphics.Matrix().apply { setTranslate(bubbleX, bubbleY) }
+        path.transform(m)
+
+        // 投影：黑色 24%、模糊 6k、下移 2k
+        run {
+            val shadowPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.argb(61, 0, 0, 0)   // 0.24
+                maskFilter = android.graphics.BlurMaskFilter(
+                    (6f * k).coerceAtLeast(0.1f), android.graphics.BlurMaskFilter.Blur.NORMAL
+                )
+            }
+            canvas.save()
+            canvas.translate(0f, 2f * k)
+            canvas.drawPath(path, shadowPaint)
+            canvas.restore()
+        }
+
+        // 填充：默认照官方 createLinearGradient(0,0,bubbleW,bubbleH) 的**对角线**过渡
+        // （上左暗 → 下右亮，肉眼看是斜的）。如果插件显式传了 pngGradientAngle，
+        // 就按那个角度走——两者不是一回事，所以用「有没有传」来区分，不能用
+        // 角度值本身判断（90 既是默认值，也是一个合法的显式角度）。
+        run {
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            paint.shader = if (style.gradientAngleExplicit) {
+                // 【不能直接调 gradientShader】那个函数把渐变中心算在 (w/2, h/2)，
+                // 即画布左上角起算；而气泡是平移到 (bubbleX, bubbleY) 画的，
+                // 直接用会让渐变轴整体左移上移一段。这里加上偏移量重算一遍。
+                val rad = Math.toRadians(style.gradientAngle.toDouble())
+                val dx = Math.cos(rad).toFloat()
+                val dy = Math.sin(rad).toFloat()
+                val half = (Math.abs(dx) * bubbleW + Math.abs(dy) * bubbleH) / 2f
+                val cx = bubbleX + bubbleW / 2f
+                val cy = bubbleY + bubbleH / 2f
+                android.graphics.LinearGradient(
+                    cx - dx * half, cy - dy * half,
+                    cx + dx * half, cy + dy * half,
+                    one, two, android.graphics.Shader.TileMode.CLAMP
+                )
+            } else {
+                android.graphics.LinearGradient(
+                    bubbleX, bubbleY, bubbleX + bubbleW, bubbleY + bubbleH, one, two,
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawPath(path, paint)
+        }
+
+        // ── ③ sheen：暗气泡顶部一道 5% 白，到 0.6 高度归零（亮气泡不画） ──
+        if (!isLightColor(one)) {
+            canvas.save()
+            canvas.clipPath(path)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            paint.shader = android.graphics.LinearGradient(
+                bubbleX, bubbleY, bubbleX, bubbleY + bubbleH * 0.6f,
+                android.graphics.Color.argb(13, 255, 255, 255),   // 0.05
+                android.graphics.Color.argb(0, 255, 255, 255),
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(bubbleX, bubbleY, bubbleX + bubbleW, bubbleY + bubbleH, paint)
+            canvas.restore()
+        }
+
+        // ── ④ 名字 + 正文（在玻璃边之下画，边压在内容上）──────────────────
+        val textX = bubbleX + inset
+        canvas.save()
+        canvas.translate(textX, 0f)
+        if (nameText.isNotEmpty()) {
+            /* 【名字要跟着整行居中，不是贴上缘】原项目里名字和头衔同在一个 row，
+             * 那个 row 的 align 按「头衔是不是药丸」取 center/end，而这个 align 会
+             * 施加到 row 的**所有**子节点上——名字也算。药丸（cap+2·padY ≈ 18.7k）
+             * 比名字的 cap（≈14.3k）高，所以整行高由药丸决定，名字被下推
+             * (nameRowH − nameCap)/2。早先我把名字钉在 inset+nameCap，比原图高
+             * 约 2k，凑近看名字和头衔的基线不在一条水平线上。
+             * 没有头衔时 nameRowH == nameCap，这个偏移是 0，与原来一致。 */
+            val baseline = bubbleY + inset + (nameRowH - nameCap) / 2f + nameCap
+            val p = android.graphics.Paint(namePaint).apply {
+                color = nameSpan?.color ?: style.textColor
+            }
+            /* 【名字不要横向渐变】原项目在名字上叠了一层 gradientTint(color →
+             * colorLuminance(+0.25))，那是给「大标题」用的：字号够大时能看出
+             * 从左到右的明暗过渡。语录卡的名字只有 20k（正文的 0.83 倍），
+             * 这么短的一行里塞渐变，肉眼只会读成「右边发白发脏」，而且和右边
+             * 同色的头衔药丸一比，像是两套配色。现在名字平涂，颜色由插件给，
+             * 渐变交给整张卡片（墙 + 气泡），分工清楚。 */
+            canvas.drawText(nameText, 0f, baseline, p)
+        }
+        // 头衔：名字行最右端的小药丸。先画块再画字，字压在块上。
+        //
+        // 【为什么对齐到 contentW 右端而不是气泡内边】contentW 是「正文装得下的宽度」，
+        // 卡片就是按它撑出来的；对齐到气泡内边（contentW + inset）会让头衔比正文
+        // 右出一截，短正文时尤其明显——眼睛会看到一颗孤零零的方块挂在右边。
+        //
+        // 【画法逐项照原项目 drawTag】
+        //   块 = 强调色 itself，整块 globalAlpha 0.15（样式里的 tag.tint），平涂圆角 h/2
+        //   字 = 同一个强调色，常规字重，基线压在 padY + capHeight
+        // 没有强调色（member 一类没有角色）时不画块，只留 0.65 透明度的灰字。
+        // 早先这里是自绘的纵向渐变块 + 按亮度切黑/白字，跟原项目根本不是一个东西。
+        if (badgePaint != null) {
+            val accent = style.badgeColor
+            val bCap = capHeightOf(badgePaint)
+            if (accent != 0) {
+                // 胶囊底色：强调色原样，靠整体 alpha 压到 15%——
+                // 不是「把强调色调暗」，两者在深色卡片上差别很明显：
+                // 调暗会得到一块灰，压 alpha 得到的是一层带色的薄雾。
+                val bx = (contentW - badgeW).coerceAtLeast(0f)
+                val by = bubbleY + inset + nameCap / 2f - badgeH / 2f
+                val rr = badgeH / 2f
+                val rp = android.graphics.Path().apply {
+                    addRoundRect(bx, by, bx + badgeW, by + badgeH, rr, rr,
+                        android.graphics.Path.Direction.CW)
+                }
+                val bp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = accent
+                    alpha = Math.round(0.15f * 255f)   // tag.tint
+                }
+                canvas.drawPath(rp, bp)
+                val np = android.graphics.Paint(badgePaint).apply { color = accent }
+                canvas.drawText(badgeText, bx + badgePadX, by + badgePadY + bCap, np)
+            } else {
+                /* 无角色色：原项目走 drawLabel(text, micro, textColor, {alpha: microAlpha})，
+                 * 没有块、没有 padding，只有一行比正文更淡的字。 */
+                val bx = (contentW - badgeW).coerceAtLeast(0f)
+                val by = bubbleY + inset + nameCap / 2f - badgeH / 2f
+                val np = android.graphics.Paint(badgePaint).apply {
+                    color = style.textColor
+                    alpha = Math.round(0.65f * 255f)   // microAlpha
+                }
+                canvas.drawText(badgeText, bx, by + bCap, np)
+            }
+        }
+        if (probeLayout != null && bodyText.isNotEmpty()) {
+            val ss = android.text.SpannableString(bodyText)
+            for ((rng, sp) in bodyRanges) {
+                val a = rng.first.coerceIn(0, ss.length)
+                val b = (rng.last + 1).coerceIn(0, ss.length)
+                if (b <= a) continue
+                val col = sp.color ?: sp.grad?.first
+                if (col != null) {
+                    ss.setSpan(
+                        android.text.style.ForegroundColorSpan(col), a, b,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                if (sp.bold || sp.italic) {
+                    ss.setSpan(
+                        android.text.style.StyleSpan(
+                            when {
+                                sp.bold && sp.italic -> Typeface.BOLD_ITALIC
+                                sp.bold -> Typeface.BOLD
+                                else -> Typeface.ITALIC
+                            }
+                        ), a, b, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+            }
+            /* 【宽度必须向上取整，不能截断】contentW 是浮点最大值（= 最宽那行的宽度）。
+             * 下面按这个宽度重新排版时，若把 .toInt() 截断，可用宽就比最宽行少不到 1px，
+             * 末一个字被挤到下一行 —— 卡片高度是按 probe 的行数算的，于是最后一行
+             * 落在气泡外，被画布裁掉半截。这正是「有概率错位」：只在行宽刚好贴着
+             * contentW 的整数边界时出现，换一段文字就不复现。向上取整即可保证
+             * 「重新排版的行数 ≤ probe 的行数」。 */
+            val lay = buildTextLayout(ss, bodyPaint, (contentW + 0.999f).toInt().coerceAtLeast(1), lineMult, false)
+            // 首行基线落在「名字块高 + 正文 cap 高」。nameBlockH 与气泡高度用的是
+            // 同一个变量（见上面的定义）：无名卡时它是 0，正文就贴着气泡上内边，
+            // 不会再有「字跑到气泡外」的错位。
+            val wantBaseline = bubbleY + inset + nameBlockH + bodyCap
+            val dy = wantBaseline - lay.getLineBaseline(0)
+            canvas.translate(0f, dy)
+            lay.draw(canvas)
+        }
+        canvas.restore()
+
+        // ── ⑤ 玻璃边：等细边 + 左上高光唇 + 右下反光，全裁在路径内 ────────
+        drawBubbleGlass(canvas, path, bubbleW, bubbleH, bubbleX, bubbleY, radius, glass, isLightColor(one))
+
+        // ── ⑥ 头像：最后画，压住尾巴尖（这就是「连在一起」的来源）────────
+        val hasAvatar = style.avatarFile != null || style.avatarText.isNotEmpty()
+        if (hasAvatar) {
+            drawBubbleAvatar(canvas, style, avatarSide, avatarY)
+        }
+        return bmp
+    }
+
+    /** 大写字母高（cap height）：原项目用 'H' 的 actualBoundingBoxAscent。 */
+    private fun capHeightOf(paint: TextPaint): Float {
+        val r = android.graphics.Rect()
+        paint.getTextBounds("H", 0, 1, r)
+        return r.height().toFloat().coerceAtLeast(1f)
+    }
+
+    /** color.js lightOrDark：HSP 亮度 > 127.5 视为亮色。 */
+    private fun isLightColor(c: Int): Boolean {
+        val r = android.graphics.Color.red(c)
+        val g = android.graphics.Color.green(c)
+        val b = android.graphics.Color.blue(c)
+        return Math.sqrt(0.299 * r * r + 0.587 * g * g + 0.114 * b * b) > 127.5
+    }
+
+    /** color.js colorLuminance：c + c*lum，逐通道夹到 0..255。 */
+    private fun adjustLuminance(c: Int, lum: Float): Int {
+        fun ch(v: Int): Int = (v + v * lum).toInt().coerceIn(0, 255)
+        return android.graphics.Color.rgb(
+            ch(android.graphics.Color.red(c)),
+            ch(android.graphics.Color.green(c)),
+            ch(android.graphics.Color.blue(c)),
+        )
+    }
+
+    /**
+     * canvas-utils.js 的 bubblePath：尾巴是「左下角的角变形」，不是三角形。
+     *
+     * 底边从气泡左边平伸出去 tailSize，再用一条三次贝塞尔收回左边——
+     * 控制点 (-t*0.4, h) 让底部继续保持平直，控制点 (0, h-bl*0.3) 让上半段
+     * 贴着左边竖起来。所以看到的是一条「下缘平、上缘圆」的舌头，
+     * 而不是一个等腰三角。
+     */
+    private fun bubblePath(w: Float, h: Float, r: Float, tailSize: Float): android.graphics.Path {
+        val rr = minOf(r, w / 2f, h / 2f)
+        val p = android.graphics.Path()
+        p.moveTo(rr, 0f)
+        p.lineTo(w - rr, 0f)
+        p.arcTo(w - rr * 2, 0f, w, rr * 2, -90f, 90f, false)
+        p.lineTo(w, h - rr)
+        p.arcTo(w - rr * 2, h - rr * 2, w, h, 0f, 90f, false)
+        if (tailSize > 0f) {
+            p.lineTo(-tailSize, h)                       // 底边平伸出去
+            p.cubicTo(-tailSize * 0.4f, h, 0f, h - rr * 0.3f, 0f, h - rr)
+        } else {
+            p.lineTo(0f, h - rr)
+        }
+        p.lineTo(0f, rr)
+        p.arcTo(0f, 0f, rr * 2, rr * 2, 180f, 90f, false)
+        p.close()
+        return p
+    }
+
+    /**
+     * 墙：generate.js 的 wallpaperPalette(dark) + freeformGradient + grain。
+     *
+     * 【为什么从气泡色推导】原项目的墙不是随便一个深色，而是「气泡色的同相更深一档」，
+     * 这样气泡才能浮在墙上面而不融进去。这里保留同一条推导链：
+     *   base = hsl(h, clamp(s,0.2,0.4), clamp(l*0.45, 0.035, 0.07))
+     * 【省掉了什么】原项目还有一层 doodle 花纹（用 1440px 的 pattern_02.png 平铺、
+     * 按渐变着色）。那张图 483KB，宿主包里没有；这里只画「渐变 + 颗粒」——
+     * 也就是没有花纹的纯 gradint 墙。结构（base/glow/颗粒）一致，视觉上更静。
+     */
+    private fun drawBubbleWall(canvas: Canvas, bmp: Bitmap, w: Int, h: Int, bubble: Int) {
+        val (hue, sat, lum) = rgbToHsl(bubble)
+        val neutral = sat < 0.1f
+        val base = if (neutral) android.graphics.Color.rgb(0x0b, 0x0b, 0x10) else
+            hslToColor(hue, sat.coerceIn(0.2f, 0.4f), (lum * 0.45f).coerceIn(0.035f, 0.07f))
+        canvas.drawColor(base)
+        val colors = if (neutral) {
+            intArrayOf(
+                android.graphics.Color.rgb(0xfe, 0xc4, 0x96),
+                android.graphics.Color.rgb(0xdd, 0x6c, 0xb9),
+                android.graphics.Color.rgb(0x96, 0x2f, 0xbf),
+                android.graphics.Color.rgb(0x4f, 0x5b, 0xd5),
+            )
+        } else {
+            intArrayOf(
+                hslToColor(hue + 40f, 0.65f, 0.70f),
+                hslToColor(hue + 10f, 0.60f, 0.62f),
+                hslToColor(hue - 25f, 0.60f, 0.56f),
+                hslToColor(hue - 55f, 0.60f, 0.62f),
+            )
+        }
+        // freeformGradient：四点权重 (0.9 - d)^4，在 96 × gh 的小网格上算完再放大
+        freeformGradient(w, h, colors, 0.05f)?.let { g ->
+            /* 【半像素 overscan，不能直接铺满】原项目把 96 宽的小图放大时，
+             * 源矩形取 (0.5, 0.5)–(gw-1, gh-1) 而不是整张——否则最外那一行像素
+             * 会被横向拉成一条比周围亮的带子，贴在气泡四边就是一圈假边。
+             * 这里用 setRectToRect 复刻同一个源矩形。 */
+            val mtx = android.graphics.Matrix()
+            mtx.setRectToRect(
+                android.graphics.RectF(0.5f, 0.5f, g.width - 1f, g.height - 1f),
+                android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()),
+                android.graphics.Matrix.ScaleToFit.FILL
+            )
+            canvas.drawBitmap(g, mtx, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+            g.recycle()
+        }
+        /* 【颗粒必须在这里撒，不能等气泡画完】原项目的顺序是
+         * base → glow → grain → （气泡）。颗粒是墙自己的材质，只该落在那片暗色上；
+         * 如果改成整张卡画完再撒，气泡、头像、文字会一起被噪点污染，字边缘起毛。
+         * 这里墙铺满整张画布，所以直接对位图撒——墙之外没有 alpha=0 的区域。 */
+        addGrain(bmp, 3f)
+    }
+
+    /**
+     * 细颗粒：原项目 generate.js 的 addGrain。
+     *
+     * 【为什么墙一定要有颗粒】墙是一大片极暗的四点渐变，8-bit 色深下相邻色阶之间
+     * 只有 1–2 个量化步，放大到几百像素宽就成了一圈圈同心色带（banding）。
+     * 撒一点 ±1.5 的随机噪声正好落在量化误差里，把台阶打碎成噪点——这就是
+     * 「胶片颗粒」在原项目里的唯一用途，不是装饰。
+     *
+     * 用固定种子的 LCG（与原项目同一套常数），所以同一张卡每次渲染噪声一致，
+     * 可复现、可缓存，不会因为「这次刚好撒得难看」而不稳定。
+     *
+     * 全透明像素直接跳过：墙之外的地方 alpha=0，加噪声也看不见，
+     * 省一半遍历时间，也不会在导出后意外出现噪点。
+     */
+    private fun addGrain(bmp: Bitmap, amount: Float) {
+        if (amount <= 0f) return
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        var seed = 1234567L
+        for (i in px.indices) {
+            seed = (seed * 1103515245L + 12345L) and 0x7fffffffL
+            val c = px[i]
+            val a = (c ushr 24) and 0xFF
+            if (a == 0) continue
+            val n = (seed.toFloat() / 0x7fffffffL - 0.5f) * amount
+            val r = (((c shr 16) and 0xFF) + n).toInt().coerceIn(0, 255)
+            val g = (((c shr 8) and 0xFF) + n).toInt().coerceIn(0, 255)
+            val b = ((c and 0xFF) + n).toInt().coerceIn(0, 255)
+            px[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        bmp.setPixels(px, 0, w, 0, 0, w, h)
+    }
+
+    /**
+     * Telegram 的自由渐变：每个像素是四个色点的加权混合，权重 (0.9 − 距离)⁴。
+     * 在 96 宽的小网格上算（原项目同样做法），再 FILTER_BITMAP 放大——
+     * 这样「平滑」是构造出来的，不靠模糊，边缘也不会有一圈亮带。
+     */
+    private fun freeformGradient(w: Int, h: Int, colors: IntArray, alpha: Float): Bitmap? {
+        if (w <= 0 || h <= 0) return null
+        val gw = 96
+        val gh = (gw.toFloat() * h / w).toInt().coerceIn(8, 256)
+        val pts = floatArrayOf(0.8f, 0.1f, 0.35f, 0.25f, 0.2f, 0.9f, 0.65f, 0.75f)
+        val rgb = Array(4) { i ->
+            floatArrayOf(
+                android.graphics.Color.red(colors[i]).toFloat(),
+                android.graphics.Color.green(colors[i]).toFloat(),
+                android.graphics.Color.blue(colors[i]).toFloat(),
+            )
+        }
+        val small = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888) ?: return null
+        val px = IntArray(gw * gh)
+        val invW = 1f / (gw - 1).coerceAtLeast(1)
+        val invH = 1f / (gh - 1).coerceAtLeast(1)
+        for (y in 0 until gh) {
+            for (x in 0 until gw) {
+                val nx = x * invW
+                val ny = y * invH
+                var r = 0f; var g = 0f; var b = 0f; var sum = 0f
+                for (i in 0 until 4) {
+                    val dx = nx - pts[i * 2]
+                    val dy = ny - pts[i * 2 + 1]
+                    val d = (0.9f - Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()).coerceAtLeast(0f)
+                    val wgt = d * d * d * d
+                    r += rgb[i][0] * wgt
+                    g += rgb[i][1] * wgt
+                    b += rgb[i][2] * wgt
+                    sum += wgt
+                }
+                val s = if (sum <= 0f) 1f else sum
+                px[y * gw + x] = android.graphics.Color.argb(
+                    (alpha * 255f).toInt().coerceIn(0, 255),
+                    (r / s).toInt().coerceIn(0, 255),
+                    (g / s).toInt().coerceIn(0, 255),
+                    (b / s).toInt().coerceIn(0, 255),
+                )
+            }
+        }
+        small.setPixels(px, 0, gw, 0, 0, gw, gh)
+        return small
+    }
+
+    /**
+     * canvas-utils.js 的 paintGlass：不是「描边」，而是「玻璃的边缘怎么吃光」。
+     *
+     * 三层：
+     *   ① 均匀细边 rgba(255,255,255,0.06)——让气泡在同色墙上有边界；
+     *   ② 左上高光唇：0.45 → 0，衰减轴 t = x/(3w) + y/reach，reach = min(h/2, r*1.2)
+     *      ——所以它只在左上角最亮，沿两条边在「一个圆角半径」内就熄掉；
+     *   ③ 右下反光：0.08 → 0，同一套轴取反——光从右下出去时的一道弱边。
+     *
+     * stroke 是骑在路径中线上的，靠 clip 只留内侧一半，所以有效宽度是设定值的一半。
+     */
+    private fun drawBubbleGlass(
+        canvas: Canvas, path: android.graphics.Path,
+        w: Float, h: Float, ox: Float, oy: Float, radius: Float, lw: Float, light: Boolean,
+    ) {
+        if (lw <= 0f) return
+        canvas.save()
+        canvas.clipPath(path)
+        val reach = minOf(h / 2f, radius * 1.2f).coerceAtLeast(1f)
+        val p = 1f / (3f * w)
+        val q = 1f / reach
+        val kk = p * p + q * q
+
+        fun lipPaint(sx: Float, sy: Float, a: Float, width: Float): android.graphics.Paint {
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = width
+            }
+            // 渐变轴：单位方向 × 半投影长度，长度取 1/|(p,q)|
+            val len = 1f / Math.sqrt(kk.toDouble()).toFloat()
+            val shader = android.graphics.LinearGradient(
+                ox, oy, ox + sx * len, oy + sy * len,
+                android.graphics.Color.argb((a * 255f).toInt().coerceIn(0, 255), 255, 255, 255),
+                android.graphics.Color.argb(0, 255, 255, 255),
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            paint.shader = shader
+            return paint
+        }
+
+        // ① 均匀细边
+        canvas.drawPath(path, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = lw
+            color = android.graphics.Color.argb(15, 255, 255, 255)  // 0.06
+        })
+        if (!light) {
+            // ② 左上高光唇
+            canvas.drawPath(path, lipPaint(1f, 1f, 0.45f, lw * 1.5f))
+            // ③ 右下反光
+            run {
+                val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                    strokeWidth = lw
+                }
+                val len = 1f / Math.sqrt(kk.toDouble()).toFloat()
+                paint.shader = android.graphics.LinearGradient(
+                    ox + w, oy + h, ox + w - len, oy + h - len,
+                    android.graphics.Color.argb(20, 255, 255, 255),   // 0.08
+                    android.graphics.Color.argb(0, 255, 255, 255),
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+                canvas.drawPath(path, paint)
+            }
+        }
+        canvas.restore()
+    }
+
+    /** 头像：贴左缘、底对齐气泡底，后画覆盖尾巴尖。 */
+    private fun drawBubbleAvatar(canvas: Canvas, style: PngStyle, side: Float, top: Float) {
+        val cx = side / 2f
+        val cy = top + side / 2f
+        val r = side / 2f
+        val bmpIn = style.avatarFile?.let { decodeScaledBitmap(it, 256) }
+        if (bmpIn != null) {
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            paint.shader = android.graphics.BitmapShader(
+                bmpIn, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP
+            )
+            val srcSide = minOf(bmpIn.width, bmpIn.height).toFloat().coerceAtLeast(1f)
+            val sc = side / srcSide
+            /* 【本地矩阵必须带上圆心】BitmapShader 的本地矩阵是「位图坐标 → 画布坐标」，
+             * 位图原点在画布 (0,0)。早先只 postTranslate 了「居中裁切」的偏移，
+             * 漏了圆心 (cx-r, cy-r)，于是整张图被贴到画布左上角：圆里只截到图片的
+             * 左上那一角，看起来就像「头像只换了上半边」，下半边还是底下的首字圆。
+             * 正确做法是：把裁切后的方块左上角对齐到圆的左上角。 */
+            val offX = (bmpIn.width - srcSide) / 2f
+            val offY = (bmpIn.height - srcSide) / 2f
+            paint.shader.setLocalMatrix(android.graphics.Matrix().apply {
+                setScale(sc, sc)
+                postTranslate(cx - r - offX * sc, cy - r - offY * sc)
+            })
+            canvas.drawCircle(cx, cy, r, paint)
+            return
+        }
+        val ch = style.avatarText
+        if (ch.isEmpty()) return
+        val first = String(Character.toChars(ch.codePointAt(0)))
+        val fill = if (style.avatarColor != 0) style.avatarColor else {
+            // 没指定就按「正文色的 18% 压在底色上」算：深底得淡白圆、亮底得淡黑圆
+            fun mix(sh: Int): Int {
+                val a = (style.bgColor shr sh) and 0xFF
+                val b = (style.textColor shr sh) and 0xFF
+                return (a + (b - a) * 0.18f).toInt().coerceIn(0, 255)
+            }
+            android.graphics.Color.argb(255, mix(16), mix(8), mix(0))
+        }
+        /* 【为什么要第二个色】原项目 avatar.js 的头像是一个上浅下深的纵向双色圆，
+         * 七组配对写死在 accent-colors.js 里，且**与名字色表不是同一套**
+         * （名字 #ff8e86 对头像 #ff885e→#ff516a）。宿主只拿到一个主色就只能
+         * 自己压暗一档猜副色——猜出来的圆偏灰，跟原图放一起一眼能看出不是同一个。
+         * 插件把配对一起传来（pngAvatarColor2），宿主就不用再猜。
+         */
+        val fill2 = if (style.avatarColor2 != 0) style.avatarColor2 else adjustLuminance(fill, -0.18f)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.shader = android.graphics.LinearGradient(
+            cx, cy - r, cx, cy + r,
+            fill, fill2,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, r, paint)
+        // 首字：0.48em（avatar.js avatarImageLetters），600 字重，居中
+        val gp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            textSize = side * 0.48f
+            textAlign = android.graphics.Paint.Align.CENTER
+            /* 【600，不是 700 叠假粗】原项目是 `600 ${size}px NotoSans`，字重正好落在
+             * 常规与粗体之间。DEFAULT_BOLD 是 700 的字面，再叠 isFakeBoldText 等于
+             * 在 700 的笔画上横向加描边——首字只有一个字符、字号又大（0.48×头像直径），
+             * 叠出来是「涨胖的圆点」，跟原图一对比就露。这里只保留 700，不再叠假粗。 */
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val fm = gp.fontMetrics
+        canvas.drawText(first, cx, cy - (fm.ascent + fm.descent) / 2f, gp)
+    }
+
+    /** color.js hexToHsl。 */
+    private fun rgbToHsl(c: Int): Triple<Float, Float, Float> {
+        val r = android.graphics.Color.red(c) / 255f
+        val g = android.graphics.Color.green(c) / 255f
+        val b = android.graphics.Color.blue(c) / 255f
+        val mx = maxOf(r, g, b)
+        val mn = minOf(r, g, b)
+        val l = (mx + mn) / 2f
+        if (mx == mn) return Triple(0f, 0f, l)
+        val d = mx - mn
+        val sat = if (l > 0.5f) d / (2f - mx - mn) else d / (mx + mn)
+        val hue = when (mx) {
+            r -> ((g - b) / d + (if (g < b) 6f else 0f)) / 6f
+            g -> ((b - r) / d + 2f) / 6f
+            else -> ((r - g) / d + 4f) / 6f
+        }
+        return Triple(hue * 360f, sat, l)
+    }
+
+    /** color.js hslToHex。 */
+    private fun hslToColor(h: Float, s: Float, l: Float): Int {
+        val hue = (((h % 360f) + 360f) % 360f) / 360f
+        fun hue2rgb(p: Float, q: Float, t0: Float): Float {
+            var t = t0
+            if (t < 0f) t += 1f
+            if (t > 1f) t -= 1f
+            return when {
+                t < 1f / 6f -> p + (q - p) * 6f * t
+                t < 1f / 2f -> q
+                t < 2f / 3f -> p + (q - p) * (2f / 3f - t) * 6f
+                else -> p
+            }
+        }
+        val r: Float; val g: Float; val b: Float
+        if (s == 0f) {
+            r = l; g = l; b = l
+        } else {
+            val q = if (l < 0.5f) l * (1f + s) else l + s - l * s
+            val p = 2f * l - q
+            r = hue2rgb(p, q, hue + 1f / 3f)
+            g = hue2rgb(p, q, hue)
+            b = hue2rgb(p, q, hue - 1f / 3f)
+        }
+        return android.graphics.Color.rgb(
+            (r * 255f).toInt().coerceIn(0, 255),
+            (g * 255f).toInt().coerceIn(0, 255),
+            (b * 255f).toInt().coerceIn(0, 255),
+        )
+    }
+
+    private fun renderSpansToPng(style: PngStyle): Bitmap? {
+        val segs = style.spans.filter { it.text.isNotEmpty() }
+        if (segs.isEmpty()) return null
+        // 气泡卡是完全独立的一套几何（墙/气泡/尾巴/头像列），不复用「流式文字 + 让一列」
+        // 的近似做法：那条路的 padding 是外圈留白，气泡的 inset 是气泡内壁留白，
+        // 两者语义不同，混在一起改哪边都会让另一边错位。
+        if (style.bubble) return renderBubbleCard(style)
+        val sb = StringBuilder()
+        val ranges = ArrayList<Pair<IntRange, PngSpan>>()
+        for (s in segs) {
+            val st = sb.length
+            sb.append(s.text)
+            ranges.add((st until sb.length) to s)
+        }
+        val plain = sb.toString()
+        if (plain.isEmpty()) return null
+        val base = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+            color = style.textColor
+            textSize = style.textSize
+            typeface = Typeface.DEFAULT
+        }
+        // ① 先用无 Span 的纯文本量宽（Span 只改颜色，不影响行宽/行高）
+        // 【画框先解析：它决定留白】用 contentInset 而非标记值，
+        // 与设置里的 pngPadding 取大（细节见 renderTextToPng 的同名注释）。
+        val frame = style.frameFile?.let { parseNineSlice(it) }
+        val pad = if (frame != null) maxOf(style.padding, frame.contentInset) else style.padding
+        // 【头像列必须在量宽之前定下来】
+        //
+        // 早先的顺序是「先按纯文字量宽定画布 → 再把文字右移让出头像列」。结果是
+        // 可用文字宽度 = fittedWidth - pad - (pad + avatarSide + avatarGap)，
+        // 比按文字算出来的宽度整整少一列头像——正文只要超过这个宽度就换行，
+        // 用户看到的就是「一句话被折成两行、整张卡看着挤变形」。
+        //
+        // 现在把头像尺寸提到最前面，让「测宽 → 定画布宽 → 定文字宽」三步用同一个
+        // 占位值，账只有一套。（图片头像与文字头像同尺寸，见下方 avatarChar 注释。）
+        var avatarBmp: Bitmap? = null
+        var avatarChar = ""
+        if (style.avatarFile != null) {
+            avatarBmp = decodeScaledBitmap(style.avatarFile, 256)
+        }
+        if (avatarBmp == null && style.avatarText.isNotEmpty()) {
+            avatarChar = String(Character.toChars(style.avatarText.codePointAt(0)))
+        }
+        val hasAvatar = avatarBmp != null || avatarChar.isNotEmpty()
+        // 头像边长取正文行高的 2.6 倍（约两行字），gap 取 0.7 倍——与 drawLayout 里
+        // 的取值保持一致，改了那边这里也要跟着改，否则宽度又对不上。
+        var avatarSide = if (hasAvatar) style.textSize * 2.6f else 0f
+        val avatarGap = if (hasAvatar) style.textSize * 0.7f else 0f
+        val extra = if (hasAvatar) (avatarSide + avatarGap).toInt() else 0
+        val maxW = (style.width - pad * 2 - extra).coerceAtLeast(1)
+        val probe = buildTextLayout(plain, base, maxW, style.lineSpacing, style.alignCenter)
+        val measured = (0 until probe.lineCount).maxOfOrNull { probe.getLineWidth(it) }?.toInt() ?: 0
+        val fitFloor = maxOf(style.minWidth, (style.width * FIT_MIN_RATIO).toInt())
+        // 画框有物理最小宽度（左右两条边之和），收得比它还窄就会两道框互相压
+        val fittedWidth0 = if (!style.autoFit) style.width else {
+            // + extra：头像列也是内容宽的一部分，不算进去就会把正文挤窄
+            (measured + pad * 2 + extra + FIT_SLACK).coerceIn(
+                minOf(maxOf(fitFloor, frame?.minWidth ?: 0), style.width),
+                style.width
+            )
+        }
+        // 【细条治理】与 renderTextToPng 同一修正：宽度不能只顾「最长一行」，
+        // 还要保证成品不会变成 400×6000 的竖条。详见那边的注释。
+        val fittedWidth = if (fittedWidth0 >= style.width) fittedWidth0 else {
+            val probeH = buildTextLayout(
+                plain, base, (fittedWidth0 - pad * 2 - extra).coerceAtLeast(1),
+                style.lineSpacing, style.alignCenter
+            ).height
+            val needW = ((probeH + pad * 2) / MAX_ASPECT_RATIO).toInt()
+            if (needW > fittedWidth0) {
+                (needW + pad * 2 + extra + FIT_SLACK).coerceIn(fittedWidth0, style.width)
+            } else fittedWidth0
+        }
+        val textWidth = (fittedWidth - pad * 2 - extra).coerceAtLeast(1)
+        // ② 缩字号兜高度上限（同全局路径语义）
+        // 有画框时高度下限是画框自身的不可拉伸高，否则上下花纹会被压扁
+        //
+        // 【与 renderTextToPng 同一道比例闸】细节见那边的注释：只卡 maxHeight
+        // 这个绝对值，宽度收窄后就会放出一根又细又长的条。
+        val heightCap = maxOf(
+            minOf(style.maxHeight, (fittedWidth * MAX_ASPECT_RATIO).toInt()),
+            frame?.minHeight ?: 0,
+            1
+        )
+        var guard = 0
+        var probeFit = if (textWidth == maxW) probe
+        else buildTextLayout(plain, base, textWidth, style.lineSpacing, style.alignCenter)
+        while (probeFit.height + pad * 2 > heightCap &&
+            base.textSize > style.minReadableSize && guard < 8
+        ) {
+            val inner = (heightCap - pad * 2).toFloat()
+            val next = (base.textSize * inner / probeFit.height * 0.98f).coerceAtLeast(style.minReadableSize)
+            if (next >= base.textSize) break
+            base.textSize = next
+            probeFit = buildTextLayout(plain, base, textWidth, style.lineSpacing, style.alignCenter)
+            guard++
+        }
+        // ③ 现在布局尺寸已定，按最终坐标造 span，重排一次（Span 不改度量，行数/高度稳定）
+        val ss = android.text.SpannableString(plain)
+        applySpanStyles(ss, ranges, probeFit, textWidth.toFloat(), style)
         val layout = buildTextLayout(ss, base, textWidth, style.lineSpacing, style.alignCenter)
-        val height = (layout.height + style.padding * 2).coerceIn(style.minHeight, heightCap)
+        val height = (layout.height + pad * 2).coerceIn(style.minHeight, heightCap)
         val bmp = Bitmap.createBitmap(fittedWidth, height, Bitmap.Config.ARGB_8888) ?: return null
         val canvas = Canvas(bmp)
         val g = style.bgGradient
@@ -2100,6 +3774,26 @@ class PluginPanelWindow(
         } else {
             canvas.drawColor(style.bgColor)
         }
+        // 【头像（quote 语录卡）】圆形小头像，画在文字区左上、与首行文字并排。
+        //
+        // 原版 LyoSU/quote-api 的布局：头像 50px 在气泡左列，名字在右上。
+        // 这里没有气泡列布局（StaticLayout 是整段流式排版），所以采用「文字整体
+        // 右移 + 头像占左列」的近似：有头像时把文字画布向右让出 (side + gap)，
+        // 头像画在让出的左列、垂直方向与名字行对齐（顶部对齐，取自 styles.js 的
+        // avatarAlign: 'top'——classic 预设的做法）。
+        //
+        // 【为什么画在 translate 之前】背景在 (0,0) 坐标系画，文字在 (pad,pad) 之后的
+        // 平移坐标系画；头像属于「内容元素」，应与文字同坐标系，但又要在文字之前
+        // （名字行不与头像重叠的部分在头像右侧，重叠部分本来就是空格让出的）。
+        // 头像的尺寸与「有没有头像」在量宽之前就定了（见上方 extra 的注释），
+        // 这里只算文字区起点。因为 fittedWidth 已经把 extra 计入，文字区宽度
+        // 恰好等于前面排版用的 textWidth——不需要再重排一次。
+        // 卡片高度已经定了，收一下头像：不许画到卡外（极端留白 + 单行短句时才会触发）。
+        if (hasAvatar) {
+            avatarSide = avatarSide.coerceAtMost((height - pad * 2).toFloat().coerceAtLeast(1f))
+        }
+        val textPad = (pad + avatarSide + avatarGap).toInt()
+        val layout2 = layout
         style.bgImageFile?.let { f ->
             decodeScaledBitmap(f, fittedWidth)?.let { img ->
                 val scale = minOf(fittedWidth.toFloat() / img.width, height.toFloat() / img.height)
@@ -2111,8 +3805,70 @@ class PluginPanelWindow(
                     android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
             }
         }
-        canvas.translate(style.padding.toFloat(), style.padding.toFloat())
-        layout.draw(canvas)
+        // 画框：与单段路径同样铺满整张卡片（顺序：底色 → 背景图 → 画框 → 头像 → 文字）
+        if (frame != null) {
+            renderFrame(frame, fittedWidth, height)?.let { f ->
+                canvas.drawBitmap(f, 0f, 0f, null)
+                f.recycle()
+            }
+        }
+        // 头像：圆形裁剪。用 BitmapShader 而不是 clipPath——后者在硬件加速画布上
+        // 某些 API 级别有锯齿边。抗锯齿画笔 + shader 圆形是标准做法。
+        if (avatarBmp != null) {
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            paint.shader = android.graphics.BitmapShader(
+                avatarBmp,
+                android.graphics.Shader.TileMode.CLAMP,
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+            // 源图长宽比不一定 1:1，shader 默认从 (0,0) 取样会拉伸——
+            // 用 matrix 把源图裁成中心正方形再映射到目标圆。
+            val srcSide = minOf(avatarBmp.width, avatarBmp.height).toFloat()
+            val matrix = android.graphics.Matrix().apply {
+                val scale = avatarSide / srcSide
+                setScale(scale, scale)
+                // 中心裁剪：把源图中心平移到目标圆心（0,0）
+                postTranslate(-(avatarBmp.width - srcSide) / 2f * scale, -(avatarBmp.height - srcSide) / 2f * scale)
+            }
+            paint.shader.setLocalMatrix(matrix)
+            canvas.drawCircle(pad + avatarSide / 2f, pad + avatarSide / 2f, avatarSide / 2f, paint)
+        } else if (avatarChar.isNotEmpty()) {
+            // 文字头像：同位置、同半径的实心圆 + 居中首字。
+            //
+            // 底色：插件没指定就用正文色的 18% 浓度压在背景上——深底得淡白圆、
+            // 亮底得淡黑圆，一个算法两种主题都对（与行内代码底色同一套思路）。
+            val cx = pad + avatarSide / 2f
+            val cy = pad + avatarSide / 2f
+            val r = avatarSide / 2f
+            val fill = if (style.avatarColor != 0) style.avatarColor else {
+                val fg = style.textColor
+                val bg = style.bgColor
+                fun mixCh(sh: Int): Int {
+                    val a = (bg shr sh) and 0xFF
+                    val b = (fg shr sh) and 0xFF
+                    return (a + (b - a) * 0.18f).toInt().coerceIn(0, 255)
+                }
+                android.graphics.Color.argb(255, mixCh(16), mixCh(8), mixCh(0))
+            }
+            canvas.drawCircle(cx, cy, r, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = fill
+            })
+            // 首字：用文字色画，字号取头像直径的 0.62（中文单字在这个比例下
+            // 四周还有余量；再大就贴边，再小就显得圆里空）。基线居中用
+            // FontMetrics 校正，而不是「圆心 + 0.35×字号」这种经验值——
+            // 不同字体 ascent/descent 差别很大，经验值在中文字体上会偏下。
+            val gp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.textColor
+                textSize = avatarSide * 0.62f
+                textAlign = android.graphics.Paint.Align.CENTER
+                isFakeBoldText = true
+            }
+            val fm = gp.fontMetrics
+            val baseline = cy - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(avatarChar, cx, baseline, gp)
+        }
+        canvas.translate(textPad.toFloat(), pad.toFloat())
+        layout2.draw(canvas)
         return bmp
     }
 
@@ -2188,14 +3944,17 @@ class PluginPanelWindow(
         pad: Int,
         style: PngStyle,
         img: Bitmap? = null,
+        frame: NineSlice? = null,
     ): Bitmap? {
         if (width <= 0 || height <= 0) return null
         return runCatching {
             val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
-            // ①底色：有渐变就画渐变，否则纯色。
-            // 渐变方向竖向（上→下）：文字图多是长条纵向阅读，竖向过渡看着稳；
-            // 横向渐变在窄卡片上几乎看不出变化。
+            // 【有画框时底色从哪来】两套素材的四角花纹之间是实心底色（每张图自己
+            // 带的那片米白/浅蓝/黑），它本身就是卡片的底色。这时再先刷一层
+            // bgColor 没有意义（会被画框整块盖住），但如果画框是透明中心版，
+            // 底色就该透出来。所以顺序不变：底色 → 背景图 → 画框 → 文字，
+            // 画框压在底色之上、文字之上的只有花纹本身。
             val g = style.bgGradient
             if (g != null) {
                 canvas.drawRect(
@@ -2223,7 +3982,14 @@ class PluginPanelWindow(
                     android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                 )
             }
-            // ③文字
+            // ③画框：九宫格铺满整张卡片，四角花纹原样、只拉中间那条带。
+            if (frame != null) {
+                renderFrame(frame, width, height)?.let { f ->
+                    canvas.drawBitmap(f, 0f, 0f, null)
+                    f.recycle()
+                }
+            }
+            // ④文字
             canvas.translate(pad.toFloat(), pad.toFloat())
             layout.draw(canvas)
             bmp
@@ -2290,6 +4056,226 @@ class PluginPanelWindow(
         }
         android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
     }.getOrNull()
+
+    /**
+     * 一张按 Android 点九规范解析好的画框。
+     *
+     * 【为什么自己解析而不是等 aapt 编译】点九的「点九」两字全在那个 1px 边框上：
+     * 左边一列黑像素说明「纵向哪一段可以拉伸」，上边一行黑像素说明「横向哪一段
+     * 可以拉伸」，右下两边的黑像素说明内容内缩多少。这四串像素是**公开明文**，
+     * 读一遍就够，不构成难度。而 aapt 编译只发生在 `res/drawable/` 里——插件
+     * 的图在 `files/plugins/<id>/`，根本走不到那一步。自己读，插件就能自带画框。
+     *
+     * 坐标全部用**去掉标记边之后的图坐标**（[art] 就是那张图），
+     * 免得每个绘制点都要记得减 1。
+     */
+    private class NineSlice(
+        /** 去掉 1px 标记边的图本体。 */
+        val art: Bitmap,
+        /** 横向可拉伸段（左段右边界，不含）。 */
+        val x0: Int,
+        val x1: Int,
+        /** 纵向可拉伸段（上段下边界，不含）。 */
+        val y0: Int,
+        val y1: Int,
+        /**
+         * 内容内缩（右下两侧标记给出，仅作记录）。
+         *
+         * 【为什么留着但不用】宿主的排版全程是「一个 pad 上下左右通用」
+         * （见 buildTextLayout 的 width 与 canvas.translate），要改成四边各异就得
+         * 把排版、宽度自适应、行宽测量全部改成非对称，那是一次大改，收益只是几像素。
+         * 当前统一用一个 pad，取四边的硬约束 contentInset；这四个原值留在这里是因为
+         * 它们是解析出的完整信息，日后若真要非对称排版可直接拿来用。
+         */
+        val padLeft: Int,
+        val padTop: Int,
+        val padRight: Int,
+        val padBottom: Int,
+    ) {
+        val minWidth: Int get() = art.width - (x1 - x0)
+        val minHeight: Int get() = art.height - (y1 - y0)
+
+        /**
+         * 内容必须避开的最小内缩：四条**不可拉伸边带**的最大宽度。
+         *
+         * 【为什么不能用 padLeft 那一组】那四个值来自图片右下两侧的黑标记，写的是
+         * 「作者建议的内容内缩」。实测这套素材给的是 36，但它四角的角花一直画到
+         * 105px——也就是说照着 36 排版，字的头一个字就会压在角花上。标记值只能算
+         * 下限，真正的硬约束是「边带有多宽」，因为边带是 1:1 不缩放的死区。
+         *
+         * 【为什么 105 也得接受】文字区被挤到 105 之后，卡片会自动长高
+         * （见 renderTextToPng 的 textHeight = 文字高 + pad*2），上下两条角花之间
+         * 自然空出一段直边来放字——这正是画框卡片该有的样子，不是被裁掉。
+         */
+        val contentInset: Int
+            get() = maxOf(x0, y0, art.width - x1, art.height - y1)
+    }
+
+    /**
+     * 读一张 `.9.png` 的分界线。
+     *
+     * 【容错优先级】点九标记坏掉的图不该让整张卡片出不来，但也不该被当成普通图
+     * 硬铺（那会把黑边画出来）。所以分两级退化：
+     *   - 标记读不出来（不同步、不连续）→ 按「四边各留 1/3」的保守九宫格用；
+     *   - 连标记边都没有（是张普通 png）→ 直接当画框用，四边都是装饰、不拉伸，
+     *     铺不下就居中裁——比把黑标记当花纹画上去体面得多。
+     *
+     * 【判定「有标记边」】四边里至少两条有黑像素、且至少有透明像素，才算点九。
+     * 只要求「有黑」会把一张黑边照片误判；只要求「有透明」会把圆角图误判。
+     */
+    private fun parseNineSlice(file: java.io.File): NineSlice? = runCatching {
+        val src = android.graphics.BitmapFactory.decodeFile(file.absolutePath) ?: return null
+        val bmp = if (src.config == Bitmap.Config.ARGB_8888) src
+        else src.copy(Bitmap.Config.ARGB_8888, false) ?: src
+        val w = bmp.width
+        val h = bmp.height
+        // 太小：连两条边都不够，直接当普通图用
+        if (w < 3 || h < 3) return null
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        fun at(x: Int, y: Int) = px[y * w + x]
+        /** 标记像素：不透明黑。点九规范要求标记是纯黑，实际会带一点抗锯齿，放宽到 <40。 */
+        fun isMark(c: Int): Boolean {
+            val a = (c ushr 24) and 0xFF
+            if (a < 200) return false
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            return r < 40 && g < 40 && b < 40
+        }
+        fun isClear(c: Int): Boolean = ((c ushr 24) and 0xFF) < 40
+        /**
+         * 在一条边上找可拉伸段：连续的黑像素区间。
+         *
+         * 【为什么取「最长的一段」而不是「全部并集」】规范允许多段可拉伸区，
+         * 但多段的意义是「缩放时按比例分配」，用在卡片画框上只会让花纹被拉成
+         * 几节。这里只认最长那段，其余当装饰不动。
+         */
+        fun longestRun(vals: (Int) -> Int, n: Int): IntRange? {
+            var best: IntRange? = null
+            var start = -1
+            for (i in 0 until n) {
+                if (isMark(vals(i))) {
+                    if (start < 0) start = i
+                } else if (start >= 0) {
+                    if (best == null || i - start > best!!.last - best!!.first + 1) best = start until i
+                    start = -1
+                }
+            }
+            if (start >= 0 && (best == null || n - start > best!!.last - best!!.first + 1)) {
+                best = start until n
+            }
+            return best
+        }
+        // 四边是否有标记/透明像素：用来判断「这到底是不是点九」
+        var markEdges = 0
+        var clearSeen = false
+        val topRow = longestRun({ x -> at(x, 0) }, w)
+        val leftCol = longestRun({ y -> at(0, y) }, h)
+        val botRow = longestRun({ x -> at(x, h - 1) }, w)
+        val rightCol = longestRun({ y -> at(w - 1, y) }, h)
+        for (i in 0 until w) {
+            if (isMark(at(i, 0)) || isMark(at(i, h - 1))) markEdges++
+            if (isClear(at(i, 0)) || isClear(at(i, h - 1))) clearSeen = true
+        }
+        for (i in 0 until h) {
+            if (isMark(at(0, i)) || isMark(at(w - 1, i))) markEdges++
+            if (isClear(at(0, i)) || isClear(at(w - 1, i))) clearSeen = true
+        }
+        val looksNine = markEdges > 0 && clearSeen
+        // 裁掉标记边：只有确认是点九才裁，否则一张普通图会被白挖掉一圈。
+        val art = if (looksNine) {
+            Bitmap.createBitmap(bmp, 1, 1, w - 2, h - 2)
+        } else bmp
+        val aw = art.width
+        val ah = art.height
+        // 标记段用的是「含标记边」的坐标，换算到 art 坐标要减 1。
+        val sx = topRow?.let { (it.first - 1)..(it.last - 1) }?.takeIf { it.first >= 0 && it.last < aw }
+        val sy = leftCol?.let { (it.first - 1)..(it.last - 1) }?.takeIf { it.first >= 0 && it.last < ah }
+        val third = { n: Int -> (n / 3).coerceAtLeast(1) }
+        val rx = sx ?: (third(aw) until (aw - third(aw)))
+        val ry = sy ?: (third(ah) until (ah - third(ah)))
+        // 内容内缩：右下标记；没有就按可拉伸段的位置推（拉出来的中间带就是内容区）。
+        val padL = ((botRow?.first ?: (rx.first + 1)) - 1).coerceIn(0, aw)
+        val padT = ((rightCol?.first ?: (ry.first + 1)) - 1).coerceIn(0, ah)
+        val padR = if (botRow != null) aw - ((botRow.last).coerceIn(0, aw)) else aw - rx.last - 1
+        val padB = if (rightCol != null) ah - ((rightCol.last).coerceIn(0, ah)) else ah - ry.last - 1
+        NineSlice(
+            art, rx.first, rx.last + 1, ry.first, ry.last + 1,
+            padL.coerceAtLeast(0), padT.coerceAtLeast(0),
+            padR.coerceAtLeast(0), padB.coerceAtLeast(0),
+        )
+    }.getOrNull()
+
+    /**
+     * 把画框铺满 [w]×[h]，返回铺好的位图（调用方自行回收）。
+     *
+     * 【为什么用 drawBitmap 画九块，而不是 new NinePatch + draw】两者结果一样，
+     * 但 NinePatchChunk 是私有二进制布局，一旦平台改了字段顺序就是静默错位；
+     * 九块 drawBitmap 的语义完全写在代码里，看得见、改得动。
+     *
+     * 【四条边要不要 FILTER_BITMAP】角要（缩放到目标尺寸要平滑），
+     * 中间那条带子是纯色或重复纹理，放大时开 FILTER 会糊成一片渐变，
+     * 所以边带与中部一律 NEAREST，只有四角开 FILTER。
+     */
+    private fun renderFrame(ns: NineSlice, w: Int, h: Int): Bitmap? {
+        if (w <= 0 || h <= 0) return null
+        return runCatching {
+            val art = ns.art
+            val aw = art.width
+            val ah = art.height
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(out)
+            val smooth = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+            val crisp = android.graphics.Paint()
+            // 目标图上，四个不可拉伸区的尺寸 = 原图对应侧尺寸；中间段吃掉剩余空间。
+            // （九宫格的本质就是这句话：边角原样，中间伸缩。）
+            val lw = ns.x0
+            val rw = aw - ns.x1
+            val th = ns.y0
+            val bh = ah - ns.y1
+            // 【画框比卡片还小】原图 242px、卡片可能只有 200px 宽。这时按比例整体缩小，
+            // 而不是让四角互相压住——压住会出现「两道边框交错」的脏边。
+            val sx = if (w < lw + rw) w.toFloat() / (lw + rw) else 1f
+            val sy = if (h < th + bh) h.toFloat() / (th + bh) else 1f
+            if (sx < 1f || sy < 1f) {
+                val dw = (lw * sx).toInt().coerceAtLeast(1)
+                val dw2 = (rw * sx).toInt().coerceAtLeast(1)
+                val dh = (th * sy).toInt().coerceAtLeast(1)
+                val dh2 = (bh * sy).toInt().coerceAtLeast(1)
+                val src = android.graphics.Rect(0, 0, aw, ah)
+                val dst = android.graphics.Rect(0, 0, dw + dw2, dh + dh2)
+                if (w <= dw + dw2 && h <= dh + dh2) {
+                    c.drawBitmap(art, src, dst, smooth)
+                    return@runCatching out
+                }
+            }
+            val midW = (w - lw - rw).coerceAtLeast(0)
+            val midH = (h - th - bh).coerceAtLeast(0)
+            fun blk(sx0: Int, sy0: Int, sx1: Int, sy1: Int, dx: Int, dy: Int, dw: Int, dh: Int, p: android.graphics.Paint) {
+                if (dw <= 0 || dh <= 0) return
+                c.drawBitmap(
+                    art,
+                    android.graphics.Rect(sx0, sy0, sx1, sy1),
+                    android.graphics.Rect(dx, dy, dx + dw, dy + dh),
+                    p
+                )
+            }
+            // 四角
+            blk(0, 0, ns.x0, ns.y0, 0, 0, lw, th, smooth)
+            blk(ns.x1, 0, aw, ns.y0, w - rw, 0, rw, th, smooth)
+            blk(0, ns.y1, ns.x0, ah, 0, h - bh, lw, bh, smooth)
+            blk(ns.x1, ns.y1, aw, ah, w - rw, h - bh, rw, bh, smooth)
+            // 四条边（只在一个方向上伸缩）
+            blk(ns.x0, 0, ns.x1, ns.y0, lw, 0, midW, th, crisp)
+            blk(ns.x0, ns.y1, ns.x1, ah, lw, h - bh, midW, bh, crisp)
+            blk(0, ns.y0, ns.x0, ns.y1, 0, th, lw, midH, crisp)
+            blk(ns.x1, ns.y0, aw, ns.y1, w - rw, th, rw, midH, crisp)
+            // 正中
+            blk(ns.x0, ns.y0, ns.x1, ns.y1, lw, th, midW, midH, crisp)
+            out
+        }.getOrNull()
+    }
 
     /**
      * 【实验性】图片导入：经由 MainActivity 拉起系统选择器选图 → 存入剪贴板库。
@@ -2423,6 +4409,35 @@ companion object {
         private const val WAITING_TAG = "plugin_panel_waiting"
 
         /**
+         * 分享通道单文件上限：64MB。
+         *
+         * 【为什么不复用 IMAGE_DATA_MAX_BYTES（24MB）】那个 24MB 是**解码后**的
+         * 位图字节上限，防的是「BitmapFactory 把 32MB PNG 解成 200MB RGBA 位图」。
+         * 分享通道根本不解码：它只把文件原样交给系统分享面板，接收端自己决定怎么办。
+         * 拿位图的尺子去量视频，结果是「两分钟的手机视频都发不出去」——X 上的
+         * 短视频普遍 5~30MB，稍长的就超。
+         *
+         * 【为什么是 64 而不是更大】磁盘和流量的护栏还是要有：插件写错地址、
+         * 对端给了一个 2GB 的镜像，不能让它悄悄占满应用私有目录。
+         * 64MB 覆盖实测视频的绝大多数，同时留出一条能一眼看出异常的边界。
+         *
+         * 与 IMAGE_DATA 的另一个区别是：这里**边下边写盘**，不整段进内存，
+         * 所以上限不再受堆大小约束，只需考虑磁盘与等待时长。
+         */
+        private const val MEDIA_SHARE_MAX_BYTES = 64L * 1024 * 1024
+
+        /**
+         * 一次多图分享最多几个文件。
+         *
+         * 【为什么要有上限】IMGSHARE 的 `urls` 允许插件一次给一串地址。每个文件都要
+         * 完整下载、落盘、再交给系统分享面板，文件越多等待越长；系统分享 Intent 的
+         * 总大小也要在一次 Binder 事务里传完（ClipData 里放 URI 本身不大，但接收端
+         * 拿到后要逐个读）。9 张是面板一屏（三行三列）的上限，也是 Pixiv 单作品的
+         * 常见上限量级——再多用户也不会在一次分享里全发出去。
+         */
+        private const val MEDIA_SHARE_MAX_FILES = 9
+
+        /**
          * 超过这个秒数就在等待动画里追加一行「仍在进行」。
          *
          * 【为什么是 30】一次真实请求（模型生成、大图包下载）常见的区间是十几到二十几秒。
@@ -2465,6 +4480,27 @@ companion object {
 
         /** 自适应宽度时，最多收到原宽的这个比例为止（再窄就挤成竖条，不如留白）。 */
         private const val FIT_MIN_RATIO = 0.34f
+
+        /**
+         * 【细条治理】成品图的最大高宽比（高度 / 宽度）。
+         *
+         * 【为什么需要】宽度是跟着内容收窄的（短句出小卡片），但高度上限原来是
+         * 「满宽 × 6」这个**绝对值**——两者不联动，于是「很多行短句」的内容
+         * （诗歌、清单、逐句换行的文案）会得到：最长行 300px → 宽度收到 466px，
+         * 而高度仍然允许到 6480px。成品就是 466 × 6480 的一条细长竖条，
+         * 在聊天窗预览里被压成一条线，完全没法读。
+         *
+         * 【为什么是 3 而不是 6】6 只是「不至于细成一条线」，但 1080×6480
+         * 依然是四屏半高的长条，发到聊天里仍要被折叠。3:1 是长图还能一屏
+         * 看个大概的分界，也是朋友圈/微博长图的常见比例。超过这个比例的内容
+         * （严格来说它就是「很长的文章」）本来就不该指望在一张图里读完——
+         * 该拆段就拆段，而不是硬塞进一条。
+         *
+         * 【注意这里只是比例，不是绝对上限】真正的硬顶是 heightCap 里
+         * `minOf(maxHeight, 宽度 × 本比例)` 那一半：光有比例而上限是绝对值，
+         * 「收窄 + 绝对高度」两条路一交叉就又能长出超长条。
+         */
+        private const val MAX_ASPECT_RATIO = 3f
 
         /**
          * 【文件名】「是不是一个能当名字的串」的判据：至少含一个字母、数字或汉字。
@@ -2513,6 +4549,22 @@ companion object {
         const val RAW_PREFIX = "\uE00CRAW\uE00C"
         /** 点按 commit 前缀：以它开头 = 通用导出（后面跟 JSON 参数，任意插件可用） */
         const val EXPORT_PREFIX = "\uE000EXPORT\uE000"
+        /**
+         * 点按 commit 前缀：以它开头 = **清空输入框**，后面不带任何内容。
+         *
+         * 【为什么不能复用 REPLACE 通道】REPLACE 走的是「全选 → commitText(替换文本)」，
+         * 清空就该是 commitText("")。但空串在多数 App 里被当成空操作（返回 false 或
+         * 什么都不做），宿主于是降级成 CommitAction("")，一样静默失败——用户看到的是
+         * 「点了清空没反应」。所以清空单独开一条：先试 commitText("")，不行就
+         * deleteSurroundingText 兜底，都不行才算失败。
+         *
+         * 【谁该发这条】生成类功能（生图、生语音、导出文件）在**产物已经落地之后**发，
+         * 那时输入框里的提示词/正文已经没有用处，留着只会碍事。发不发由各插件自己的
+         * 设置开关决定，宿主不替它们判断——插件比宿主清楚这一次生成是否真的成功。
+         * 用在「上下屏文本」类插件（词典、复读、高级短语）上是错的：那些插件的产物
+         * 就是输入框内容本身，清空等于把用户刚打的字删了。
+         */
+        const val CLEAR_PREFIX = "\uE013CLEAR\uE013"
         /** 点按 commit 前缀：以它开头 = ACTION 重渲染（JSON 参数回喂插件重新渲染，AI 功能入口） */
         const val ACTION_PREFIX = "\uE002ACTION\uE002"
         /** 点按 commit 前缀：以它开头 = 写插件设置（JSON {"set":[{key,value}]}），落盘后重渲染首屏。
@@ -2631,5 +4683,32 @@ companion object {
         /** 点按 commit 前缀：以它开头 = 插件表单窗口通道（JSON {"kind":...}）。
          *  宿主拉起顶部小窗 TodoFormActivity，用户填完提交后经静态字段回传。 */
         const val FORM_PREFIX = "\uE011TODOFORM\uE011"
+
+        /**
+         * 点按 commit 前缀：以它开头 = **打开另一个插件的面板**（前缀之后是插件 id）。
+         *
+         * 【为什么需要这条】收纳插件是一个容器：它自己的面板里列出的是别人的入口，
+         * 点一下必须能真的进到那个插件的面板去。没有这条通道，收纳就只能「显示」
+         * 被收纳的插件，点了毫无反应——那正是「只是一层藏起来」而不是「套一层入口」。
+         *
+         * 【为什么由宿主实现而不是插件自己跳】面板窗口的创建与窗口栈管理在宿主手里
+         * （`windowManager.attachWindow`），插件沙箱够不到。这里只是把「我要去哪个
+         * 插件的面板」这个意图翻译成一次窗口切换。
+         *
+         * 【码位】现有通道占 \uE000~\uE013，本条取 \uE014；首字符互不相同，
+         * 与前缀链「互不为前缀」的前提一致（见上方各条注释里的说明）。
+         */
+        const val OPEN_PLUGIN_PREFIX = "\uE014OPENPLUGIN\uE014"
+
+        /**
+         * 点按 commit 前缀：以它开头（不带参数）= **把收纳的插件全部放回原处**。
+         *
+         * 前缀之后不携带内容：语义固定为「清空全部收纳状态」。收纳状态由
+         * [org.fcitx.fcitx5.android.input.status.StatusAreaOrder] 统一持有，
+         * 这里清的是同一份数据，所以「更多」面板会立刻跟着恢复。
+         *
+         * 码位取 \uE015，理由同上。
+         */
+        const val UNTUCK_ALL_PREFIX = "\uE015UNTUCK\uE015"
     }
 }

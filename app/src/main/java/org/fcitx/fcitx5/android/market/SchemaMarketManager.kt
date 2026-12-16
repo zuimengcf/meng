@@ -64,7 +64,7 @@ object SchemaMarketManager {
     }
 
     private fun fetchApiRelease(source: SchemaSource): Pair<String, String?>? = runCatching {
-        val conn = URL(source.releaseApiUrl).openConnection() as HttpURLConnection
+        val conn = org.fcitx.fcitx5.android.plugin.NetProxySettings.open(appContext, null, source.releaseApiUrl) as HttpURLConnection
         conn.connectTimeout = 12000
         conn.readTimeout = 12000
         conn.instanceFollowRedirects = true
@@ -97,7 +97,7 @@ object SchemaMarketManager {
     private fun fetchRedirectReleaseTag(source: SchemaSource): String? {
         val latestUrl = "https://github.com/${source.owner}/${source.repo}/releases/latest"
         fun request(method: String): String? = runCatching {
-            val conn = URL(latestUrl).openConnection() as HttpURLConnection
+            val conn = org.fcitx.fcitx5.android.plugin.NetProxySettings.open(appContext, null, latestUrl) as HttpURLConnection
             conn.connectTimeout = 10000
             conn.readTimeout = 10000
             conn.instanceFollowRedirects = true
@@ -134,7 +134,7 @@ object SchemaMarketManager {
         }
         val endpoint = "https://api.github.com/repos/${source.owner}/${source.repo}/releases/tags/${source.version}"
         val found = runCatching {
-            val conn = URL(endpoint).openConnection() as HttpURLConnection
+            val conn = org.fcitx.fcitx5.android.plugin.NetProxySettings.open(appContext, null, endpoint) as HttpURLConnection
             conn.connectTimeout = 12000
             conn.readTimeout = 12000
             conn.setRequestProperty("Accept", "application/vnd.github+json")
@@ -195,7 +195,7 @@ object SchemaMarketManager {
         }
         val endpoint = "https://api.github.com/repos/${source.owner}/${source.repo}/commits/${source.gitBranch}"
         val verified = runCatching {
-            val conn = URL(endpoint).openConnection() as HttpURLConnection
+            val conn = org.fcitx.fcitx5.android.plugin.NetProxySettings.open(appContext, null, endpoint) as HttpURLConnection
             conn.connectTimeout = 12000
             conn.readTimeout = 12000
             conn.setRequestProperty("Accept", "application/vnd.github+json")
@@ -253,7 +253,7 @@ object SchemaMarketManager {
     }
 
     private fun requestProbe(url: String, method: String): Long? = runCatching {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = org.fcitx.fcitx5.android.plugin.NetProxySettings.open(appContext, null, url) as HttpURLConnection
         conn.connectTimeout = 4000
         conn.readTimeout = 4000
         conn.instanceFollowRedirects = true
@@ -288,7 +288,7 @@ object SchemaMarketManager {
     ): File? {
         temp.delete()
         val conn = try {
-            URL(url).openConnection() as HttpURLConnection
+            org.fcitx.fcitx5.android.plugin.NetProxySettings.open(appContext, null, url) as HttpURLConnection
         } catch (error: Exception) {
             Timber.w(error, "Could not open download URL: $url")
             return null

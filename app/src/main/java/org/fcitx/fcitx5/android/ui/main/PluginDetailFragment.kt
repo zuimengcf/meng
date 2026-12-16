@@ -10,6 +10,8 @@ import androidx.preference.isEmpty
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.plugin.NetForwarder
+import org.fcitx.fcitx5.android.plugin.NetPermissionPrompt
 import org.fcitx.fcitx5.android.plugin.PluginHost
 import org.fcitx.fcitx5.android.plugin.PluginInfo
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
@@ -111,6 +113,56 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                     }
                 }
                 addPreference(pref)
+
+                // ===== 联网权限（仅对声明了 net 的插件显示）=====
+                //
+                // 【为什么放在插件自己的详情页】用户的因果链是「这个插件要联网 ← 我在这
+                // 个插件上做决定」，而不是「我去一个叫『插件联网』的总表里找它」。
+                // 总表留着做审计台（看请求日志、关总闸），但授权动作要落在插件身边。
+                //
+                // 【判据为什么是 netEnabled】`net` 声明是插件的**申请**：它主动告诉宿主
+                // 「我可能需要网络」。宿主不需要、也不应该去猜别的能力要不要网络——
+                // 那是把插件的责任揽到宿主身上。短链展开要让宿主代为发请求时，
+                // 插件就得在 manifest 里声明 net（link-tools v1.10 起已声明）。
+                if (m.netEnabled) {
+                    val allowed = NetForwarder.pluginEnabled(requireContext(), m.id)
+                    val globalOn = NetForwarder.globalEnabled(requireContext())
+                    val netPref = SwitchPreferenceCompat(requireContext()).apply {
+                        isSingleLineTitle = false
+                        title = getString(R.string.plugin_allow_network)
+                        // 摘要要能解释「为什么开了还不生效」：总闸关着时插件开关
+                        // 是无意义的，但直接禁用开关会让用户不知道去哪开总闸。
+                        summary = when {
+                            !globalOn -> getString(R.string.plugin_allow_network_global_off)
+                            else -> getString(R.string.plugin_allow_network_hint)
+                        }
+                        isChecked = allowed
+                        setOnPreferenceChangeListener { _, newValue ->
+                            val on2 = newValue as Boolean
+                            if (on2 && !globalOn) {
+                                // 用户在这里想允许，但总闸关着——先问要不要一起开。
+                                // 否则会出现「我明明打开了，怎么还是不能用」。
+                                android.app.AlertDialog.Builder(requireContext())
+                                    .setTitle(R.string.plugin_allow_network_global_off_title)
+                                    .setMessage(R.string.plugin_allow_network_global_off_message)
+                                    .setPositiveButton(R.string.plugin_allow_network_global_off_open) { _, _ ->
+                                        NetForwarder.setGlobalEnabled(requireContext(), true)
+                                        NetForwarder.setPluginEnabled(requireContext(), m.id, true)
+                                        preferenceScreen = createPreferenceScreen()
+                                    }
+                                    .setNegativeButton(android.R.string.cancel, null)
+                                    .show()
+                                return@setOnPreferenceChangeListener false
+                            }
+                            NetForwarder.setPluginEnabled(requireContext(), m.id, on2)
+                            // 手动允许后清掉「不再询问」：否则用户哪天关掉再想开，
+                            // 就再也等不到那次自动申请，只能自己记得来这儿点。
+                            if (on2) NetPermissionPrompt.clearDontAsk(requireContext(), m.id)
+                            true
+                        }
+                    }
+                    addPreference(netPref)
+                }
             }
 
             // ===== 插件注册菜单 =====
@@ -141,6 +193,60 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // ===== 快捷命令（manifest.commands）=====
+            //
+            // 【为什么要在详情页列出来】命令是敲在输入框里的，用户平时看不到
+            // 「这个插件占了哪些名字」。等到他敲 `.c` 被 Toast 通知「撞名了」才知道，
+            // 那时他已经记住了这条命令、也已经在用了——代价是「以前好用的命令突然坏了」。
+            // 在这里提前摊开，撞名在装/启用插件的那一刻就能看见。
+            //
+            // 【为什么冲突挂在具体某一条命令下，而不是整个分类报一句】一个插件可能
+            // 有三十条命令，撞的通常只有一两条。整块报警会让用户以为整个插件都废了，
+            // 于是去关掉它——连带那些好用的命令一起没了。
+            if (m.commands.isNotEmpty()) {
+                // 【折叠成二级页】命令是插件作者声明的一整批，动辄十几条；
+                // 详情页还有开关/联网/设置/统计/操作要放，命令全平铺时页面被顶得老长。
+                // 命令 ≥6 条时折叠成一行入口，进二级页逐条管理（改名/停用）；
+                // 少于 6 条保持平铺——两三条命令还要多跳一页，反而更烦。
+                if (m.commands.size >= 6) {
+                    val eff = PluginHost.effectiveCommands(m)
+                    val conflictCount = eff.count { n ->
+                        org.fcitx.fcitx5.android.plugin.CommandRouter.ownersOf(n)
+                            .filter { it != m.id }.isNotEmpty()
+                    }
+                    val summary = buildString {
+                        append("${eff.size}/${m.commands.size} 条生效")
+                        if (conflictCount > 0) append(" · $conflictCount 条撞名")
+                    }
+                    addPreference(getString(R.string.plugin_commands), summary) {
+                        navigateWithAnim(SettingsRoute.PluginCommands(m.id))
+                    }
+                } else {
+                    addCategory(R.string.plugin_commands) {
+                        isIconSpaceReserved = false
+                        // 判定与真正路由共用 ownersOf，避免「详情页说没冲突、真敲却说冲突」
+                        m.commands.forEach { c ->
+                            val eff = if (PluginHost.commandDisabled(m.id, c)) null
+                            else (PluginHost.commandAlias(m.id, c) ?: c)
+                            val others = eff?.let {
+                                org.fcitx.fcitx5.android.plugin.CommandRouter.ownersOf(it)
+                                    .filter { id -> id != m.id }
+                            } ?: emptyList()
+                            addPreference(
+                                ".$c",
+                                when {
+                                    eff == null -> getString(R.string.plugin_commands_disabled)
+                                    others.isEmpty() -> getString(R.string.plugin_commands_ok)
+                                    else -> getString(R.string.plugin_commands_conflict, others.joinToString("、"))
+                                },
+                            )
+                        }
+                        // 说明放在最后一行：先看到自己有哪些命令，再读规则
+                        addPreference(getString(R.string.plugin_commands), getString(R.string.plugin_commands_hint))
                     }
                 }
             }
@@ -195,12 +301,70 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
             }
 
             // ===== 操作 =====
+            val builtin = PluginHost.isNative(m.id)
             addCategory(R.string.plugin_operations) {
                 isIconSpaceReserved = false
+                // 【关于「转正」】它不再是用户能点的一个动作。
+                //
+                // 转正的实质是「把插件的行为从 plugin.js 改成 Kotlin 代码」，
+                // 那是编译期的事——一个人没法在运行时把一段脚本变成一段原生代码，
+                // 那需要一个写代码的人。所以这里不给按钮，只把事实说清楚：
+                // 内置插件从哪来、为什么删不掉、想要第三方版本该怎么办。
+                if (builtin) {
+                    addPreference(
+                        "内置插件（随应用提供）",
+                        "实现编在应用里，随安装自动加载。不可卸载、不会被外部同名包覆盖"
+                    ) {
+                        android.app.AlertDialog.Builder(requireContext())
+                            .setTitle("关于内置插件")
+                            .setMessage(
+                                "《${m.name}》是随应用提供的内置插件，它的行为由应用自身的代码实现，" +
+                                    "不依赖脚本引擎。\n\n" +
+                                    "因此：\n" +
+                                    "· 它随应用安装就存在，不需要单独安装\n" +
+                                    "· 不可卸载（删掉等于删掉应用自身的一段功能）\n" +
+                                    "· 外部打包的同 id 插件无法覆盖它\n\n" +
+                                    "如果不想用它，可以在插件列表里停用它——停用后它的所有能力" +
+                                    "（粘贴处理、面板、按键行为）都立即停止，效果与卸载其他插件一致。"
+                            )
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
+                }
                 addPreference(R.string.plugin_update) {
+                    if (builtin) {
+                        // 内置插件的「更新」就是装新版本应用——它的代码在 APK 里，
+                        // 一个 .meng 包更新不了它。说清楚，别让用户白下一个包。
+                        android.app.AlertDialog.Builder(requireContext())
+                            .setTitle("内置插件随应用更新")
+                            .setMessage(
+                                "《${m.name}》的实现编在应用里，不能通过安装插件包更新。\n\n" +
+                                    "它随输入法本身的版本一起升级：装上新版输入法，它自然就是新版。\n" +
+                                    "现在去装一个 .meng 包，会因为 id 被内置插件占用而被拒绝。"
+                            )
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                        return@addPreference
+                    }
                     installPluginLauncher.launch("application/octet-stream")
                 }
                 addPreference(R.string.plugin_uninstall) {
+                    if (builtin) {
+                        // 内置插件拒绝卸载：它的实现是应用自身的一段代码，删不掉。
+                        // 想让它不起作用，正确动作是「停用」——效果与卸载其他插件一致，
+                        // 而且随时能恢复。这里直接说这一条，不提做不到的事。
+                        android.app.AlertDialog.Builder(requireContext())
+                            .setTitle("内置插件不可卸载")
+                            .setMessage(
+                                "《${m.name}》随应用提供，是应用自身功能的一部分，无法单独卸载。\n\n" +
+                                    "如果不想用它，请回到插件列表把它「停用」——停用后它不再处理粘贴、" +
+                                    "不会出现在面板里、按键也不会触发它的规则，与卸载其他插件效果相同。" +
+                                    "想恢复时再启用即可。"
+                            )
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                        return@addPreference
+                    }
                     android.app.AlertDialog.Builder(requireContext())
                         .setTitle(getString(R.string.plugin_uninstall_confirm_title))
                         .setMessage(getString(R.string.plugin_uninstall_confirm_message, m.name))

@@ -44,29 +44,119 @@ class PluginFragment : PaddingPreferenceFragment() {
         // 兼容 zip 批量容器与单 .meng 包：宿主按内容自动检测，无需区分 mime。
         val r = org.fcitx.fcitx5.android.plugin.PluginHost.installMengOrZip(uri)
         val ok = r.results.filter { it.success }
-        if (ok.isNotEmpty()) {
-            // 官方/第三方提示：指纹校验命中的标「官方」，其余提示第三方（免责）
-            // 新装/升级提示：首次安装默认未启用（要在列表里手动开）；升级则已在运行中
-            val parts = ok.map { res ->
-                val tag = if (res.official) "[官方]" else "[第三方]"
-                val kind = if (res.firstInstall) "[新装]" else "[升级]"
-                "$kind$tag ${res.pluginId ?: "?"}"
-            }
-            val names = parts.joinToString().take(80)
-            val allNew = ok.all { it.firstInstall }
-            val allUpgrade = ok.all { !it.firstInstall }
-            val msg = when {
-                allNew -> R.string.plugin_install_ok_new
-                allUpgrade -> R.string.plugin_install_ok_upgrade
-                // 批量容器里新装与升级混在一起：统一走「未启用」提示最稳妥
-                else -> R.string.plugin_install_ok_new
-            }
-            requireContext().toast(getString(msg) + " $names")
-            loadPluginList(force = true)
-        } else {
-            val err = r.results.firstOrNull()?.error
+        val fail = r.results.filter { !it.success }
+        if (r.results.isNotEmpty() && ok.isEmpty()) {
+            // 全部失败：没有可列的内容，toast 一行错误即可
+            val err = fail.firstOrNull()?.error
             requireContext().toast(getString(R.string.plugin_install_invalid) + (err?.let { ": $it" } ?: ""))
+            return
         }
+        if (ok.isNotEmpty()) loadPluginList(force = true)
+        // 成功结果用清单弹窗展示（zip 批量导入时一屏看清装了什么、从什么版本升到什么版本）。
+        // 弹窗比 toast 好：批量容器一装十几个包，toast 一行 80 字符根本放不下；
+        // 升级场景「A→B」比单报新版本号有用——用户能确认真的升上去了。
+        val ctx = requireContext()
+        val pad = (resources.displayMetrics.density * 8).toInt()
+        val container = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad * 2, pad, pad * 2, 0)
+        }
+        fun line(text: String, color: Int, bold: Boolean = false) {
+            container.addView(android.widget.TextView(ctx).apply {
+                this.text = text
+                textSize = 14f
+                setTextColor(color)
+                paint.isFakeBoldText = bold
+                setPadding(0, pad / 2, 0, pad / 2)
+            })
+        }
+        val colorOk = androidx.core.content.ContextCompat.getColor(ctx, android.R.color.holo_green_dark)
+        val colorBad = androidx.core.content.ContextCompat.getColor(ctx, android.R.color.holo_red_dark)
+        val colorDim = (0xFF888888).toInt()
+        val colorUp = androidx.core.content.ContextCompat.getColor(ctx, android.R.color.holo_blue_dark)
+
+        // ===== 按「这次到底变了什么」分类，而不是按安装结果平铺 =====
+        //
+        // 【为什么必须分类】批量容器一装十几个包，绝大多数是同版本重刷——
+        // 它们和「真的升上去了」在原来那种一行一条的列表里长得一模一样，
+        // 用户得逐行比对版本号才知道哪个变了。真正需要确认的只有少数几条，
+        // 却被淹在十几行里。所以分三段：版本有变的重点标注，同版本的压成一行。
+        val successList = r.results.filter { it.success }
+        fun verOf(res: org.fcitx.fcitx5.android.plugin.MengPackage.InstallResult): String =
+            res.newVersionText ?: res.version?.toString() ?: "?"
+        // 版本没变（含旧版本号读不出来 —— 读不出就没法断言变了，归入「其余」更诚实）
+        fun unchanged(res: org.fcitx.fcitx5.android.plugin.MengPackage.InstallResult): Boolean =
+            !res.firstInstall && res.oldVersionText != null && res.oldVersionText == verOf(res)
+        val newOnes = successList.filter { it.firstInstall }
+        val upgraded = successList.filter { !it.firstInstall && !unchanged(it) }
+        val sameVer = successList.filter { unchanged(it) }
+        val failed = r.results.filter { !it.success }
+
+        fun header(text: String) {
+            container.addView(android.widget.TextView(ctx).apply {
+                this.text = text
+                textSize = 12.5f
+                setTextColor(colorDim)
+                setPadding(0, pad, 0, pad / 4)
+            })
+        }
+
+        // ── 第一段：版本更新的（重点）──
+        // 用 ↑ 与「v旧 → v新」双写：箭头给一眼扫过的印象，完整版本号给确认依据。
+        if (upgraded.isNotEmpty()) {
+            header("版本更新 ${upgraded.size} 个")
+            for (res in upgraded) {
+                val name = res.pluginName ?: res.pluginId ?: "?"
+                val tag = if (res.official) "官方" else "第三方"
+                line(
+                    "↑ $name  v${res.oldVersionText ?: "?"} → v${verOf(res)}  · $tag",
+                    colorUp, bold = true
+                )
+            }
+        }
+        // 首次安装与「版本更新」同级重要：都是「这个插件以前不在/不一样」
+        if (newOnes.isNotEmpty()) {
+            header("新装 ${newOnes.size} 个")
+            for (res in newOnes) {
+                val name = res.pluginName ?: res.pluginId ?: "?"
+                val tag = if (res.official) "官方" else "第三方"
+                line("+ $name  v${verOf(res)}  · $tag", colorOk, bold = true)
+            }
+        }
+        // ── 第二段：同版本（简单一行，不占视线）──
+        if (sameVer.isNotEmpty()) {
+            header("版本未变 ${sameVer.size} 个")
+            for (res in sameVer) {
+                val name = res.pluginName ?: res.pluginId ?: "?"
+                line("· $name  v${verOf(res)}", colorDim)
+            }
+        }
+        if (failed.isNotEmpty()) {
+            header("安装失败 ${failed.size} 个")
+            for (res in failed) {
+                line("✕ ${res.pluginId ?: "未知包"}：${res.error ?: "安装失败"}", colorBad)
+            }
+        }
+        // 首次安装默认停用：清单底部提醒一句，别让用户以为「装了怎么没生效」
+        if (newOnes.isNotEmpty()) {
+            line("新装插件默认停用，请在列表中手动开启", colorDim)
+        }
+
+        // 标题只报「变了几个」——同版本重刷不该算进标题数字，否则每次批量导入
+        // 都像是升了十几个，用户很快就对这个数字失去信任。
+        val changedCount = upgraded.size + newOnes.size
+        val title = when {
+            changedCount > 0 && sameVer.isNotEmpty() -> "导入完成：$changedCount 项有更新"
+            changedCount > 0 -> "导入完成：$changedCount 项"
+            sameVer.isNotEmpty() -> "导入完成：版本均未变"
+            else -> "导入完成"
+        }
+        val scroll = android.widget.ScrollView(ctx).apply { addView(container) }
+        androidx.appcompat.app.AlertDialog.Builder(ctx)
+            .setTitle(title)
+            .setView(scroll)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
     private var firstRun = true
 
@@ -361,6 +451,10 @@ class PluginFragment : PaddingPreferenceFragment() {
             // 插件联网入口（与排序并列：进入独立页面查看开关状态与请求日志）
             addPreference("插件联网", "网络开关状态与插件请求记录", icon = R.drawable.ic_baseline_language_24) {
                 navigateWithAnim(org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute.PluginNetwork)
+            }
+            // 插件数据管理：使用记录、整包备份/恢复、单个插件的目录浏览
+            addPreference("插件数据", "使用记录、备份与恢复、浏览插件目录文件", icon = R.drawable.ic_baseline_folder_24) {
+                navigateWithAnim(org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute.PluginData)
             }
             // 常驻「安装插件」入口（不只在空列表时显示）
             addPreference(getString(R.string.plugin_install_prompt), getString(R.string.plugin_install_prompt_hint), icon = R.drawable.ic_baseline_plus_24) {

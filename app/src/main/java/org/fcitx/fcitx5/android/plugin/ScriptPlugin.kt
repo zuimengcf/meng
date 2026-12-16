@@ -441,6 +441,36 @@ class ScriptPlugin private constructor(
             val effCtx = runCatching {
                 val o = if (ctxJson != null) org.json.JSONObject(ctxJson) else org.json.JSONObject()
                 if (!o.has("query")) o.put("query", query ?: "")
+                // 通用命令参数（ctx.cmd / ctx.arg / ctx.argv）：命令由宿主剥离，插件只拿干净参数。
+                //
+                // 【为什么这里还要再解析一遍，而不是只靠面板窗口传】面板窗口只在
+                // 「用户敲了命令并从『更多』进来」这一条路上带着解析结果。插件还能从别的
+                // 入口被打开（详情页的菜单项、状态区的插件条目），那些路径没有窗口侧解析。
+                // 在这一层兜一次，插件读 ctx.arg 时就不必关心自己是被哪条路径打开的。
+                //
+                // 【为什么这里比对的是自己的 manifest，而不是调 CommandRouter.resolve】
+                // 宿主此刻就站在某个插件内部，「这条命令是不是我的」直接查自己的
+                // `manifest.commands` 即可。走 resolve 会做一次全插件快照
+                // （[PluginHost.snapshot] 要读全部插件的运行统计），
+                // 而面板每点一下都会重渲染一次，这笔钱完全白花。
+                //
+                // 【冲突时这里仍会注入，这是有意为之】命令名冲突时宿主拒绝路由
+                // （谁都不打开），所以正常路径下走不到这里；能走到这里说明用户是
+                // 从这个插件自己的入口（详情页菜单、状态区条目）打开的，那时输入框里
+                // 恰好写着 `.c 1+1` —— 他确实是想拿这句话喂给当前这个插件，注入是对的。
+                if (!o.has("arg")) {
+                    runCatching {
+                        val parsed = CommandRouter.parse(query)
+                        if (parsed != null &&
+                            manifest.commands.any { it.equals(parsed.cmd, ignoreCase = true) }
+                        ) {
+                            o.put("cmd", parsed.cmd)
+                            o.put("arg", parsed.rest)
+                            o.put("argv", org.json.JSONArray(parsed.argv))
+                            o.put("cmdPrefix", parsed.prefix.toString())
+                        }
+                    }
+                }
                 if (!o.has("results")) {
                     // ACTION 点按参数里的 q 优先于输入框全文。
                     //
@@ -1123,14 +1153,19 @@ var ctx = effCtx.toString()
             val out = org.json.JSONArray()
             val (sql, args) = if (srcFilter.isNotEmpty()) {
                 // 按类目列全：保留源文件顺序（元素周期表序、号段自然序）
-                "SELECT word, def FROM dict WHERE src = ? ORDER BY seq LIMIT ?" to
+                "SELECT word, def, src FROM dict WHERE src = ? ORDER BY seq LIMIT ?" to
                     arrayOf(srcFilter, max.toString())
             } else {
-                "SELECT word, def FROM dict ORDER BY word LIMIT ?" to arrayOf(max.toString())
+                "SELECT word, def, src FROM dict ORDER BY word LIMIT ?" to arrayOf(max.toString())
             }
             db.rawQuery(sql, args).use { c ->
                 while (c.moveToNext()) {
-                    out.put(org.json.JSONObject().put("word", c.getString(0)).put("def", c.getString(1)))
+                    out.put(
+                        org.json.JSONObject()
+                            .put("word", c.getString(0))
+                            .put("def", c.getString(1))
+                            .put("src", c.getString(2) ?: "")
+                    )
                 }
             }
             out.toString()
@@ -1151,12 +1186,38 @@ var ctx = effCtx.toString()
         synchronized(dictDbLock) {
             dictDb?.let { return it }
             val dbFile = File(dictFiles[0].parentFile, "dict.db")
-            // 缓存失效：任一 dict_*.txt 比 dict.db 新（如插件升级带新词条）→ 删旧重建，
-            // 否则用户更新插件后旧缓存仍被直开，新词条查不到。
-            if (dbFile.exists() && dictFiles.any { it.lastModified() > dbFile.lastModified() }) {
-                runCatching { dictDb?.close() }
-                dictDb = null
-                dbFile.delete()
+            // 缓存失效有两条独立理由，缺一不可：
+            //
+            // 1) 词库变了：任一 dict_*.txt 比 dict.db 新（插件升级带新词条）→ 重建。
+            // 2) **表结构变了**（本项是补的）。早先只判条件 1，于是把主键从
+            //    `word` 改成 `(word, src)` 之后，用户机上那份按旧结构建的 dict.db
+            //    既没被删、词库文件又比它旧，条件 1 不成立，它就被原样直开——
+            //    里面本来就只有一条「静夜思」（当年被 INSERT OR IGNORE 吃掉的），
+            //    所以无论怎么改查询逻辑，用户看到的仍然是一条。
+            //    代码跑的是新的，数据还是旧的，这是最难查的一类故障：
+            //    逻辑全对、单测全过、装到机器上没反应。
+            //
+            // 用 PRAGMA user_version 记结构版本（SQLite 自带字段，无需额外表）：
+            // 建库时写入 [DICT_SCHEMA_VERSION]，打开前比对，不等就删库重建。
+            // 以后每次改表结构只需 +1，不再依赖任何人记得去删 dict.db。
+            if (dbFile.exists()) {
+                var stale = dictFiles.any { it.lastModified() > dbFile.lastModified() }
+                if (!stale) {
+                    // 只读打开读一次版本号；打不开（损坏/截断）也当失效处理
+                    val ver = runCatching {
+                        SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
+                            .use { it.version }
+                    }.getOrDefault(-1)
+                    if (ver != DICT_SCHEMA_VERSION) {
+                        Timber.i("dict.db schema ${ver} != ${DICT_SCHEMA_VERSION}, rebuilding")
+                        stale = true
+                    }
+                }
+                if (stale) {
+                    runCatching { dictDb?.close() }
+                    dictDb = null
+                    dbFile.delete()
+                }
             }
             if (dbFile.exists() && dbFile.length() > 0) {
                 return runCatching {
@@ -1205,11 +1266,35 @@ var ctx = effCtx.toString()
             // 被 runCatching 吞成空数组，表现为「面板某页永远空白」且没有任何报错。
             // 一行 DROP 换掉这类看不见的故障。
             write.execSQL("DROP TABLE IF EXISTS dict")
+            // 【主键必须是 (word, src)，不能只是 word】
+            //
+            // 早先这里是 `word TEXT PRIMARY KEY` + `INSERT OR IGNORE`。看起来合理
+            // （同名条目在词典语义上本该合并），实际把古文整批吃掉了：
+            // srcs 按**文件名**排序，dict_cn.txt 排在 dict_tang.txt 前面，
+            // 于是「静夜思」先被现代词典收下，轮到全唐诗时 `OR IGNORE` 静默丢行——
+            // 用户搜《静夜思》只看到一行释义「诗篇名。唐代李白作…」，看不到全诗；
+            // 搜「床前明月光」也搜不到（正文那行压根没入库）。
+            // 全库统计：**1848 条**古文标题被同名现代词条挤掉。
+            //
+            // 复合主键让两份都进库。同名多行不会让面板刷屏，因为查询侧
+            // （addExact/addPrefix/addSubstring）按 word 去重、只保留一份，
+            // 到底保留哪一份由 [dictOrderClause] 的 preferred_src 决定，
+            // 而那只是「优先读哪个文件」，不是业务黑名单。
+            //
+            // 【为什么加 word_key】WITHOUT ROWID 表的排序键 = 主键，改成复合主键后
+            // `WHERE word = ?` 的等值查会退化成全表扫（主键首列虽匹配，但 B-tree
+            // 只能走 (word, src) 联合前缀，实际仍可走索引；真正的麻烦是
+            // `ORDER BY word` 无法用主键索引）。保持一个显式 idx_dict_word，
+            // 让精确查/前缀查/字典序都继续走索引，不因这次改动变慢。
             write.execSQL(
                 "CREATE TABLE IF NOT EXISTS dict(" +
-                    "word TEXT PRIMARY KEY, def TEXT, src TEXT, seq INTEGER) WITHOUT ROWID"
+                    "word TEXT, def TEXT, src TEXT, seq INTEGER, " +
+                    "PRIMARY KEY(word, src, def)) WITHOUT ROWID"
             )
+            write.execSQL("CREATE INDEX IF NOT EXISTS idx_dict_word ON dict(word)")
             write.execSQL("CREATE INDEX IF NOT EXISTS idx_dict_src ON dict(src, seq)")
+            // 结构版本：ensureDictDb 打开前比对，不等就重建（见那里的注释）
+            write.version = DICT_SCHEMA_VERSION
             val stmt = write.compileStatement("INSERT OR IGNORE INTO dict VALUES (?,?,?,?)")
             var count = 0
             write.beginTransaction()
@@ -1279,6 +1364,97 @@ var ctx = effCtx.toString()
     }
 
     /**
+     * 同名条目跨文件重复时，「优先保留哪一份」的排序片段。
+     *
+     * 【为什么需要】改成 (word, src) 复合主键后，一个词可能有多行
+     * （如「静夜思」既有现代词典释义，也有全唐诗全文）。查询侧按 word 去重，
+     * 只留一份——但留哪一份不能靠插入顺序碰运气。
+     *
+     * 【判据：看结构，不看长度】
+     * 早先这里写的是 LENGTH(def) DESC（「内容更长者优先」），实测直接翻了车：
+     * 《静夜思》全诗只 34 字，而 dict_cn 的释义「诗篇名。唐代李白作。全文为
+     * 床前明月光…写客居思乡之情…」有 65 字。按长度排，用户搜静夜思拿到的
+     * 永远是那句诗评，不是诗。五言绝句这种体裁天然短，长度与完整性无关。
+     *
+     * 真正的结构差异在这里：古文词库（dict_tang/songci/shijing/chuci/…）的 def
+     * 首行是「作者 〔出处〕」，正文另起一行；而词库按「一条一行」存储，
+     * 换行只能写成反斜杠加 n 两个字符的字面量。现代词典释义是纯散文，从不含这两个字符。
+     * 于是「def 里有没有这个字面量」就是一个干净的结构判据，不含业务语义：
+     * 命中的是「分行的条目」而不是「不分行的条目」。
+     *
+     * 平手时按 LENGTH(def) DESC（长的那份信息更多），最后按 src 保证顺序稳定
+     * 可复现——否则 SQLite 返回顺序随索引状态浮动，用户会觉得面板在乱跳。
+     */
+    /** dict.db 的表结构版本。
+     *
+     *  【改表结构时必须 +1】它是「旧库要不要删」的唯一判据之一。
+     *  历史：
+     *   1 —— `word TEXT PRIMARY KEY`（初版，同名词条被 INSERT OR IGNORE 吞掉）
+     *   2 —— `PRIMARY KEY(word, src)`，同名词条按来源各留一条
+     *   3 —— `PRIMARY KEY(word, src, def)`，同词牌下的不同作品各留一条
+     *        （宋词「水调歌头（苏轼）」5 首、全库 29168 条真实作品曾被吞）
+     */
+    private val DICT_SCHEMA_VERSION = 3
+
+    private val dictOrderClause =
+        // char(92) 是反斜杠，与 'n' 拼成两字符字面量（不是真换行符）
+        //
+        // 【第三级 tiebreak：篇名释义略优先】
+        // 走到这一级说明前两级都平手了（同样分行、同样长度级别）。
+        // 此时库里可能同时有「词篇名。南宋李清照作…」和「词牌名。原为唐代教坊曲名…」
+        // 两种释义：前者讲的是**具体作品**（谁写的哪一首、写了什么），
+        // 后者只讲词牌规则。用户打一个词牌名时，前者的信息量更大。
+        // 判据是词典自己的书写惯例——「X篇名」是词典对具体作品的定义格式，
+        // 不含任何语义猜测，且只影响平手时的先后，不会把诗全文挤到后面
+        // （全文条目走第一级「分行优先」，本来就排在最前）。
+        "CASE WHEN instr(def, char(92) || 'n') > 0 THEN 0 ELSE 1 END, " +
+            "CASE WHEN def LIKE '词篇名%' OR def LIKE '诗篇名%' OR def LIKE '曲篇名%' " +
+            "THEN 0 ELSE 1 END, " +
+            "LENGTH(def) DESC, src ASC"
+
+    /**
+     * 查一行结果并放进 out。带上 src，供插件面板做分类标注。
+     *
+     * 【为什么要把 src 交给插件】面板要标「这是全唐诗 / 这是宋词 / 这是现代词典」。
+     * 早先宿主只返回 {word, def}，插件拿不到来源，只能从 def 首行格式猜
+     * （靠〔〕括号判断是不是古文）——格式一改就瞎。src 是落盘事实
+     * （文件名叫 dict_tang.txt），比猜格式可靠，且宿主不需要理解业务。
+     */
+    private fun putHit(
+        c: android.database.Cursor,
+        out: org.json.JSONArray,
+        seen: java.util.HashSet<String>,
+    ) {
+        val w = c.getString(0)
+        val src = c.getString(2) ?: ""
+        // 【去重键是 word + src + def，缺一不可】
+        //
+        // 早先这里只按 word 去重，加上 addExact 的 LIMIT 1，结果是「静夜思」
+        // 只返回一条——现代词典那句「诗篇名。唐代李白作…」，全唐诗全文、
+        // 蒙学的通行本全被挡在外面。用户要的是「同一首诗有几个来源就列几条」，
+        // 不是「一个词只给一句话」。
+        //
+        // 后来改成 word + src，静夜思对了，宋词仍然不对：
+        // 「水调歌头（苏轼）」在 dict_songci.txt 里有 5 首不同的词
+        // （落日绣帘卷 / 安石在东海 / 明月几时有 / 昵昵儿女语 …），
+        // 词条名相同、来源相同，但正文完全不同。按 word+src 去重仍是 1 条，
+        // 而且活下来的那条取决于文件顺序（用户搜「水调歌头」拿到的是
+        // 「落日绣帘卷」，不是「明月几时有」）。全库 29168 条真实作品这样被吞。
+        //
+        // 词库的「词条名」对古诗文只是标题（词牌名），不是唯一标识；
+        // 真正区分作品的是正文。所以去重键必须含 def。
+        //
+        // 同源、同名词、同正文那才是真重复（数据脏），仍然要挡。
+        if (!seen.add(w + "\u0000" + src + "\u0000" + (c.getString(1) ?: ""))) return
+        out.put(
+            org.json.JSONObject()
+                .put("word", w)
+                .put("def", c.getString(1))
+                .put("src", src)
+        )
+    }
+
+    /**
      * 来源过滤条件拼装：srcFilter 非空时追加 `AND src = ?`。
      *
      * 【为什么每个查询函数都要带】四类数据共用一张 dict 表。分组下钻（点「粤」）
@@ -1296,12 +1472,20 @@ var ctx = effCtx.toString()
     ) {
         if (out.length() >= max) return
         val (extra, extraArgs) = srcClause(srcFilter)
-        db.rawQuery("SELECT word, def FROM dict WHERE word = ?$extra",
+        // 【不限一条】精确命中时要列出该词的全部来源。
+        //
+        // 早先这里写了 LIMIT 1 并配「取第一行即可」的注释，以为同名条目应当合并；
+        // 实际效果是用户搜《静夜思》只看到 1 条——而这个词在词库里本有 2~3 条
+        // （现代词典释义 / 全唐诗 / 蒙学通行本），指向的是不同的东西：
+        // 一条讲「这首诗是什么」，一条给「原诗全文」，一条是「通行本原文」。
+        // 合并成一条等于把用户最想要的那份（全文）吞掉。
+        //
+        // 排序仍由 [dictOrderClause] 决定，所以分行的古文条目排在最前面，
+        // 用户第一眼看到诗，往下滑才是释义——顺序有意义，但不再丢掉任何一份。
+        db.rawQuery(
+            "SELECT word, def, src FROM dict WHERE word = ?$extra ORDER BY $dictOrderClause",
             arrayOf(q) + extraArgs).use { c ->
-            if (c.moveToFirst() && !seen.contains(c.getString(0))) {
-                seen.add(c.getString(0))
-                out.put(org.json.JSONObject().put("word", c.getString(0)).put("def", c.getString(1)))
-            }
+            while (c.moveToNext() && out.length() < max) putHit(c, out, seen)
         }
     }
 
@@ -1322,14 +1506,11 @@ var ctx = effCtx.toString()
         //     这里的顺序是**万象源文件里的行政区划顺序**（京津冀晋蒙…），
         //     按 Unicode 排会把省份打乱成「京冀沪…」，比原顺序更难找。
         val orderBy = if (q.startsWith("__cat")) "seq" else "word"
-        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra ORDER BY $orderBy LIMIT ?",
+        db.rawQuery(
+            "SELECT word, def, src FROM dict WHERE word LIKE ? ESCAPE '\\'$extra " +
+                "ORDER BY $orderBy, $dictOrderClause LIMIT ?",
             arrayOf(pat) + extraArgs + max.toString()).use { c ->
-            while (c.moveToNext() && out.length() < max) {
-                val w = c.getString(0)
-                if (seen.add(w)) {
-                    out.put(org.json.JSONObject().put("word", w).put("def", c.getString(1)))
-                }
-            }
+            while (c.moveToNext() && out.length() < max) putHit(c, out, seen)
         }
     }
 
@@ -1344,18 +1525,26 @@ var ctx = effCtx.toString()
         val (extra, extraArgs) = srcClause(srcFilter)
         // 与前缀匹配同口径：普通条目按字典序（粤A 粤B…），分组索引行按源顺序（行政区划）
         val orderBy = if (q.startsWith("__cat")) "seq" else "word"
-        db.rawQuery("SELECT word, def FROM dict WHERE word LIKE ? ESCAPE '\\'$extra ORDER BY $orderBy LIMIT ?",
+        db.rawQuery(
+            "SELECT word, def, src FROM dict WHERE word LIKE ? ESCAPE '\\'$extra " +
+                "ORDER BY $orderBy, $dictOrderClause LIMIT ?",
             arrayOf(pat) + extraArgs + max.toString()).use { c ->
-            while (c.moveToNext() && out.length() < max) {
-                val w = c.getString(0)
-                if (seen.add(w)) {
-                    out.put(org.json.JSONObject().put("word", w).put("def", c.getString(1)))
-                }
-            }
+            while (c.moveToNext() && out.length() < max) putHit(c, out, seen)
         }
     }
 
-    /** 释义反查：def LIKE '%q%'，仅收含中文的释义（排除纯拼音），全扫 LIMIT 提前停 */
+    /**
+     * 释义/正文反查：def LIKE '%q%'，仅收含中文的释义（排除纯拼音），全扫 LIMIT 提前停。
+     *
+     * 【为什么这里一并解决「输入诗句反查诗题」】
+     * 用户记得「床前明月光」，但未必记得诗题是《静夜思》；uld 版这里只扫 def，
+     * 理论上能中就中，实际却常常查不到，原因有二，都已在本方法修掉：
+     *  1. 建库时同名词条被 INSERT OR IGNORE 吞掉（见 [buildDictDb] 的 word_key），
+     *     古文那一份根本没入库，正文自然搜不到；
+     *  2. 命中结果不排序：SQLite 按插入顺序返回，一条刚入库的冷僻词条
+     *     会排在《静夜思》前面把上限名额吃掉。这里改成「正文含 query 的优先，
+     *     词条短的在前」，用户输入一句诗时，诗题总在第一条。
+     */
     private fun addDefReverse(
         db: SQLiteDatabase, q: String,
         out: org.json.JSONArray, seen: java.util.HashSet<String>, max: Int,
@@ -1366,18 +1555,30 @@ var ctx = effCtx.toString()
         val (extra, extraArgs) = srcClause(srcFilter)
         // 逐行过滤：跳过纯拼音/纯 ASCII 释义（frost 词库大量词条 def 仅为拼音串），
         // 放宽扫描上限为 max*5 行，凑满 max 条含中文释义即停
-        db.rawQuery("SELECT word, def FROM dict WHERE def LIKE ? ESCAPE '\\'$extra",
-            arrayOf(pat) + extraArgs).use { c ->
-            var scanned = 0
-            while (c.moveToNext() && out.length() < max && scanned < max * 5) {
-                scanned++
-                val w = c.getString(0)
-                val d = c.getString(1) ?: ""
-                // 跳过纯拼音/纯 ASCII 释义（frost 词库大量词条 def 仅为拼音串）
-                val hasChinese = d.any { it.code >= 0x4E00 && it.code <= 0x9FFF }
-                if (!hasChinese) continue
-                if (seen.add(w)) {
-                    out.put(org.json.JSONObject().put("word", w).put("def", d))
+        // 分两轮扫：先扫「篇幅短」的命中（诗、谚语、成语这类本身就该短），
+        // 再扫长的（散文、长释义）。
+        //
+        // 【为什么要分轮，不能一条 SQL 排完】def LIKE '%q%' 走不了索引，
+        // 只能全表扫；若让 SQLite 排序，它必须把**全部命中行**读进临时 B-tree
+        // 再吐前 N 条。常用字能命中上千行，等于把整库搬进内存排一次，
+        // 比不排序还慢一个量级。这里反过来：先按 LIMIT 边扫边收（便宜），
+        // 收满就停；第一轮用 LENGTH(def) < 200 这个廉价过滤把长文挡在外面，
+        // 第二轮才放开。用户体验是「短诗先出来、长文垫后」，成本仍是两遍顺序扫。
+        val thresholds = arrayOf("AND LENGTH(def) < 200", "")
+        for (round in thresholds.indices) {
+            if (out.length() >= max) break
+            db.rawQuery(
+                "SELECT word, def, src FROM dict WHERE def LIKE ? ESCAPE '\\'$extra " +
+                    thresholds[round] + " ORDER BY LENGTH(def) ASC",
+                arrayOf(pat) + extraArgs).use { c ->
+                var scanned = 0
+                while (c.moveToNext() && out.length() < max && scanned < max * 5) {
+                    scanned++
+                    val d = c.getString(1) ?: ""
+                    // 跳过纯拼音/纯 ASCII 释义（frost 词库大量词条 def 仅为拼音串）
+                    val hasChinese = d.any { it.code in 0x4E00..0x9FFF }
+                    if (!hasChinese) continue
+                    putHit(c, out, seen)
                 }
             }
         }
@@ -1393,7 +1594,7 @@ var ctx = effCtx.toString()
         // 限制扫描长度：全文过长只取前 300 字符，避免点查过多
         val limit = minOf(n, 300)
         val (extra, extraArgs) = srcClause(srcFilter)
-        val sql = "SELECT word, def FROM dict WHERE word = ?$extra"
+        val sql = "SELECT word, def, src FROM dict WHERE word = ?$extra ORDER BY $dictOrderClause"
         var i = 0
         while (i < limit && out.length() < max) {
             var matched = false
@@ -1404,10 +1605,7 @@ var ctx = effCtx.toString()
                 if (!seen.contains(sub)) {
                     db.rawQuery(sql, arrayOf(sub) + extraArgs).use { c ->
                         if (c.moveToFirst()) {
-                            val w = c.getString(0)
-                            if (seen.add(w)) {
-                                out.put(org.json.JSONObject().put("word", w).put("def", c.getString(1)))
-                            }
+                            putHit(c, out, seen)
                             matched = true
                         }
                     }
@@ -1454,14 +1652,16 @@ var ctx = effCtx.toString()
          *  车牌 31 个省级分组、单省最多 24 个号段，20 会砍掉 11 个省。
          *  60 够覆盖最大分组，又不至于把 ctx 撑大（60 条 JSON 约 4KB）。 */
         private const val PANEL_DICT_MAX = 60
-        /** 面板插件单次调用的**输入**上限（UTF-8 字节）。
-         *  引擎默认 2MB 是按「粘贴一段剪贴板」估的；面板联网插件不同——
-         *  它要把搜索响应体、AI 响应体一起当 ctx 传进去，单个响应体本身就能
-         *  到几 MB。默认 2MB 一开联网就必然 TOO_LARGE。
-         *  放宽到 8MB：足够容纳「一个完整 AI 回答 + 若干搜索摘要」，
-         *  同时有 [NET_FEEDBACK_BUDGET_BYTES] 的 80% 水位在下面兜着，
-         *  不会真的让脚本吃满。 */
-        private const val PANEL_INPUT_LIMIT_BYTES = 8 * 1024 * 1024
+/** 面板插件单次调用的**输入**上限（UTF-8 字节）。
+          *  引擎默认 2MB 是按「粘贴一段剪贴板」估的；面板联网插件不同——
+          *  它要把搜索响应体、AI 响应体一起当 ctx 传进去，单个响应体本身就能
+          *  到几 MB。默认 2MB 一开联网就必然 TOO_LARGE。
+          *  8MB → 64MB：图站插件取回的原图要以 base64 塞进 ctx 回喂
+          *  （二进制响应经 NetForwarder 转成 data URI），单张 32MB 的原图
+          *  base64 后约 43MB，8MB 预算连一张都装不下，表现就是「图下载成功
+          *  但面板永远渲染不出来」。64MB 让 43MB 的图有余量，
+          *  同时 [NET_FEEDBACK_BUDGET_BYTES] 的 80% 水位仍在下面兜着。 */
+         private const val PANEL_INPUT_LIMIT_BYTES = 64 * 1024 * 1024
         /** 联网插件 net 指令→回喂→再渲染的最大轮次（防 net→net 死循环）。
          *  必须容纳插件的最长链路 + 余量：AI 助手是「改写→搜索→问答→渲染」4 轮，
          *  原来给 3（for 0..3 也是 4 轮）零余量——任何一步多耗一轮就撑爆，

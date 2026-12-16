@@ -169,6 +169,36 @@ object PluginPipeline {
     fun shouldTrip(pluginId: String): Boolean =
         statsOf(pluginId).consecutiveFailures >= TRIP_THRESHOLD
 
+    /**
+     * 从备份导入统计（数据管理页的「恢复」用）。
+     *
+     * 【为什么是「覆盖」而不是「累加」】统计描述的是「这台设备上这个插件用过多少次」。
+     * 恢复备份的场景是换机或重装——用户期待看到的是旧机的数字被搬过来，
+     * 而不是两份相加（那会凭空翻倍）。所以直接覆盖。
+     *
+     * 覆盖的只是累计值；consecutiveFailures 归零是必须的：它是本次运行期内的
+     * 熔断依据，恢复一份带失败记忆的统计会让插件一上来就是 Tripped。
+     */
+    fun importStats(
+        pluginId: String,
+        calls: Long,
+        failures: Long,
+        totalMillis: Long,
+        lastError: String?,
+    ) {
+        synchronized(statsLock) {
+            val next = PluginRuntimeStats(
+                calls = calls.coerceAtLeast(0),
+                failures = failures.coerceAtLeast(0),
+                consecutiveFailures = 0,
+                totalMillis = totalMillis.coerceAtLeast(0),
+                lastError = lastError,
+            )
+            statsMap[pluginId] = next
+            persist(pluginId, next)
+        }
+    }
+
     private fun recordStats(pluginId: String, elapsedMs: Long, error: Throwable? = null) {
         synchronized(statsLock) {
             val s = statsMap[pluginId] ?: readPersisted(pluginId) ?: PluginRuntimeStats()

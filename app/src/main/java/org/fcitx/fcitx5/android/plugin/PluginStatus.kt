@@ -105,6 +105,19 @@ data class PluginManifest(
      */
     val rimeLua: List<RimeLuaDict.Spec> = emptyList(),
     /**
+     * 声明「粘贴前先把短链展开成真实地址」。
+     *
+     * 【为什么由插件声明，而实现放在宿主】短链展开必须发一次 HTTP 只读 Location，
+     * 而 QuickJS 脚本层没有网络能力（联网只能靠 net 指令，只有面板/probe 两条路径
+     * 会处理），粘贴管线是 100ms 级的同步链，塞不进一次往返。所以宿主做实现
+     * （[ShortLinkResolver]），插件只声明「我要这个能力」——宿主不认识任何插件 id。
+     *
+     * 【开关语义】展开只在插件处于 Enabled 时生效：用户关掉插件，短链就不再被改写，
+     * 与它其它能力一起停用。安全底线（只跟一跳、只改文本不访问目标、域名白名单）
+     * 写在 [ShortLinkResolver] 里，插件无法绕过。
+     */
+    val shortLink: Boolean = false,
+    /**
      * 「更多」面板里由本插件接管、要在外面隐去的引擎条目。
      *
      * 【为什么需要】万象这类方案会把 schema 的 switches（上下文重排、简码、
@@ -125,6 +138,25 @@ data class PluginManifest(
      * 不会出现「两处都找不到」的悬空状态。
      */
     val statusAreaHide: List<String> = emptyList(),
+
+    /**
+     * 本插件接管的命令名（`.calc` `/天气` `。dw` 里的那一段），如 `["calc","c"]`。
+     *
+     * 【为什么命令名由插件声明，而不是宿主内置一张表】宿主不认识 `calc` `weather` `dw`
+     * ——那是插件自己的业务。插件换一套别名、加一个新命令，都不该等宿主发版。
+     * 宿主只做三件通用的事：剥前缀、切参数、按声明匹配到插件
+     * （[CommandRouter]），然后**把剥干净的参数交给插件**——插件拿到的
+     * `ctx.cmd` / `ctx.arg` / `ctx.argv` 里不含 `.` 也不含命令名。
+     *
+     * 【为什么宿主剥而不是插件剥】沙箱里没有 `require`，公共切分函数没法共享，
+     * 每个插件各写一遍的结果就是同一句 `.天气 北京` 在不同插件里行为不同
+     * （`.天气北京` 支不支持、全角空格算不算分隔符）。这类差异对用户是纯粹的困惑，
+     * 所以规则只能有一份，且在宿主。
+     *
+     * 匹配对整个词做大小写不敏感的全等比较，不做前缀匹配 —— `.calc2` 不该命中 `calc`。
+     * 多个插件声明同一别名时按「声明了更长别名的优先」，同长按注册序先到先得。
+     */
+    val commands: List<String> = emptyList(),
 )
 
 /**
@@ -286,6 +318,15 @@ data class PluginSetting(
  * （引擎列表要按当前选中的 engine 拉）。
  */
 data class PluginOptionSource(
+    /**
+     * 归属插件 id——「这次请求记在谁名下」。
+     *
+     * 【为什么连纯数据类也要带它】拉选项是宿主代插件发出的网络请求，
+     * 必须过 NetForwarder 的联网开关、落审计日志，两件事都离不开插件 id。
+     * 以前不带，是因为宿主代发请求不经过任何权限检查——漏洞本身就是
+     * 「数据里没有这个字段，代码想检查也无从查起」。
+     */
+    val pluginId: String,
     /** 请求地址，支持 `{设置键}` 占位 */
     val url: String,
     /** 附加请求头，值支持 `{设置键}` 占位 */
@@ -325,7 +366,33 @@ data class PluginInfo(
     val stats: PluginRuntimeStats,
     val source: PluginSourceKind,
 )
-enum class PluginSourceKind { External, Script, Aidl }
+/**
+ * 插件来源。
+ *
+ * 【为什么区分 External 与 Native】两者对用户是同一件事（都是插件、都能开关、
+ * 都在「更多」面板里），但对宿主是两套实现：外部插件读磁盘上的 .meng 目录、
+ * 由 QuickJS 执行；原生插件是编进 dex 的 Kotlin 类，随 APK 就存在。
+ * 三条差异必须能表达出来（列表页标「内置」、拒绝被同名包覆盖、不允许卸载），
+ * 所以来源是 [PluginInfo] 的一个字段，而不是各处散落的 if。
+ */
+enum class PluginSourceKind {
+    /** 用户从外部 .meng 安装（files/plugins/<id>/），可卸载、可被新版覆盖 */
+    External,
+    /**
+     * 随 APK 内置的原生插件（[org.fcitx.fcitx5.android.plugin.native.NativePlugins]）。
+     *
+     * 【为什么它不需要一个磁盘目录】实现是 Kotlin 类，代码在 dex 里。
+     * 它可能带数据文件（素材/词库），那些走 assets 同步落到数据目录，
+     * 但「插件本体」不是磁盘上的一份脚本——这正是它与 External 的本质区别。
+     *
+     * 【不可卸载、不可被覆盖】删掉它等于删掉宿主自己的一段功能，
+     * 重装应用才会回来；外部同名包也不能顶掉它（否则内置版就成了摆设）。
+     * 用户想让位给第三方版本，正确做法是停用内置那个，而不是覆盖。
+     */
+    Native,
+    Script,
+    Aidl,
+}
 /** 插件来源抽象：一期 ExternalSource（.meng 独立安装包）；二期 ScriptSource；三期 AidlSource */
 interface PluginSource {
     val kind: PluginSourceKind

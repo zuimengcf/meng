@@ -65,11 +65,27 @@ class TitleUi(override val ctx: Context, theme: Theme) : Ui {
         titleText.text = title
     }
 
-    fun addExtension(view: View, showTitle: Boolean, anchorStart: Boolean = false) {
+    /**
+     * 显式设置返回键可见性。
+     *
+     * 【为什么不能只靠 addExtension 里那一行】addExtension 只在窗口提供了
+     * 扩展视图时才被调用。而多数窗口（插件面板、选择器）根本不提供扩展视图，
+     * 那样返回键的可见性就永远停在上一个窗口留下的值——
+     * 「先开过一次选择器（showTitle=false → 返回键隐藏），之后所有插件面板都没返回键」，
+     * 就是这个状态残留造成的。可见性必须每个窗口进来时重设一次。
+     */
+    fun setBackButtonVisible(visible: Boolean) {
+        backButton.isVisible = visible
+    }
+
+
+    fun addExtension(view: View, showTitle: Boolean, anchorStart: Boolean = false, showBack: Boolean = showTitle) {
         if (extension != null) {
             throw IllegalStateException("TitleBar extension is already present")
         }
-        backButton.isVisible = showTitle
+        // 返回键与标题多数时候同进同退；插件面板是反例（无标题、必须有返回键），
+        // 所以允许单独传入。默认仍是 showTitle，其余调用点行为不变。
+        backButton.isVisible = showBack
         titleText.isVisible = showTitle
         extension = view
         root.run {

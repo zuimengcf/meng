@@ -106,7 +106,12 @@ object MttsTtsClient {
             try {
                 val url = URL(urlOf(cfg, text, speed, pitchRatio))
                 android.util.Log.i(TAG, "mtts GET ${url.toString().take(240)}")
-                conn = (url.openConnection() as HttpURLConnection).apply {
+                // TTS 是宿主自身功能（用户点「朗读」），没有插件身份：
+                // pluginId 传 null → 只听代理总开关。在必须经代理出网的环境里，
+                // 朗读同样需要通，否则「文本能发出去、声音出不来」很难解释。
+                conn = (org.fcitx.fcitx5.android.plugin.NetProxySettings.open(
+                    org.fcitx.fcitx5.android.utils.appContext, null, url
+                ) as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS

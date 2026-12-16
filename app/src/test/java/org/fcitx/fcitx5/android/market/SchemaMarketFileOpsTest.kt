@@ -269,9 +269,16 @@ class SchemaMarketFileOpsTest {
             checked = true,
         )
         assertTrue(SchemaMarketFileOps.hasUpdate("git·a1b2c3d", nextCommit, "git:a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c"))
-        // 旧版安装未记录指纹：回退版本号比对（仍是 git·短SHA，可比对）
-        assertFalse(SchemaMarketFileOps.hasUpdate("git·a1b2c3d", ice))
-        // 旧版安装记录为 git·main 这类无版本信息标签：判定有新版本
+        // 旧版安装未记录指纹：内容是否最新**无法确认**，一律视为可更新。
+        //
+        // 【为什么不再按版本号回退比对】这是 0.4.4 的有意改动：git 源的版本号
+        // 字符串（`git·a1b2c3d`）只够给人看，它无法证明「本地文件内容」等于
+        // 远端那次 commit —— 用户可能手动改过 yaml，或者从别的渠道装过同名的包。
+        // 拿字符串相等就判定「不用更新」，赌的是内容也没变，赌错就是长期收不到更新。
+        // 反过来多提示一次更新的代价只是重装一遍，且装完即记录指纹，之后判据恢复精确。
+        // 因此这里两种旧记录（`git·短SHA` / `git·main`）都判为可更新。
+        assertTrue(SchemaMarketFileOps.hasUpdate("git·a1b2c3d", ice))
+        // 旧版安装记录为 git·main 这类无版本信息标签：同样判可更新
         assertTrue(SchemaMarketFileOps.hasUpdate("git·main", ice))
         // 无日期时回退短 SHA 展示
         val noDate = SchemaMarketFileOps.sourceWithGitHead(

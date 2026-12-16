@@ -138,6 +138,10 @@ dependencies {
     // 而算法核心 com.google.zxing:core 一直在发版。本项目不需要相机外壳。
     implementation(files("libs/zxing-core-3.5.4.jar"))
     testImplementation(libs.junit)
+    // 本地 JVM 单测里 android.jar 的 org.json 是空壳（调用即 "Stub!"），
+    // 而原生插件的面板模型/规则表全是 JSON 产物 —— 引入真实实现才能断言。
+    // 生产运行时走系统自带 org.json，不受影响（仅 testImplementation）。
+    testImplementation(libs.json)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.androidx.lifecycle.testing)

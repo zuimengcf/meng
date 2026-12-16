@@ -46,6 +46,29 @@ object PluginIcons {
     /** 插件自带图标的固定文件名（包根目录，与 manifest.json 同级） */
     const val ENTRY_ICON = "icon.xml"
 
+    /**
+     * 插件自带图标的**位图**形态（包根目录 `icon.png`）。
+     *
+     * 【为什么除了 icon.xml 还要留一条 PNG 路】
+     * `icon.xml` 必须交给 `android.util.Xml` 解析成 `VectorDrawable`，
+     * 这是**外部输入**：pathData 里任何一处不合法（含只对 aapt 合法、
+     * 对运行时解析器不合法的写法）、`fillColor` 里一个解析不到的资源引用，
+     * 都会让整个解析抛异常。而 `loadOwn` 全程 runCatching —— 异常被吞掉、
+     * 返回 null、静默退回内置图，**用户只看到图标没变，宿主一个提示都不给**。
+     * 这类失败在没有 root 的机器上几乎无法定位。
+     *
+     * PNG 走 `BitmapFactory.decodeFile`：不解析 XML、不查资源表、不依赖
+     * VectorDrawable 的兼容层，只要字节是张能解码的图就一定成功。
+     * 所以 PNG 优先级高于 XML —— 想自定义图标的插件用 PNG，永远不会踩解析坑。
+     *
+     * PNG 不需要额外安装逻辑：`MengPackage.IMAGE_ENTRY` 早就把 `.png` 列入白名单，
+     * 安装时整份流式拷到插件目录根，与 icon.xml 同级。
+     */
+    // 顺序 = 优先级：icon.xml（矢量，任意缩放清晰）优先，icon.png 兜底。
+    // 两者都在插件包内、都算「外置图标」，只是解码方式不同：
+    // xml 走 pull parser（必须开 namespace，见 loadOwn），png 走 BitmapFactory。
+    private val OWN_ICON_FILES = listOf(ENTRY_ICON, "icon.png")
+
     /** 内置图标的命名模板：{名字} → drawable/ic_baseline_{名字}_24 */
     private const val BUILTIN_FMT = "ic_baseline_%s_24"
 
@@ -100,11 +123,14 @@ object PluginIcons {
         return byName(icon)
     }
 
-    /** 插件自带图标文件是否存在（且体积合法） */
+    /** 插件是否自带图标（任一格式存在且体积合法即算） */
     fun hasOwn(pluginId: String?): Boolean {
         if (pluginId.isNullOrBlank()) return false
-        val f = File(File(appContext.filesDir, "plugins/$pluginId"), ENTRY_ICON)
-        return f.isFile && f.length() in 1..MAX_ICON_BYTES
+        val dir = File(appContext.filesDir, "plugins/$pluginId")
+        return OWN_ICON_FILES.any { name ->
+            val f = File(dir, name)
+            f.isFile && f.length() in 1..MAX_ICON_BYTES
+        }
     }
 
     /**
@@ -119,24 +145,68 @@ object PluginIcons {
         loadOwn(ctx, pluginId) ?: ContextCompat.getDrawable(ctx, byName(icon))
 
     /**
-     * 加载插件自带图标。任何异常都吞掉返回 null（=退回内置图）。
+     * 加载插件自带图标：按 [OWN_ICON_FILES] 的顺序逐个尝试，第一个成功的胜出。
+     *
+     * 【为什么是「逐个尝试」而不是「挑一个」】两种格式各有独立的失败可能
+     * （xml 解析异常 / png 解码失败）。只挑第一个存在的文件，一旦它坏了
+     * 就整条外置链路失败、直接摔回内置图——明明是外置图标的权益，
+     * 却被一个坏文件否决。逐个回退让「另一个文件」还有机会。
+     *
+     * 全部失败才返回 null（调用方转内置名）。所有异常吞掉：坏图标等于没图标，
+     * 但绝不让插件列表整页崩。
      */
     fun loadOwn(ctx: Context, pluginId: String?): Drawable? {
-        if (!hasOwn(pluginId)) return null
-        val f = File(File(ctx.filesDir, "plugins/${pluginId!!}"), ENTRY_ICON)
-        return runCatching {
-            // VectorDrawable 的 XML 与内置同宗，但它在插件目录里，无法用
-            // Resources.getDrawable（没有资源 id），只能自己解析。
-            //
+        if (pluginId.isNullOrBlank()) return null
+        val dir = File(ctx.filesDir, "plugins/$pluginId")
+        for (name in OWN_ICON_FILES) {
+            val f = File(dir, name)
+            if (!f.isFile || f.length() !in 1..MAX_ICON_BYTES) continue
+            val d = runCatching { decodeIcon(ctx, f) }.getOrNull()
+            if (d != null) return d
+        }
+        return null
+    }
+
+    /** 按扩展名解码单个图标文件；失败返回 null（由 loadOwn 继续试下一个） */
+    private fun decodeIcon(ctx: Context, f: File): Drawable? =
+        if (f.name.endsWith(".png", ignoreCase = true)) {
+            // 位图：交给 BitmapFactory，不经过 XML 解析器。
+            // 【为什么必须手动定尺寸】decode 出来的 bitmap 的 density 是
+            // DENSITY_NONE，BitmapDrawable 会把它按「原始像素」算固有尺寸，
+            // 192px 的图塞进 24dp 的图标槽会大得离谱。这里统一缩到
+            // 24dp 对应的实际像素（density * 24），并把 density 标成屏幕密度，
+            // 于是固有尺寸恰好是 24dp——与内置 vector 的 24dp 完全一致。
+            val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                ?: return null
+            val dm = ctx.resources.displayMetrics
+            val target = (24 * dm.density).toInt().coerceAtLeast(1)
+            val scaled = if (bmp.width == target && bmp.height == target) bmp
+            else android.graphics.Bitmap.createScaledBitmap(bmp, target, target, true)
+            android.graphics.drawable.BitmapDrawable(ctx.resources, scaled).apply {
+                setTargetDensity(dm)
+            }
+        } else {
+            // Vector：插件自绘图标的原始形态。
             // 【为什么先读成字符串再喂解析器】FileInputStream 直接交给 setInput 时，
             // 解析完没人关这个流——每次刷新插件列表就漏一个 fd。先整体读进来
             //（图标就几 KB）再交给 StringReader，流立刻可用 use 关掉。
             val text = f.readText()
             val parser = android.util.Xml.newPullParser()
+            // 【关键】必须显式打开命名空间处理。
+            //
+            // 不开这个特性时，`android:width` 这类带前缀的属性会被报成
+            // **带前缀的原始名（"android:width"）**，而 VectorDrawable 的
+            // inflate 是按不带前缀的 "width" 去属性表里找的——一个都匹配不上，
+            // 于是 width/height/pathData 全部读成空，抛异常。
+            // loadOwn 全程 runCatching，异常被吞成 null，静默退回内置图，
+            // 用户只看到「图标没变」，日志里什么都没有。
+            // 这就是外置 icon.xml 一直不生效的真正原因。
+            parser.setFeature(
+                org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_NAMESPACES, true
+            )
             parser.setInput(java.io.StringReader(text))
-            Drawable.createFromXml(ctx.resources, parser) ?: return null
-        }.getOrNull()
-    }
+            Drawable.createFromXml(ctx.resources, parser)
+        }
 
     /** 给 Drawable 上色（自带图与内置图统一处理，避免深色主题下看不见） */
     fun tint(d: Drawable, color: Int): Drawable =

@@ -73,22 +73,12 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             it.activateAction(action.id)
         }
     }
-
     // ===== 插件快速开关（「更多」面板）=====
-    // 每次状态刷新重算：已安装插件各一格，active 反映当前启用状态。
-    // 点击弹菜单：开/关（独立开关，立即生效）+ 打开插件设置（跳主应用详情页）。
-    private fun pluginEntries(): Array<StatusAreaEntry> {
-        val snapshot = PluginHost.snapshot()
-        return snapshot.map { info ->
-            StatusAreaEntry.forPlugin(
-                context,
-                info.manifest.id,
-                info.manifest.name,
-                info.manifest.icon,
-                info.state == org.fcitx.fcitx5.android.plugin.PluginState.Enabled
-            )
-        }.toTypedArray()
-    }
+    // 条目统一由 StatusAreaOrder.combinedEntries 组装（插件优先 + 静态 + 引擎），
+    // 这里曾有一份私有的 pluginEntries() 逐格重建插件条目，但没有任何调用方——
+    // 与 StatusAreaOrder 里的同名函数重复，且不带 iconTint。留着只会让下一个人
+    // 误以为面板走的是这条路。删掉，唯一真相留在 StatusAreaOrder。
+
 
     private fun showPluginMenu(anchor: View, pluginId: String) {
         val enabled = PluginHost.isEnabled(pluginId)
@@ -393,10 +383,37 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
                         activateAction(entry.action)
                         true
                     }
-                    is StatusAreaEntry.Android -> if (entry.type == KeyboardPosition) {
-                        service.showKeyboardPositionMenu()
-                        true
-                    } else false
+                    is StatusAreaEntry.Android -> when {
+                        entry.type == KeyboardPosition -> {
+                            service.showKeyboardPositionMenu()
+                            true
+                        }
+                        // 【长按插件格 = 收纳】面板是用户最常用的界面，收纳入口必须在
+                        // 这里，否则「收起来」这个动作只能跑到设置里的排序页去点，
+                        // 与实际使用场景隔了一层。点按仍是正常使用（开面板/弹菜单），
+                        // 长按才是「我不常用它」，两下不冲突。
+                        entry.type == Plugin && entry.pluginId != null -> {
+                            val id = entry.pluginId
+                            val popup = PopupMenu(context, view)
+                            popup.menu.add("收进收纳（不在本面板显示）").setOnMenuItemClickListener {
+                                StatusAreaOrder.setTucked(context, entry.orderKey, true)
+                                refreshEntries()
+                                true
+                            }
+                            popup.menu.add(context.getString(R.string.plugin_open_settings)).setOnMenuItemClickListener {
+                                AppUtil.launchMainToPluginDetail(context, id)
+                                true
+                            }
+                            popupMenu?.dismiss()
+                            popupMenu = popup
+                            popup.setOnDismissListener {
+                                if (popupMenu === popup) popupMenu = null
+                            }
+                            popup.show()
+                            true
+                        }
+                        else -> false
+                    }
                 }
             }
 
