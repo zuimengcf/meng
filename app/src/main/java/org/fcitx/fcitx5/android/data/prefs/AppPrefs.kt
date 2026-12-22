@@ -433,6 +433,20 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val clipboardMaskSensitive = switch(
             R.string.clipboard_mask_sensitive, "clipboard_mask_sensitive", true
         ) { clipboardListening.getValue() }
+        /**
+         * 密码库内部快速填充开关。
+         *
+         * 【为什么要有它】系统自动填充（AutofillService）只认标了 autofillHints
+         * 的官方输入框；很多 App 的 WebView / 自绘输入框既不标 hint、也不登记
+         * autofillId，系统面板压根不会弹。这个开关打开后，键盘工具栏上会多一个
+         * 锁按钮：点开是密码库里按当前 App 排名过的条目，点一下直接填入当前
+         * 输入框——不依赖系统自动填充、不需要 App 配合。
+         *
+         * 默认开（密码库本身是用户自己建的，显示的唯一条件是有条目）。
+         */
+        val passwordQuickFill = switch(
+            R.string.password_quick_fill, "password_quick_fill", true
+        )
     }
 
     inner class Symbols : ManagedPreferenceCategory(R.string.emoji_and_symbols, sharedPreferences) {

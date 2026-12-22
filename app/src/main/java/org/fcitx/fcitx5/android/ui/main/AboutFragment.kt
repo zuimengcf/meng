@@ -33,6 +33,9 @@ class AboutFragment : PaddingPreferenceFragment() {
             addPreference(R.string.source_code, R.string.github_repo) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Const.githubRepo)))
             }
+            addPreference(R.string.source_code, R.string.plugin_repo) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Const.pluginRepo)))
+            }
             addPreference(R.string.license, Const.licenseSpdxId) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Const.licenseUrl)))
             }

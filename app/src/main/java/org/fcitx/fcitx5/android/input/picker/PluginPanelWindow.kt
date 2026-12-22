@@ -28,6 +28,7 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyActionListener
 import org.fcitx.fcitx5.android.input.pair.CARET_MARK
 import org.fcitx.fcitx5.android.input.wm.InputWindow
 import org.fcitx.fcitx5.android.plugin.CommandRouter
+import org.fcitx.fcitx5.android.plugin.MediaProgress
 import org.fcitx.fcitx5.android.plugin.NetForwarder
 import org.fcitx.fcitx5.android.plugin.NetProxySettings
 import org.fcitx.fcitx5.android.plugin.PluginHost
@@ -102,6 +103,22 @@ class PluginPanelWindow(
      * 所以：新动作开始前先取消上一条；上一条被取消后不再渲染（见下方 isActive 检查）。
      */
     private var renderJob: kotlinx.coroutines.Job? = null
+    /**
+     * 画布卡片位图缓存：url → Bitmap。
+     *
+     * 【为什么要有】预览页里改一个设置项（多图铺排、头像形状…）就要重合成一次
+     * 卡片指令表；图还是那几张，没缓存就得每点一次重下 4 张原图（每张几百 KB）。
+     * 上限 24 张，超了按插入序丢最早的一张（LinkedHashMap + removeEldestEntry）。
+     */
+    private var canvasImgCache: MutableMap<String, Bitmap> = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 24
+        }
+    )
+    /** 预览页设置抽屉是否处于展开状态（重合成后要保持展开，不然每点一下抽屉又收回去） */
+    private var previewDrawerOpen = false
+    /** 这一次 drawCanvasVia 是「重合成」（不是新卡片）→ 不要重置抽屉状态 */
+    private var drawerKeepNext = false
 
     /**
      * 标签页选中记忆：整个面板窗口生命周期内有效（跨重渲染）。
@@ -300,6 +317,39 @@ class PluginPanelWindow(
     }
 
     /**
+     * 把一段原文写进系统剪贴板（[CLIPBOARD_PREFIX] 通道）。
+     *
+     * ===== 为什么用系统 ClipboardManager 而不是插件自己的剪贴板库 =====
+     * 输入法里另有一份「剪贴板历史」（[org.fcitx.fcitx5.android.input.clipboard] 那套库），
+     * 它会把每次变化都收进库并在候选栏里列出。写它等于凭空往用户的历史里
+     * 塞一条他没复制过的东西——翻历史时满屏都是插件塞的诊断报告。
+     * 所以这里只走系统剪贴板：用户复制、去别的 App 粘贴，历史库那边
+     * 由它自己的监听逻辑决定收不收，宿主不越权替它记账。
+     *
+     * ===== 为什么要 Toast =====
+     * 这条通道**不上屏**，用户点完屏幕上看不到任何变化。没有反馈的话
+     * 他会以为没生效，然后反复点——而每点一次都要把几十 KB 重新搬一遍。
+     * 一句「已复制」是这条通道唯一的可见证据，不能省。
+     *
+     * ===== 为什么失败静默 =====
+     * 某些系统/某些前台状态下剪贴板访问会被拒（后台限制、企业策略）。
+     * 这不该让面板崩掉，也不值得弹错误——用户再点一次通常就好了。
+     */
+    private fun copyTextToClipboard(text: String) {
+        if (text.isEmpty()) return
+        val ok = runCatching {
+            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("plugin panel", text))
+            cm != null
+        }.getOrDefault(false)
+        // 文案里带上长度：用户能据此判断「是不是复制到了完整的那份」。
+        // 报告被截断时这一条最有用。
+        val msg = if (ok) "已复制（${text.length} 字）" else "复制失败：系统拒绝了剪贴板访问"
+        android.widget.Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    /**
      * ACTION 重渲染通道：点按带 ACTION_PREFIX 前缀的格子，把 JSON 参数回喂插件
      * 重新渲染（panelModel(ctxJson=…) 显式传入，绕过自动注入）。
      * AI 类插件用它实现「点按功能 → 发 net 请求（搜索→AI）→ 渲染结果」：
@@ -382,6 +432,23 @@ class PluginPanelWindow(
                 effectiveModel = root.toString()
             }
         }
+        /* 【重合成卡片】预览页里点了设置项（头像形状/多图铺排/翻译行…）之后，
+         * 宿主把插件给的那条 recompose action 再送一遍，插件按新设置重新算好
+         * 一份指令表，以模型根上的 canvasSpec 返回。这里直接重画进预览，
+         * 不走面板渲染 —— 点一下「多图：完整」，眼前这张卡立刻就是新样子。 */
+        if (effectiveModel != null && effectiveModel.isNotBlank()) {
+            val cs = runCatching {
+                org.json.JSONObject(effectiveModel).optJSONObject("canvasSpec")
+            }.getOrNull()
+            if (cs != null) {
+                // 重合成：保持设置抽屉的展开状态，不然每点一次抽屉就弹回收起。
+                // 注意 drawCanvasVia 是异步的（下载+绘制在线程里，showPngPreview 回到
+                // 主线程才跑），所以这个标记由 showPngPreview 消费，不在这里清。
+                drawerKeepNext = true
+                drawCanvasVia(cs.toString(), container)
+                return
+            }
+        }
         renderPanelModel(container, effectiveModel)
     }
 
@@ -431,6 +498,15 @@ class PluginPanelWindow(
                         // 判断放在原样替换/RAW 之前——它的首字符是 \uE013，与前缀们
                         // （\uE012 / \uE00C / \uE000）互不为前缀，靠前靠后都不会误判，
                         // 但清空是「动作」而不是「一段要上屏的文本」，理应先拦。
+                        // 写剪贴板通道：前缀之后的原文进系统剪贴板，不上屏。
+                        //
+                        // 判断放在 REPLACE_RAW / RAW 之前：三条前缀首字符分别是
+                        // \uE016 / \uE012 / \uE00C，互不为前缀，靠前靠后都不会误判；
+                        // 但它与「替换/上屏」是两种不同归宿，先拦下语义最清楚。
+                        if (raw.startsWith(CLIPBOARD_PREFIX)) {
+                            copyTextToClipboard(raw.removePrefix(CLIPBOARD_PREFIX))
+                            return@PluginPanelRenderer
+                        }
                         if (raw.startsWith(CLEAR_PREFIX)) {
                             clearEditorForPlugin()
                             return@PluginPanelRenderer
@@ -503,6 +579,12 @@ class PluginPanelWindow(
                         // 通用导出通道：EXPORT 前缀 + JSON 参数（任意插件可用，非 text-to-file 专属）
                         if (raw.startsWith(EXPORT_PREFIX)) {
                             exportVia(raw.removePrefix(EXPORT_PREFIX), container)
+                            return@PluginPanelRenderer
+                        }
+                        // 通用画布通道：前缀 + 绘制指令表（见 PluginCanvasDrawer）。
+                        // 版式由插件算好，宿主只把指令翻译成像素。
+                        if (raw.startsWith(XCARD_PREFIX)) {
+                            drawCanvasVia(raw.removePrefix(XCARD_PREFIX), container)
                             return@PluginPanelRenderer
                         }
                         // 通用写设置通道：SETTINGS 前缀 + JSON {"set":[{key,value}]}
@@ -632,18 +714,24 @@ class PluginPanelWindow(
                         // FILE 是「把这个文件交出去」（tgs 贴纸、任意附件）。
                         if (raw.startsWith(PluginPanelRenderer.FILE_COMMIT_PREFIX)) {
                             val payload = raw.removePrefix(PluginPanelRenderer.FILE_COMMIT_PREFIX)
-                            val fileName = runCatching {
-                                org.json.JSONObject(payload).optString("name", "")
+                            val relPath = runCatching {
+                                // 新写法 {"path":"assets/x.tgs"}；老写法 {"name":"x.tgs"}
+                                // 两个键都认 —— 老插件的包已经发出去了，改不了它。
+                                val o = org.json.JSONObject(payload)
+                                o.optString("path", "").ifEmpty { o.optString("name", "") }
                             }.getOrDefault("")
-                            if (fileName.isEmpty()) return@PluginPanelRenderer
-                            // 路径穿越防护：文件名不允许带路径分隔符
-                            if (fileName.contains('/') || fileName.contains('\\') ||
-                                fileName.contains("..")) {
-                                return@PluginPanelRenderer
-                            }
-                            val absPath = java.io.File(
-                                java.io.File(context.filesDir, "plugins/$pluginId"), fileName
-                            )
+                            if (relPath.isEmpty()) return@PluginPanelRenderer
+                            // 路径解析统一走 PluginFs：越界/绝对路径在那里抛，
+                            // 这里用 resolveOrNull 拿 null 就静默退出（与改造前的
+                            // 「检测到 .. / 分隔符就 return」行为一致，用户看不到报错）。
+                            //
+                            // 【为什么不再自己判 contains("..")】那种判断挡不住
+                            // `a/../b` 之外的所有形态（符号链接、编码），而 PluginFs
+                            // 用 canonicalPath 比前缀，只有一处判据。少一处手写检查，
+                            // 就少一处可能漏掉的洞。
+                            val absPath = org.fcitx.fcitx5.android.plugin.PluginFs.resolveInRoots(
+                                context, pluginId, relPath
+                            ) ?: return@PluginPanelRenderer
                             if (!absPath.isFile) {
                                 Toast.makeText(
                                     context, R.string.plugin_file_missing, Toast.LENGTH_SHORT
@@ -659,15 +747,20 @@ class PluginPanelWindow(
                             val saved = runCatching {
                                 val o = org.json.JSONObject(json)
                                 val data = o.optString("data", "")
-                                val ext = o.optString("ext", "png").lowercase()
+                                var ext = o.optString("ext", "png").lowercase()
                                     .takeIf { it == "png" || it == "jpg" || it == "jpeg" || it == "webp" } ?: "png"
                                 if (data.isEmpty()) return@runCatching null
-                                val bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
+                                var bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
                                 if (bytes.isEmpty() || bytes.size > PluginPanelRenderer.IMAGE_DATA_MAX_BYTES) {
                                     return@runCatching null
                                 }
                                 // 只收图片字节：文件头不对就拒，别让插件借这个通道写任意文件
                                 if (!looksLikeImage(bytes)) return@runCatching null
+                                // 【发图一律 png】webp 后缀接收端不认（微信/QQ 会拒），转成真 PNG
+                                if (ext == "webp" || sniffImageExt(bytes) == "webp") {
+                                    bytes = webpToPng(bytes)
+                                    ext = "png"
+                                }
                                 val dir = java.io.File(context.filesDir, "plugins/$pluginId/gen")
                                 if (!dir.isDirectory && !dir.mkdirs()) return@runCatching null
                                 // 文件名由宿主生成，插件给不了路径（无穿越面）；按内容哈希去重，
@@ -703,6 +796,17 @@ class PluginPanelWindow(
                             val o = runCatching { org.json.JSONObject(json) }.getOrNull()
                             val cap = o?.optString("cap", "").orEmpty()
                             val wantName = o?.optString("name", "").orEmpty()
+                            /* 【音乐标签】插件可给 meta:{title,artist,album}，下载落盘后
+                             * 写进 mp3 的 ID3v2 标签——接收方在聊天里看到的是歌名而不是
+                             * 一串乱码。不是 mp3 或写失败都静默跳过，不影响分享本身。 */
+                            val metaO = o?.optJSONObject("meta")
+                            val musicMeta = if (metaO != null) {
+                                org.fcitx.fcitx5.android.plugin.Id3TagWriter.Meta(
+                                    title = metaO.optString("title", ""),
+                                    artist = metaO.optString("artist", ""),
+                                    album = metaO.optString("album", ""),
+                                )
+                            } else null
                             /* 【单文件与多文件两个入口】
                              * `url` 是单文件（旧契约，音频/视频分享一直用它）；
                              * `urls` 是数组，用于「一次分享一组图」（Pixiv/X 九宫格）。
@@ -765,7 +869,7 @@ class PluginPanelWindow(
                                     } else {
                                         wantName
                                     }
-                                    val f = downloadShareMedia(context, pluginId, urls[idx], referer, nm)
+                                    val f = downloadShareMedia(context, pluginId, urls[idx], referer, nm, musicMeta)
                                     if (f != null) files.add(f)
                                 }
                                 android.os.Handler(context.mainLooper).post {
@@ -855,20 +959,37 @@ class PluginPanelWindow(
                                         conn.setRequestProperty("Referer", referer)
                                     }
                                     if (conn.responseCode !in 200..299) return@runCatching null
-                                    conn.inputStream.use { s ->
-                                        val buf = java.io.ByteArrayOutputStream()
-                                        val chunk = ByteArray(16 * 1024)
-                                        var total = 0
-                                        while (true) {
-                                            val n = s.read(chunk)
-                                            if (n < 0) break
-                                            total += n
-                                            if (total > PluginPanelRenderer.IMAGE_DATA_MAX_BYTES) {
-                                                return@runCatching null
+                                    /* 【真实进度的分母来自响应头】
+                                     *
+                                     * key 就是这次要下的地址：渲染层点图时订阅的就是 cell 里的
+                                     * imageUrl，与这里拼出 commit JSON 用的是同一个字符串，
+                                     * 两层靠它对上，不需要额外握手。
+                                     *
+                                     * Content-Length 不存在时是 -1，原样传下去：渲染层据此
+                                     * 保持不确定进度（继续转圈），不谎报百分比。 */
+                                    val expectLen = conn.contentLength.toLong()
+                                    MediaProgress.reset(url)
+                                    try {
+                                        conn.inputStream.use { s ->
+                                            val buf = java.io.ByteArrayOutputStream()
+                                            val chunk = ByteArray(16 * 1024)
+                                            var total = 0
+                                            while (true) {
+                                                val n = s.read(chunk)
+                                                if (n < 0) break
+                                                total += n
+                                                if (total > PluginPanelRenderer.IMAGE_DATA_MAX_BYTES) {
+                                                    return@runCatching null
+                                                }
+                                                buf.write(chunk, 0, n)
+                                                // 每读满一块报一次（16KB），慢网下也不会刷得过密
+                                                MediaProgress.publish(url, total.toLong(), expectLen)
                                             }
-                                            buf.write(chunk, 0, n)
+                                            buf.toByteArray()
                                         }
-                                        buf.toByteArray()
+                                    } finally {
+                                        // 成功/超限/断流都走到这，缓存不会漏到下轮
+                                        MediaProgress.finish(url)
                                     }
                                 }.getOrNull()
                                 if (bytes == null || !looksLikeImage(bytes)) {
@@ -883,12 +1004,19 @@ class PluginPanelWindow(
                                 // 落盘到插件目录 gen/，文件名按内容哈希（与 IMAGE_DATA 同规则）
                                 val dir = java.io.File(context.filesDir, "plugins/$pluginId/gen")
                                 if (!dir.isDirectory && !dir.mkdirs()) return@Thread
+                                // 【发图一律 png】webp 后缀接收端不认，转成真 PNG 再落盘
+                                var bytesOut = bytes
+                                var extOut = sniffImageExt(bytes)
+                                if (extOut == "webp") {
+                                    bytesOut = webpToPng(bytes)
+                                    extOut = "png"
+                                }
                                 val name = "gen_" + Integer.toHexString(
-                                    java.util.Arrays.hashCode(bytes)
-                                ) + "_" + bytes.size + "." + sniffImageExt(bytes)
+                                    java.util.Arrays.hashCode(bytesOut)
+                                ) + "_" + bytesOut.size + "." + extOut
                                 val f = java.io.File(dir, name)
-                                if (!f.isFile || f.length() != bytes.size.toLong()) {
-                                    f.writeBytes(bytes)
+                                if (!f.isFile || f.length() != bytesOut.size.toLong()) {
+                                    f.writeBytes(bytesOut)
                                 }
                                 android.os.Handler(context.mainLooper).post {
                                     val okImg = FcitxInputMethodService.instance?.commitImage(
@@ -926,14 +1054,17 @@ class PluginPanelWindow(
                                     org.json.JSONObject(imageName).optString("cap", "")
                                 } else ""
                             }.getOrDefault("")
-                            // 路径穿越防护：文件名不允许带路径分隔符
-                            if (imageName.contains('/') || imageName.contains('\\') ||
-                                imageName.contains("..")) {
-                                return@PluginPanelRenderer
-                            }
-                            val absPath = java.io.File(
-                                java.io.File(context.filesDir, "plugins/$pluginId"), imageName
-                            )
+                            // JSON 写法还支持 path 键（相对路径）；纯文件名仍按老语义走根目录。
+                            val relImg = if (imageName.startsWith("{")) {
+                                runCatching {
+                                    val o = org.json.JSONObject(imageName)
+                                    o.optString("path", "").ifEmpty { o.optString("name", "") }
+                                }.getOrDefault("")
+                            } else imageName
+                            // 统一走 PluginFs 解析（见 FILE 通道处的说明）
+                            val absPath = org.fcitx.fcitx5.android.plugin.PluginFs.resolveInRoots(
+                                context, pluginId, relImg
+                            ) ?: return@PluginPanelRenderer
                             val ok = FcitxInputMethodService.instance?.commitImage(
                                 absPath.absolutePath, ""
                             ) == true
@@ -1096,6 +1227,22 @@ class PluginPanelWindow(
      * 写任意文件的口子（扩展名白名单只约束后缀，不约束内容）。
      * 这里不做完整解码：解码由 BitmapFactory 在提交时做，失败自然降级。
      */
+    /**
+     * 【webp 一律转成真 PNG】插件发图给聊天应用时，.webp 这个后缀很多接收端不认，
+     * 微信/QQ 会显示成「不是图片」或直接拒发。所以发图链路一律落地成 .png。
+     *
+     * 【但只改后缀不够】把 webp 字节写成 .png 文件名，接收端按 .png 去解就得靠
+     * 猜格式，猜不到照样失败。这里解码后重新按 PNG 编码，名字和内容对得上。
+     * 解码失败（文件其实不是图）就原样返回，交给上层按原样处理。
+     */
+    private fun webpToPng(bytes: ByteArray): ByteArray = runCatching {
+        val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: return@runCatching bytes
+        val out = java.io.ByteArrayOutputStream(bytes.size)
+        val ok = bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        bmp.recycle()
+        if (ok) out.toByteArray() else bytes
+    }.getOrDefault(bytes)
     /** 按魔数推断图片扩展名（下载落盘用；looksLikeImage 已确认是位图才调用） */
     private fun sniffImageExt(b: ByteArray): String = when {
         b[0] == 0x89.toByte() && b[1] == 0x50.toByte() -> "png"
@@ -1142,6 +1289,30 @@ class PluginPanelWindow(
      * 隐藏文件；扩展名一律以魔数识别为准（不信任插件传入的扩展名，免得被
      * 注入 .html 之类）。空语义名退回原来的 gen_<哈希16>_<字节> 形式。
      */
+    /**
+     * 算一个文件的 SHA-256（小写十六进制）。
+     *
+     * 【为什么需要它】下载去重原本只看「长度相等」，那不足以证明是同一份内容：
+     * 同一作品的两张图常常落在同一个文件名上（插件的 wantName 只带标题与 id），
+     * 长度又可能碰巧相等，于是复用了旧文件 —— 用户点第二张却发出第一张。
+     * 真正的判据只能是内容本身，也就是这个哈希（下载时本来就边读边算了，
+     * 只是没拿来比）。
+     *
+     * 分块读、不整段进内存：这里要验证的是几十 MB 的视频/图包。
+     */
+    private fun sha256Of(file: java.io.File): String? = runCatching {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { ins ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
     private fun shareFileName(want: String, hex: String, total: Long, ext: String): String {
         val b = StringBuilder()
         for (c in want) {
@@ -1233,6 +1404,7 @@ class PluginPanelWindow(
         url: String,
         referer: String,
         wantName: String,
+        musicMeta: org.fcitx.fcitx5.android.plugin.Id3TagWriter.Meta? = null,
     ): java.io.File? = runCatching {
         val conn = NetProxySettings.open(context, pluginId, url) as java.net.HttpURLConnection
         conn.connectTimeout = 8_000
@@ -1249,6 +1421,18 @@ class PluginPanelWindow(
         var headLen = 0
         var total = 0L
         val md = java.security.MessageDigest.getInstance("SHA-256")
+        /* 【真实进度的分母来自响应头】
+         *
+         * 与 IMGURL 那条路径同一口径：key 就是这次要下的地址。
+         *
+         * 多图分享（urls 数组）时逐个调用本函数，每张图各自报自己的字节数，
+         * 互不干扰。渲染层订阅的 key 是格子上的 imageUrl，所以通常只有对应
+         * 那一张（一般是首图）会把弧点亮——其余几张共用同一个转圈，
+         * 报上去反而会让弧在几张图之间来回跳。宁可不报，不报比乱跳好。
+         *
+         * Content-Length 缺失时为 -1，原样传下去，渲染层据此保持不确定进度。 */
+        val expectLen = conn.contentLength.toLong()
+        MediaProgress.reset(url)
         try {
             conn.inputStream.use { s ->
                 java.io.FileOutputStream(tmp).use { out ->
@@ -1265,28 +1449,68 @@ class PluginPanelWindow(
                         total += n
                         if (total > MEDIA_SHARE_MAX_BYTES) return@runCatching null
                         out.write(chunk, 0, n)
+                        MediaProgress.publish(url, total, expectLen)
                     }
                 }
             }
         } finally {
             // 失败路径（含超限提前 return）都要把 .part 清掉
             if (tmp.isFile && tmp.length() != total) tmp.delete()
+            // 进度缓存同理：成功/超限/断流都别漏到下轮
+            MediaProgress.finish(url)
         }
         if (total <= 0) return@runCatching null
-        val ext = sniffMediaExt(head, headLen) ?: run {
+        var ext = sniffMediaExt(head, headLen) ?: run {
             tmp.delete()
             return@runCatching null
         }
+        /* 【发图一律 png】远端给的是 webp 时，很多聊天接收端不认这个后缀
+         * （微信/QQ 直接当非图片），所以解开重编成真 PNG
+         * 再落盘——只改名字不改内容，接收端照样解不开。
+         * 视频/音频不受影响，只动 webp。 */
+        if (ext == "webp") {
+            val png = webpToPng(tmp.readBytes())
+            tmp.writeBytes(png)
+            ext = "png"
+        }
         val hex = md.digest().joinToString("") { "%02x".format(it) }
-        val f = java.io.File(dir, shareFileName(wantName, hex, total, ext))
-        if (f.isFile && f.length() == total) {
-            tmp.delete()          // 已经下过同一份内容
+        /* 【去重必须验内容，不能只看长度】
+         *
+         * 原来的判据是 `f.isFile && f.length() == total`：只要同名文件长度碰巧
+         * 相等，就直接认定「已经下过同一份内容」并复用——于是把**上一张图**交了出去。
+         * 这在多图解析里极易发生：插件的 wantName 往往只带标题与作品 id
+         * （见 dreamworks 的 "1of9_标题_作品id"），同一作品的两张图落在同一个
+         * 文件名上，长度又常常接近；用户点第二张，发出去的还是第一张。
+         *
+         * 现在先比内容哈希（就是上面算的那个 SHA-256，本来只用于兜底命名）。
+         * 一致才复用；不一致说明是**另一份内容恰好同名**，不能覆盖——
+         * 覆盖会把上一条消息仍在读取的文件抽换掉（接收端会看到半截图）。
+         * 所以改用带哈希后缀的名字，两份都留着，各发各的。 */
+        val cand = java.io.File(dir, shareFileName(wantName, hex, total, ext))
+        val sameContent = cand.isFile && cand.length() == total &&
+            runCatching { sha256Of(cand) == hex }.getOrDefault(false)
+        // 同名但内容不同 → 换一个带内容指纹的名字（前 8 位就够区分，且仍看得懂原名）
+        val f = if (!cand.isFile || sameContent) {
+            cand
+        } else {
+            java.io.File(dir, shareFileName(wantName + "_" + hex.take(8), hex, total, ext))
+        }
+        val fAlreadySame = f.isFile && f.length() == total &&
+            runCatching { sha256Of(f) == hex }.getOrDefault(false)
+        if (fAlreadySame) {
+            tmp.delete()          // 真的同一份内容，复用
         } else {
             if (f.isFile) f.delete()
             if (!tmp.renameTo(f)) {
                 tmp.delete()
                 return@runCatching null
             }
+        }
+        /* 【音乐标签写在最后】去重/复用判据都基于下载原始内容（hex/total），
+         * 写标签会改字节，所以必须是这一步之后。写失败不影响分享——
+         * Id3TagWriter 内部吞异常，返回 false 而已；重复点同一首时它自己幂等。 */
+        if (musicMeta != null) {
+            org.fcitx.fcitx5.android.plugin.Id3TagWriter.apply(f, musicMeta)
         }
         f
     }.getOrNull()
@@ -1406,10 +1630,9 @@ class PluginPanelWindow(
         caption: String,
     ) {
         if (caption.isEmpty()) return
-        // 默认 "true"：manifest 未声明该键的插件保持既有行为
-        if (org.fcitx.fcitx5.android.plugin.PluginHost
-                .settingOf(pluginId, "autoCopyCaption", "true") == "false"
-        ) return
+        // 默认值只有一处来源：插件 manifest 的 defaultValue（见 PluginHost.autoCopyCaptionEnabled）。
+        // 写死 "true" 会让插件改默认值后此处不跟随，用户看到「设置关了却还在复制」。
+        if (!org.fcitx.fcitx5.android.plugin.PluginHost.autoCopyCaptionEnabled(pluginId)) return
         runCatching {
             val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                 as android.content.ClipboardManager
@@ -2039,8 +2262,8 @@ class PluginPanelWindow(
                 Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
                 return
             }
-            showPngPreview(container, bmp) {
-                writePngAndCommit(bmp, file, mime)
+            showPngPreview(container, bmp) { outBmp ->
+                writePngAndCommit(outBmp, file, mime)
                 // 预览确认后才真落盘：用户点「发出」才清，点「取消」什么都不该变——
                 // 取消时输入框里的正文还得留着给他重新调参数再排一次。
                 if (parsed?.third?.optBoolean("clear", false) == true) {
@@ -2121,6 +2344,116 @@ class PluginPanelWindow(
         }
     }
 
+    /**
+     * 通用画布通道：CANVAS 前缀 + 绘制指令 JSON → 画成位图并进面板预览。
+     *
+     * 【宿主只当一支笔】版式（配色、圆角、间距、几宫格配图）全部由插件算好，
+     * 宿主只把指令表翻译成像素（见 [org.fcitx.fcitx5.android.plugin.PluginCanvasDrawer]）。
+     * 所以「X 卡片长什么样」不会住在宿主里，下一个要画卡片的插件也不用改宿主。
+     *
+     * 本方法只做两件宿主独有的事：
+     *  1. 把指令里出现过的 image url 下回来并解码（插件沙箱没有图片解码能力）；
+     *  2. 复用文字图那条「先预览、点发出才落盘」的确认流程。
+     */
+    private fun drawCanvasVia(jsonParams: String, container: FrameLayout? = null) {
+        val spec = runCatching { org.json.JSONObject(jsonParams) }.getOrNull()
+        if (spec == null) {
+            Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 收集命令里用到的图片地址（去重）。只收 http/https，别的 scheme 一律不碰。
+        //
+        // 【为什么要扫 cmds 里的所有 url，而不是只认某个 op 名】协议换成 Canvas 2D
+        // 命令流之后，发图的那条叫 `drawImage`（老协议叫 `op:"image"`）。直接
+        // 「有 url 字段就下」比按名字白名单更稳：将来再加 `createPattern` 之类
+        // 带 url 的命令，这里不用跟着改。
+        //
+        // 【ref：部分图源要 Referer 才肯给图】pximg（Pixiv 的图床）无 Referer 必回 403，
+        // 面板里那些缩略图格子早就靠 imageRef 绕过了，但卡片图片走的是这条路，
+        // 之前没带。于是同一个地址：格子能显示、卡片里是个空框。现在命令里可以写
+        // `ref`（只能是 http/https），下载时原样当 Referer 发。
+        val urls = LinkedHashSet<String>()
+        val refs = HashMap<String, String>()
+        val cmds = spec.optJSONArray("cmds") ?: spec.optJSONArray("ops")
+        if (cmds != null) {
+            for (i in 0 until cmds.length()) {
+                val op = cmds.optJSONObject(i) ?: continue
+                val u = op.optString("url", "").trim()
+                if (u.startsWith("http://") || u.startsWith("https://")) {
+                    urls.add(u)
+                    val rf = op.optString("ref", "").trim()
+                    if (rf.startsWith("http://") || rf.startsWith("https://")) refs[u] = rf
+                }
+            }
+        }
+        val title = spec.optString("name", "").trim().ifBlank { "卡片" }
+        Thread {
+            fun fetch(url: String): Bitmap? {
+                // 【位图缓存】设置项改一下就重合成一次卡片，图还是那几张。
+                // 不缓存的话每点一次「多图：完整」就要重下 4 张原图（每张几百 KB）。
+                synchronized(canvasImgCache) { canvasImgCache[url] }?.let { return it }
+                // 与 IMGURL 同一口径：联网开关没开就不下载，不越权
+                if (!NetForwarder.authorizeHostRequest(context, pluginId ?: "")) return null
+                return runCatching {
+                    val conn = NetProxySettings.open(context, pluginId ?: "", url) as java.net.HttpURLConnection
+                    conn.connectTimeout = 8_000
+                    conn.readTimeout = 15_000
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (MengIME plugin)")
+                    // 命令里写 `ref` 就原样当 Referer 发——pximg 无 Referer 必 403。
+                    refs[url]?.let { conn.setRequestProperty("Referer", it) }
+                    if (conn.responseCode !in 200..299) return@runCatching null
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    if (bytes.isEmpty() || bytes.size > PluginPanelRenderer.IMAGE_DATA_MAX_BYTES) return@runCatching null
+                    if (!looksLikeImage(bytes)) return@runCatching null
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }.getOrNull()
+            }
+            val images = java.util.Collections.synchronizedMap(HashMap<String, Bitmap>())
+            /* 【并发下载】以前 `for (u in urls) fetch(u)` 是串行的：头像原图 + 头像备用
+             * 代理 + 配图最多 4 张，6 个地址排队走，只要有一张慢（8s 连接超时）整张卡
+             * 就被拖住。图与图之间互不依赖，直接开 4 路线程并发，再等齐即可
+             * （上限仍由每路的 connect/read 超时兜底，不会无限等）。 */
+            if (urls.isNotEmpty()) {
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(
+                    minOf(4, urls.size).coerceAtLeast(1)
+                )
+                val latch = java.util.concurrent.CountDownLatch(urls.size)
+                for (u in urls) {
+                    pool.execute {
+                        try {
+                            fetch(u)?.let { images[u] = it }
+                        } catch (_: Throwable) {
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                latch.await(45, java.util.concurrent.TimeUnit.SECONDS)
+                pool.shutdownNow()
+            }
+            // 【换色数据只下载一次】重画换色后的卡片时复用同一批位图：
+            // 点色块是纯本地重绘，绝不为换色再发任何网络请求。
+            val bmp = runCatching {
+                org.fcitx.fcitx5.android.plugin.PluginCanvasDrawer.draw(spec, images)
+            }.getOrNull()
+            android.os.Handler(context.mainLooper).post {
+                if (bmp == null) {
+                    Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                val dir = java.io.File(context.filesDir, "documents").apply { mkdirs() }
+                val base = sanitizeFileName(title).take(20).ifBlank { "卡片" }
+                val file = uniqueFile(dir, base, "png")
+                if (container != null) {
+                    showPngPreview(container, bmp, images, spec) { outBmp ->
+                        writePngAndCommit(outBmp, file, "image/png")
+                    }
+                } else {
+                    writePngAndCommit(bmp, file, "image/png")
+                }
+            }
+        }.apply { isDaemon = true }.start()
+    }
     /** 把 dp 换成像素。本类没有 splitties 的 dp 扩展，统一走这里，避免各处重复写 density 计算。 */
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density + 0.5f).toInt()
 
@@ -2136,20 +2469,45 @@ class PluginPanelWindow(
      *
      * @param onConfirm 点「发出」时回调；回调里负责落盘与直插
      */
-    private fun showPngPreview(container: FrameLayout, bmp: Bitmap, onConfirm: () -> Unit) {
+    private fun showPngPreview(
+        container: FrameLayout,
+        bmp: Bitmap,
+        images: Map<String, Bitmap>? = null,
+        spec: org.json.JSONObject? = null,
+        onConfirm: (Bitmap) -> Unit
+    ) {
         container.removeAllViews()
+        // 新卡片（非重合成）：抽屉回到默认收起；重合成时保持展开（标记用完即清）
+        val keepDrawer = drawerKeepNext
+        drawerKeepNext = false
+        if (!keepDrawer) previewDrawerOpen = false
         val root = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setBackgroundColor(theme.keyboardColor)
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        // 图片区：占满剩余高度
+        // 当前显示的那张（换色重画后会被替换）：「发出」发出去的是它，不是最初那张
+        var shown = bmp
+        /* 图片区：可上下滚动的长图预览。
+         * 【为什么不再 FIT_CENTER + weight=1】卡片高度是动态的（多图「完整显示」
+         * 会按图比例撑高，2160 画布能到 4000+）：在「占满剩余高度」的框里等比缩放，
+         * 图越高宽就被压得越窄——抽屉一展开再吃掉 126dp 高度，预览直接缩成一条
+         * 细缝，什么都看不清（用户反馈「打开卡片设置后缩略图几乎看不见」）。
+         * 现在改为宽度贴面板、高度按原比例（adjustViewBounds），套 ScrollView：
+         * 长图纵向着看，抽屉展开只减少可视区，不再改变图的尺寸。 */
         val img = android.widget.ImageView(context).apply {
             setImageBitmap(bmp)
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
         }
-        root.addView(img, android.widget.LinearLayout.LayoutParams(
+        val imgScroll = android.widget.ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+        }
+        imgScroll.addView(img, android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(imgScroll, android.widget.LinearLayout.LayoutParams(
             android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
         // 尺寸说明：自适应宽度后每次都可能不同，用户需要知道实际得到多大一张
@@ -2161,6 +2519,255 @@ class PluginPanelWindow(
             setPadding(0, dp(4), 0, dp(4))
         }
         root.addView(info)
+/* 【主题色块行】只有带主题数据的画布预览才有（spec.themes 十套；老 spec 只有 colors）。
+         * 点色块 = 换一份现成的绘制指令表本地重画：不回插件（回插件 = ACTION 重渲染 =
+         * 整链重新抓取）、不发请求、更不会进发送流程。图还在这屏上，看到的立刻就是换过之后的结果。
+         * 【为什么优先取 spec.themes 而不是换色】渐变/藏青/落日这些主题根本不是同一版式换色：
+         * 渐变底、大 X 水印、投影、金边条、字号字重全都不同，只替换 fillStyle 出来的是一张
+         * 「同版式换了颜色」的普通卡片。所以有 themes[主题名] 就直接拿那份完整指令表；
+         * 只有老 spec（没有 themes）才退回 recolorForPreview 换色。 */
+        val themeOrder = spec?.optJSONArray("themeOrder")
+        val themeLabel = spec?.optJSONObject("themeLabel")
+        val themes = spec?.optJSONObject("themes")
+        val colors = spec?.optJSONObject("colors")
+        val chipNames = ArrayList<String>()
+        val chipLabels = ArrayList<String>()
+        if (themeOrder != null) {
+            /* 【当前主题也要有色块】插件生成 themes 时故意排除当前主题（当前那份
+             * 就是 spec 自己，不重复挂）。以前这里要求 themes 里有才显示 chip，
+             * 结果当前主题的色块整个不出现，高亮 indexOf 找不到就回落到第一个
+             * （深黑）——用户设了「渐变」，卡片是渐变、色块行却点亮「深黑」。
+             * 现在当前主题也纳入（tn == spec.theme），点击时回落到 spec 本身重画。 */
+            val curTheme = spec?.optString("theme", "") ?: ""
+            for (i in 0 until themeOrder.length()) {
+                val tn = themeOrder.optString(i, "")
+                if (tn.isEmpty()) continue
+                if (themes?.optJSONObject(tn) == null && tn != curTheme) continue
+                chipNames.add(tn)
+                val lb = themeLabel?.optString(tn, "") ?: ""
+                chipLabels.add(lb.ifEmpty { tn })
+            }
+        }
+        if (chipNames.isEmpty() && colors != null) {
+            // 老 spec 兼容：只有一张颜色映射表，四套颜色版（渐变等版式主题做不出来，仅作降级）
+            chipNames.addAll(listOf("black", "white", "navy", "gradient"))
+            chipLabels.addAll(listOf("深黑", "白底", "藏青", "渐变"))
+        }
+        if (spec != null && chipNames.isNotEmpty()) {
+            val chips = ArrayList<android.widget.TextView>()
+            // 十套一行排不下：横向滚动，色块宽度随文字，滑一下能看到全部
+            val scroll = android.widget.HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val row = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER
+            }
+            fun focusChip(idx: Int) {
+                chips.forEachIndexed { j, chip ->
+                    if (j == idx) {
+                        chip.setTextColor(theme.genericActiveForegroundColor)
+                        chip.setBackgroundColor(theme.genericActiveBackgroundColor)
+                    } else {
+                        chip.setTextColor(theme.keyTextColor)
+                        chip.setBackgroundColor(0)
+                    }
+                }
+            }
+            val startTheme = spec.optString("theme", "black").ifEmpty { "black" }
+            var curIdx = chipNames.indexOf(startTheme).let { if (it < 0) 0 else it }
+            for (ti in chipNames.indices) {
+                val tn = chipNames[ti]
+                val chip = android.widget.TextView(context).apply {
+                    text = chipLabels[ti]
+                    textSize = 13f
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                }
+                chip.setOnClickListener {
+                    if (ti == curIdx) return@setOnClickListener
+                    // 优先：插件已经为这套主题预生成好的完整指令表（零请求、零往返）
+                    val target = themes?.optJSONObject(tn)
+                    val curThemeNow = spec?.optString("theme", "") ?: ""
+                    val next: org.json.JSONObject? = when {
+                        target != null -> target
+                        // 当前主题就是 spec 自己（themes 里故意没挂它）
+                        tn == curThemeNow -> spec
+                        colors != null -> colors.optJSONObject(tn)?.let {
+                            org.fcitx.fcitx5.android.plugin.PluginCanvasDrawer.recolorForPreview(spec, it)
+                        }
+                        else -> null
+                    }
+                    if (next == null) {
+                        Toast.makeText(context, "这套主题没法本地重画", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    val nb = runCatching {
+                        org.fcitx.fcitx5.android.plugin.PluginCanvasDrawer.draw(
+                            next, images ?: emptyMap()
+                        )
+                    }.getOrNull()
+                    if (nb == null) {
+                        Toast.makeText(context, R.string.plugin_text_to_file_failed, Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    shown = nb
+                    img.setImageBitmap(nb)
+                    info.text = "${nb.width} × ${nb.height} px"
+                    curIdx = ti
+                    focusChip(ti)
+                    /* 【点色块 = 记住选择】以前换主题只是本屏本地重画，关掉卡片下一次
+                     * 又回到设置里那个旧主题（「设置没有被记忆」）。这里把选中的主题名
+                     * 写回插件设置（spec.themeKey 由插件给，只有 manifest 声明过的键
+                     * 在白名单里才写得进去），下次合成直接按它来，不用再点。 */
+                    val tk = spec.optString("themeKey", "").trim()
+                    if (tk.isNotEmpty() && tk in PluginHost.settingKeysOf(pluginId ?: "")) {
+                        runCatching { PluginHost.setSetting(pluginId ?: "", tk, tn) }
+                    }
+                }
+                chips.add(chip)
+                row.addView(chip, android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                ))
+            }
+            focusChip(curIdx)
+            scroll.addView(row)
+            root.addView(scroll)
+        }
+        /* 【主题之外的其他设置项也能在预览页记住】主题行只管底色；头像形状 /
+         * 徽章色 / 多图铺排 / 互动行 / 时间行 / 翻译行 / 宽度 同样不该每次都回设置页
+         * 去改。插件在 spec.settingChips 里给出要展示的项（key / label / options，
+         * 选项写作 "value|显示名"），宿主渲染成一行行可点选项：点一下写回同名插件
+         * 设置（走 settingKeysOf 白名单校验，同 applySettings），写完下次合成按新值。
+         * 这些项没有预生成指令表，没法本地重画，所以只落盘并提示，不换当前这张图。 */
+        val settingChips = spec?.optJSONArray("settingChips")
+        if (settingChips != null && settingChips.length() > 0 && !pluginId.isNullOrEmpty()) {
+            val pid = pluginId!!
+            val allowed = PluginHost.settingKeysOf(pid)
+            /* 【收进抽屉】每项一行的话，五六项设置就能把预览图整个顶出面板。
+             * 改成一个默认收起的「⚙ 设置」抽屉：点开才占高度，收起时只占一行，
+             * 预览图永远在按钮行上方留得住。抽屉内部限高可滚，项再多也不撑爆。 */
+            val drawer = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+            }
+            val drawerBody = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                visibility = if (previewDrawerOpen) android.view.View.VISIBLE else android.view.View.GONE
+            }
+            var expanded = previewDrawerOpen
+            // 【声明先于 toggle】toggle 的点击回调里要引用 bodyScroll，
+            // Kotlin 局部变量必须先声明后捕获，否则编译报 Unresolved reference
+            val bodyScroll = android.widget.ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+            }
+            // 最多约三行的高度：项再多也在这里滚，不往上顶预览
+            bodyScroll.layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, dp(96)
+            )
+            bodyScroll.addView(drawerBody)
+            bodyScroll.visibility = if (previewDrawerOpen) android.view.View.VISIBLE else android.view.View.GONE
+            val toggle = android.widget.TextView(context).apply {
+                text = if (previewDrawerOpen) "⚙ 设置 ▴" else "⚙ 设置 ▸"
+                textSize = 12f
+                setTextColor(theme.keyTextColor)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    expanded = !expanded
+                    previewDrawerOpen = expanded
+                    val vis = if (expanded) android.view.View.VISIBLE else android.view.View.GONE
+                    drawerBody.visibility = vis
+                    // ScrollView 本身是固定高度，必须一起藏，否则收起时仍占 96dp
+                    bodyScroll.visibility = vis
+                    text = if (expanded) "⚙ 设置 ▴" else "⚙ 设置 ▸"
+                }
+            }
+            drawer.addView(toggle)
+            drawer.addView(bodyScroll)
+            root.addView(drawer)
+            for (si in 0 until settingChips.length()) {
+                val item = settingChips.optJSONObject(si) ?: continue
+                val key = item.optString("key", "").trim()
+                if (key.isEmpty() || key !in allowed) continue
+                val label = item.optString("label", key).ifEmpty { key }
+                val opts = item.optJSONArray("options") ?: continue
+                if (opts.length() == 0) continue
+                val vals = ArrayList<String>()
+                val names = ArrayList<String>()
+                for (oi in 0 until opts.length()) {
+                    val rawOpt = opts.optString(oi, "")
+                    val sp = rawOpt.indexOf('|')
+                    if (sp > 0) {
+                        vals.add(rawOpt.substring(0, sp))
+                        names.add(rawOpt.substring(sp + 1).ifEmpty { rawOpt.substring(0, sp) })
+                    } else if (rawOpt.isNotEmpty()) {
+                        vals.add(rawOpt); names.add(rawOpt)
+                    }
+                }
+                if (vals.isEmpty()) continue
+                var curVal = PluginHost.settingOf(pid, key, PluginHost.settingDefaultOf(pid, key, vals[0]))
+                val rowScroll = android.widget.HorizontalScrollView(context).apply {
+                    isHorizontalScrollBarEnabled = false
+                }
+                val rowBox = android.widget.LinearLayout(context).apply {
+                    orientation = android.widget.LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                }
+                val tag = android.widget.TextView(context).apply {
+                    text = label
+                    textSize = 12f
+                    setTextColor(theme.keyTextColor)
+                    setPadding(dp(8), dp(4), dp(6), dp(4))
+                }
+                rowBox.addView(tag)
+                val chipViews = ArrayList<android.widget.TextView>()
+                fun refreshRow() {
+                    chipViews.forEachIndexed { j, v ->
+                        if (vals[j] == curVal) {
+                            v.setTextColor(theme.genericActiveForegroundColor)
+                            v.setBackgroundColor(theme.genericActiveBackgroundColor)
+                        } else {
+                            v.setTextColor(theme.keyTextColor)
+                            v.setBackgroundColor(0)
+                        }
+                    }
+                }
+                for (vi in vals.indices) {
+                    val vval = vals[vi]
+                    val chip = android.widget.TextView(context).apply {
+                        text = names[vi]
+                        textSize = 12f
+                        gravity = android.view.Gravity.CENTER
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                                setOnClickListener {
+                                    if (vval == curVal) return@setOnClickListener
+                                    curVal = vval
+                                    runCatching { PluginHost.setSetting(pid, key, vval) }
+                                    refreshRow()
+                                    /* 【立刻生效】设置写完就请插件按新值重算一份指令表
+                                     * （spec.recompose 是插件给的重合成 action，带了
+                                     *  当前推文/作品的 id），宿主收到 canvasSpec 直接重画。
+                                     * 没有 recompose 的老 spec 才退回「下次合成生效」。 */
+                                    val rc = spec?.optJSONObject("recompose")
+                                    if (rc != null) {
+                                        Toast.makeText(context, "$label → ${names[vi]}", Toast.LENGTH_SHORT).show()
+                                        handleAction(container, rc.toString())
+                                    } else {
+                                        Toast.makeText(context, "已记住：$label → ${names[vi]}（下次合成生效）", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                    }
+                    chipViews.add(chip)
+                    rowBox.addView(chip, android.widget.LinearLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                    ))
+                }
+                refreshRow()
+                rowScroll.addView(rowBox)
+                drawerBody.addView(rowScroll)
+            }
+        }
         // 按钮行
         val bar = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
@@ -2188,7 +2795,8 @@ class PluginPanelWindow(
             setOnClickListener {
                 // 防连点：一次点按可能触发多次回调（宿主按钮无 disabled 样式）
                 isEnabled = false
-                onConfirm()
+                // 传当前显示的那张：换色后「发出」发出去的是换过色的图
+                onConfirm(shown)
             }
         }
         bar.addView(cancel, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -2382,6 +2990,22 @@ class PluginPanelWindow(
         val autoFit: Boolean = true,
         /** autoFit 时允许收到的最窄宽度：比这更窄会挤成竖条，不如多留白。 */
         val minWidth: Int = 240,
+        /**
+         * 固定画面比例（高度 ÷ 宽度）。0 = 不锁，高度跟内容走。
+         *
+         * 【锁了比例就锁住画布】宽度照 style.width，高度 = 宽 × 本值，
+         * 字装不下就缩字号（minReadableSize 是下限）。锁比例时 autoFit 失效——
+         * 「跟内容收窄」和「按比例定死」是互斥的两件事。
+         */
+        val aspect: Float = 0f,
+        /**
+         * 不锁比例时的最大高宽比（高度 ÷ 宽度）。
+         *
+         * 【细条治理】宽度跟着内容收窄、高度由行数决定，两者不联动就会出
+         * 400×6000 的竖条。这里给高度设一道比例闸：超了就缩字号重排，
+         * 缩到可读下限还超才截断。2 是长图还能一眼看完的分界。
+         */
+        val maxAspect: Float = 2f,
         /**
          * 背景渐变：`起色/止色`（如 `#FFFFFF/#F111FF`）。null = 不用渐变，走 [bgColor]。
          *
@@ -2599,6 +3223,17 @@ class PluginPanelWindow(
                         else -> true
                     },
                     minWidth = o.optInt("pngMinWidth", 240).coerceIn(120, width),
+                    // 固定比例：0/缺省 = 不锁。
+                    //
+                    // 【顺序不能反】必须先把「没设/≤0」判成 0，再做区间钳制。
+                    // 早先写成 `optDouble(...,0.0).coerceIn(0.2f, 5f) ?: 0f`：
+                    // 没传时拿到 0，钳制把它抬到 0.2 —— 于是每张图都被当成
+                    // 「锁 0.2」处理，高度 = 宽 × 0.2，成品全成了超宽横条。
+                    // 钳制只该约束「真的设了比例」的那一侧。
+                    aspect = o.optDouble("pngAspect", 0.0).toFloat()
+                        .takeIf { it.isFinite() && it > 0f }?.coerceIn(0.2f, 5f) ?: 0f,
+                    maxAspect = o.optDouble("pngMaxAspect", 2.0).toFloat()
+                        .takeIf { it.isFinite() && it > 0f }?.coerceIn(0.5f, 12f) ?: 2f,
                     bgGradient = gradient("pngBgGradient"),
                     textGradient = gradient("pngTextGradient"),
                     // 角度不做 0..360 归一：负数与 450° 在三角函数里本来就等价，
@@ -2750,7 +3385,7 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // 【有画框同理】画框是「一圈花纹 + 中间一片底」，收窄到只剩花纹宽度时
         // 角花会互相挤住，看起来像两道框叠在一起。画框也必须有最小宽度：
         // 至少装得下左右两条边（这是 NineSlice.minWidth 的物理含义）。
-        val fittedWidth0 = if (bgBitmap != null || !style.autoFit) canvasWidth else {
+        val fittedWidth0 = if (bgBitmap != null || !style.autoFit || style.aspect > 0f) canvasWidth else {
             (measured + pad * 2 + FIT_SLACK).coerceIn(
                 minOf(maxOf(fitFloor, frame?.minWidth ?: 0), canvasWidth),
                 canvasWidth
@@ -2763,7 +3398,7 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // 400 多宽、六千多高的竖条——宽度小是因为每行就几个字，高度大是因为行多。
         // 这两件事在收窄这一步被割裂计算了，成品就成了不利阅读的细条。
         //
-        // 修法：先按原宽度探一次高度，若高宽比会超过 MAX_ASPECT_RATIO，
+        // 修法：先按原宽度探一次高度，若高宽比会超过 style.maxAspect（默认 2，即 1:2），
         // 就把画布加宽到「高度 ÷ 上限比例」所需的最小宽度。
         // 加宽在这里是安全的——内容是逐行换行的短句，加宽不会改变行数
         // （最长行 + 留白仍在），画布变宽只是左右留白多一些，成品从细条变成正常竖版。
@@ -2773,7 +3408,7 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
                 text, paint, (fittedWidth0 - pad * 2).coerceAtLeast(1),
                 style.lineSpacing, style.alignCenter
             ).height
-            val needW = ((probeH + pad * 2) / MAX_ASPECT_RATIO).toInt()
+            val needW = ((probeH + pad * 2) / style.maxAspect).toInt()
             if (needW > fittedWidth0) {
                 (needW + pad * 2 + FIT_SLACK).coerceIn(fittedWidth0, canvasWidth)
             } else fittedWidth0
@@ -2788,11 +3423,12 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // 【比例也要卡，不能只卡绝对值】maxHeight 默认是「满宽 × 6」这个
         // 与画布宽度无关的绝对值。宽度一旦被收窄（短句小卡片、或 fitFloor 抬高），
         // 就出现「400 宽却允许 6480 高」的错配，成品仍是超长条。
-        // 这里再加一道 `fittedWidth × MAX_ASPECT_RATIO` 的闸，两个上限取小的那个：
+        // 这里再加一道 `fittedWidth × style.maxAspect` 的闸，两个上限取小的那个：
         // 绝对值管「再长下游预览会崩」，比例管「再长就不好看了」。
         // 背景图高度仍用 maxOf 兜在外面——图是用户选的，必须装得下。
         val heightCap = maxOf(
-            minOf(style.maxHeight, (fittedWidth * MAX_ASPECT_RATIO).toInt()),
+            if (style.aspect > 0f) (fittedWidth * style.aspect).toInt()
+            else minOf(style.maxHeight, (fittedWidth * style.maxAspect).toInt()),
             bgBitmap?.height ?: 0
         )
         // 缩字号重排：每轮按「还差多少高度」等比缩，最多几轮就该收敛
@@ -2835,9 +3471,12 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // 所以高度直接用 layout.height，不再额外加减。
         val textHeight = (layout.height + pad * 2)
             .coerceIn(style.minHeight, heightCap)
+        // 【锁比例时高度定死】heightCap 已经是「宽 × 比例」，直接用，不再跟着内容缩——
+        // 否则「1:1」在短句上会出一个 1080×200 的扁条，锁比例就白锁了。
+        val fixedHeight = if (style.aspect > 0f) heightCap else textHeight
         // 画框是「必须铺满」的，所以有画框时画布不能再跟着文字收窄——一收窄，
         // 花纹边就得压缩，那是画框最不能接受的事。
-        val height = maxOf(textHeight, bgBitmap?.height ?: 0, frame?.minHeight ?: 0)
+        val height = maxOf(fixedHeight, bgBitmap?.height ?: 0, frame?.minHeight ?: 0)
         val bmp = drawLayoutToBitmap(layout, fittedWidth, height, pad, style, bgBitmap, frame)
         if (truncated) {
             Toast.makeText(context, R.string.plugin_text_to_file_truncated, Toast.LENGTH_LONG).show()
@@ -3075,12 +3714,21 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         val bubbleH = inset + nameBlockH + textBlockH + inset
 
         // ── 卡片尺寸（composer.js 的 measure/place）────────────────────────
-        val bubbleX = avatarSide + avatarGap
-        val bubbleY = shadowPadTop
+        // 【outerPad：整卡四周的外留白】原账里左边靠 bubbleX（头像列 60k）、
+        // 上 4k、右/下 12k——这个 12k 是给「墙 + 阴影」准备的，wall 关掉后
+        // 气泡和尾巴就几乎贴着画布边，贴到白底文档里会显得顶死了。
+        // 统一加一圈 outerPad（20k）：四边等距、随字号缩放，wall 开时只是
+        // 让底色板略宽一圈（视觉无伤），wall 关时是实打实的透明留白。
+        val outerPad = 20f * k
+        // 底部额外加大：气泡尾巴向下凸、头像底对齐气泡底，视觉重心本来就压在
+        // 下缘，同值留白看着比顶部挤。底部给 outerPad 的两倍。
+        val bottomPad = outerPad * 2f
+        val bubbleX = outerPad + avatarSide + avatarGap
+        val bubbleY = outerPad + shadowPadTop
         val avatarH = avatarSide + 2f * k
-        val totalW = bubbleX + bubbleW + shadowPad
-        val totalH = shadowPadTop + maxOf(bubbleH, avatarH) + shadowPad
-        val avatarY = maxOf(0f, totalH - shadowPad - avatarSide - 2f * k)
+        val totalW = bubbleX + bubbleW + shadowPad + outerPad
+        val totalH = bubbleY + maxOf(bubbleH, avatarH) + shadowPad + bottomPad
+        val avatarY = maxOf(outerPad, totalH - shadowPad - bottomPad - avatarSide - 2f * k)
 
         val w = totalW.toInt().coerceAtLeast(1)
         val h = totalH.toInt().coerceAtLeast(1)
@@ -3280,7 +3928,7 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // ── ⑥ 头像：最后画，压住尾巴尖（这就是「连在一起」的来源）────────
         val hasAvatar = style.avatarFile != null || style.avatarText.isNotEmpty()
         if (hasAvatar) {
-            drawBubbleAvatar(canvas, style, avatarSide, avatarY)
+            drawBubbleAvatar(canvas, style, avatarSide, avatarY, outerPad)
         }
         return bmp
     }
@@ -3545,8 +4193,10 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
     }
 
     /** 头像：贴左缘、底对齐气泡底，后画覆盖尾巴尖。 */
-    private fun drawBubbleAvatar(canvas: Canvas, style: PngStyle, side: Float, top: Float) {
-        val cx = side / 2f
+    /** left：头像列在画布上的左缘 x。外留白（outerPad）加入后 bubbleX 不再是
+     *  avatarSide+avatarGap，头像列必须跟着平移，不能写死从画布 0 起算。 */
+    private fun drawBubbleAvatar(canvas: Canvas, style: PngStyle, side: Float, top: Float, left: Float = 0f) {
+        val cx = left + side / 2f
         val cy = top + side / 2f
         val r = side / 2f
         val bmpIn = style.avatarFile?.let { decodeScaledBitmap(it, 256) }
@@ -3716,7 +4366,7 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         val measured = (0 until probe.lineCount).maxOfOrNull { probe.getLineWidth(it) }?.toInt() ?: 0
         val fitFloor = maxOf(style.minWidth, (style.width * FIT_MIN_RATIO).toInt())
         // 画框有物理最小宽度（左右两条边之和），收得比它还窄就会两道框互相压
-        val fittedWidth0 = if (!style.autoFit) style.width else {
+        val fittedWidth0 = if (!style.autoFit || style.aspect > 0f) style.width else {
             // + extra：头像列也是内容宽的一部分，不算进去就会把正文挤窄
             (measured + pad * 2 + extra + FIT_SLACK).coerceIn(
                 minOf(maxOf(fitFloor, frame?.minWidth ?: 0), style.width),
@@ -3730,7 +4380,7 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
                 plain, base, (fittedWidth0 - pad * 2 - extra).coerceAtLeast(1),
                 style.lineSpacing, style.alignCenter
             ).height
-            val needW = ((probeH + pad * 2) / MAX_ASPECT_RATIO).toInt()
+            val needW = ((probeH + pad * 2) / style.maxAspect).toInt()
             if (needW > fittedWidth0) {
                 (needW + pad * 2 + extra + FIT_SLACK).coerceIn(fittedWidth0, style.width)
             } else fittedWidth0
@@ -3742,7 +4392,8 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // 【与 renderTextToPng 同一道比例闸】细节见那边的注释：只卡 maxHeight
         // 这个绝对值，宽度收窄后就会放出一根又细又长的条。
         val heightCap = maxOf(
-            minOf(style.maxHeight, (fittedWidth * MAX_ASPECT_RATIO).toInt()),
+            if (style.aspect > 0f) (fittedWidth * style.aspect).toInt()
+            else minOf(style.maxHeight, (fittedWidth * style.maxAspect).toInt()),
             frame?.minHeight ?: 0,
             1
         )
@@ -3764,12 +4415,14 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         applySpanStyles(ss, ranges, probeFit, textWidth.toFloat(), style)
         val layout = buildTextLayout(ss, base, textWidth, style.lineSpacing, style.alignCenter)
         val height = (layout.height + pad * 2).coerceIn(style.minHeight, heightCap)
-        val bmp = Bitmap.createBitmap(fittedWidth, height, Bitmap.Config.ARGB_8888) ?: return null
+        // 锁比例时高度定死（同 renderTextToPng）
+        val cardHeight = if (style.aspect > 0f) heightCap else height
+        val bmp = Bitmap.createBitmap(fittedWidth, cardHeight, Bitmap.Config.ARGB_8888) ?: return null
         val canvas = Canvas(bmp)
         val g = style.bgGradient
-        if (g != null) {
-            canvas.drawRect(0f, 0f, fittedWidth.toFloat(), height.toFloat(), android.graphics.Paint().apply {
-                shader = gradientShader(g, fittedWidth.toFloat(), height.toFloat(), style.gradientAngle)
+if (g != null) {
+            canvas.drawRect(0f, 0f, fittedWidth.toFloat(), cardHeight.toFloat(), android.graphics.Paint().apply {
+                shader = gradientShader(g, fittedWidth.toFloat(), cardHeight.toFloat(), style.gradientAngle)
             })
         } else {
             canvas.drawColor(style.bgColor)
@@ -3790,24 +4443,24 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
         // 恰好等于前面排版用的 textWidth——不需要再重排一次。
         // 卡片高度已经定了，收一下头像：不许画到卡外（极端留白 + 单行短句时才会触发）。
         if (hasAvatar) {
-            avatarSide = avatarSide.coerceAtMost((height - pad * 2).toFloat().coerceAtLeast(1f))
+            avatarSide = avatarSide.coerceAtMost((cardHeight - pad * 2).toFloat().coerceAtLeast(1f))
         }
         val textPad = (pad + avatarSide + avatarGap).toInt()
         val layout2 = layout
         style.bgImageFile?.let { f ->
             decodeScaledBitmap(f, fittedWidth)?.let { img ->
-                val scale = minOf(fittedWidth.toFloat() / img.width, height.toFloat() / img.height)
+                val scale = minOf(fittedWidth.toFloat() / img.width, cardHeight.toFloat() / img.height)
                 val dw = (img.width * scale).toInt().coerceAtLeast(1)
                 val dh = (img.height * scale).toInt().coerceAtLeast(1)
                 val left = (fittedWidth - dw) / 2f
-                val top = (height - dh) / 2f
+                val top = (cardHeight - dh) / 2f
                 canvas.drawBitmap(img, null, android.graphics.RectF(left, top, left + dw, top + dh),
                     android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
             }
         }
         // 画框：与单段路径同样铺满整张卡片（顺序：底色 → 背景图 → 画框 → 头像 → 文字）
         if (frame != null) {
-            renderFrame(frame, fittedWidth, height)?.let { f ->
+            renderFrame(frame, fittedWidth, cardHeight)?.let { f ->
                 canvas.drawBitmap(f, 0f, 0f, null)
                 f.recycle()
             }
@@ -3867,7 +4520,10 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
             val baseline = cy - (fm.ascent + fm.descent) / 2f
             canvas.drawText(avatarChar, cx, baseline, gp)
         }
-        canvas.translate(textPad.toFloat(), pad.toFloat())
+        // 【锁比例时文字垂直居中】高度定死了，字若不居中就会全部堆在顶部，
+// 底下留一大片空——看起来像图没画完。居中让留白上下对称。
+        val vOffset = if (style.aspect > 0f) ((cardHeight - layout2.height) / 2 - pad).coerceAtLeast(0) else 0
+        canvas.translate(textPad.toFloat(), (pad + vOffset).toFloat())
         layout2.draw(canvas)
         return bmp
     }
@@ -3990,7 +4646,11 @@ val frame = style.frameFile?.let { parseNineSlice(it) }
                 }
             }
             // ④文字
-            canvas.translate(pad.toFloat(), pad.toFloat())
+            // 锁比例时高度由比例定死，字按内容高度居中——否则字全堆在顶部，
+            // 底下空一大块，看着像图没画完。
+            val vOffset = if (style.aspect > 0f)
+                ((height - pad * 2 - layout.height) / 2).coerceAtLeast(0) else 0
+            canvas.translate(pad.toFloat(), (pad + vOffset).toFloat())
             layout.draw(canvas)
             bmp
         }.getOrNull()
@@ -4481,26 +5141,6 @@ companion object {
         /** 自适应宽度时，最多收到原宽的这个比例为止（再窄就挤成竖条，不如留白）。 */
         private const val FIT_MIN_RATIO = 0.34f
 
-        /**
-         * 【细条治理】成品图的最大高宽比（高度 / 宽度）。
-         *
-         * 【为什么需要】宽度是跟着内容收窄的（短句出小卡片），但高度上限原来是
-         * 「满宽 × 6」这个**绝对值**——两者不联动，于是「很多行短句」的内容
-         * （诗歌、清单、逐句换行的文案）会得到：最长行 300px → 宽度收到 466px，
-         * 而高度仍然允许到 6480px。成品就是 466 × 6480 的一条细长竖条，
-         * 在聊天窗预览里被压成一条线，完全没法读。
-         *
-         * 【为什么是 3 而不是 6】6 只是「不至于细成一条线」，但 1080×6480
-         * 依然是四屏半高的长条，发到聊天里仍要被折叠。3:1 是长图还能一屏
-         * 看个大概的分界，也是朋友圈/微博长图的常见比例。超过这个比例的内容
-         * （严格来说它就是「很长的文章」）本来就不该指望在一张图里读完——
-         * 该拆段就拆段，而不是硬塞进一条。
-         *
-         * 【注意这里只是比例，不是绝对上限】真正的硬顶是 heightCap 里
-         * `minOf(maxHeight, 宽度 × 本比例)` 那一半：光有比例而上限是绝对值，
-         * 「收窄 + 绝对高度」两条路一交叉就又能长出超长条。
-         */
-        private const val MAX_ASPECT_RATIO = 3f
 
         /**
          * 【文件名】「是不是一个能当名字的串」的判据：至少含一个字母、数字或汉字。
@@ -4710,5 +5350,51 @@ companion object {
          * 码位取 \uE015，理由同上。
          */
         const val UNTUCK_ALL_PREFIX = "\uE015UNTUCK\uE015"
+        /**
+         * 点按 commit 前缀：**把前缀之后的原文写进系统剪贴板**，不上屏、不改输入框。
+         *
+         * ===== 为什么需要这条通道 =====
+         *
+         * 面板里的文字格子原本只有两种归宿：点一下上屏（commit 是普通字符串），
+         * 或者压根不可点（没有 commit）。而有一类文字天生不该上屏——
+         * 诊断报告、错误堆栈、生成的配置片段、导出的 JSON。
+         * 它们动辄几十行，上屏等于把用户正在写的东西冲掉；
+         * 但用户确实需要把它「拿走」，交给另一个 App 或发给开发者。
+         *
+         * 在此之前插件能做的只有两件更糟的事：让用户自己长按选中（面板格子
+         * 不可选），或者把内容上屏再手动复制（污染输入框）。这条通道把
+         * 「我要这段文字」和「我要把它上屏」彻底分开。
+         *
+         * ===== 为什么写「原文」而不解析参数 =====
+         *
+         * 与 RAW 通道同理：报告里可能含 `{count}`、`{}`、JSON 大括号，
+         * 过一遍 PluginPanelEvaluator 就会把模板替换掉，交到开发者手里的是
+         * 一份被改过的证据。这里原样搬运，一个字符都不动。
+         *
+         * 码位取 \uE016，理由同上：首字符与现有各通道互不相同。
+         */
+        const val CLIPBOARD_PREFIX = "\uE016CLIP\uE016"
+        /**
+         * 点按 commit 前缀：**画一张画布**（插件给绘制指令，宿主照着重绘）。
+         *
+         * 前缀之后是绘制指令表 JSON：
+         *   {
+         *     width, height, bg | bgGradient[], bgGradDir,
+         *     ops: [ rect / clipRound / clipEnd / line / text / path / image ]
+         *   }
+         * 字段与语义完整写在 [org.fcitx.fcitx5.android.plugin.PluginCanvasDrawer] 的注释里。
+         *
+         * 【为什么是「指令表」而不是「一份卡片数据」】第一版宿主里写了一个 XCardDrawer，
+         * 把「X 帖子卡片长什么样」（主题色表、圆角 28、9:16 配图比例、1/2/3/4 图网格、
+         * 认证徽章直径……）全搬进了宿主。那是错的：版式是插件对内容的判断，宿主只该
+         * 有一支笔。现在宿主只会画矩形/文字/线/路径/图片/裁剪，任何卡片长什么样都在
+         * 插件里——下一个插件要画别的卡片，不用再改宿主。
+         *
+         * 【依赖 downloading】image 指令只收 http/https；下载仍过 NetForwarder 联网开关，
+         * 与 IMGURL / IMGSHARE 同一口径。图片由宿主解码（QuickJS 沙箱没有解码能力）。
+         *
+         * 码位取 \uE017：现有通道占 \uE000~\uE016，首字符互不相同。
+         */
+        const val XCARD_PREFIX = "\uE017XCARD\uE017"
     }
 }

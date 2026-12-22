@@ -36,7 +36,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import org.fcitx.fcitx5.android.utils.navigateWithAnim
 import org.fcitx.fcitx5.android.utils.toast
 class PluginFragment : PaddingPreferenceFragment() {
-    // 安装/更新插件：选择 .meng 独立安装包
+    // 安装/更新插件：选择 .meng 独立安装包，或 zip 批量容器
+    //
+    // 【为什么还是 GetContent，不能用 OpenDocument】OpenDocument 发的是
+    // ACTION_OPEN_DOCUMENT，这个 action 只有系统文档界面（DocumentsUI）会应答，
+    // 第三方文件管理器（MT 管理器、Solid、Root Explorer…）一个都不会出现在选择列表里
+    // ——用户说「不能从其他文件管理器选择了」就是这个。GetContent 发的是
+    // ACTION_GET_CONTENT，任何注册了该 action 的应用都能应答，系统会弹出选择器。
+    //
+    // 【MIME 给 "*/*" 而不是某个具体类型】传 application/octet-stream 时过滤是
+    // 严格匹配：.zip（application/zip）会被置灰点不动，.meng 更是没有 MIME 注册、
+    // 直接看不见。给 "*/*" 就放行全部；真正的格式判定本来也不在扩展名上——
+    // PluginHost.installMengOrZip 靠内容（是不是 zip 容器、里面有没有 manifest）认，
+    // 选错了会在弹窗里报无效，不会误装。
     private val installPluginLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) installPlugin(uri)
     }
@@ -458,7 +470,7 @@ class PluginFragment : PaddingPreferenceFragment() {
             }
             // 常驻「安装插件」入口（不只在空列表时显示）
             addPreference(getString(R.string.plugin_install_prompt), getString(R.string.plugin_install_prompt_hint), icon = R.drawable.ic_baseline_plus_24) {
-                installPluginLauncher.launch("application/octet-stream")
+                installPluginLauncher.launch("*/*")
             }
             // 插件仓库：浏览器打开 GitHub 上的官方插件源码仓库
             addPreference("插件仓库", "github.com/zuimengcf/meng-plugins", icon = R.drawable.ic_baseline_language_24) {

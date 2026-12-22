@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    插件面板专用 tag 键（type="id"）。
+    View.setTag(int key, Object) 的 key 必须是「应用专属资源 id」——系统校验
+    (key >> 24) >= 0x02，而 View.generateViewId() 生成的是从 1 递增的小整数，
+    专为 setId() 设计（那只要求非负），当 setTag 键用必抛
+    IllegalArgumentException: The key must be an application-specific resource id。
+    这里声明成资源，编译期分配 0x7f…… 段 id，天然满足校验。
+-->
+<resources>
+    <!-- 图片格子逐格防连点锁的 tag 键（PluginPanelRenderer.imageTapLockTag） -->
+    <item name="plugin_image_tap_lock" type="id" />
+</resources>

@@ -140,24 +140,89 @@ data class PluginManifest(
     val statusAreaHide: List<String> = emptyList(),
 
     /**
-     * 本插件接管的命令名（`.calc` `/天气` `。dw` 里的那一段），如 `["calc","c"]`。
+     * 声明「我是语音合成源」：插件能把文字变成一个音频地址，交给宿主去合成与发送。
      *
-     * 【为什么命令名由插件声明，而不是宿主内置一张表】宿主不认识 `calc` `weather` `dw`
-     * ——那是插件自己的业务。插件换一套别名、加一个新命令，都不该等宿主发版。
-     * 宿主只做三件通用的事：剥前缀、切参数、按声明匹配到插件
-     * （[CommandRouter]），然后**把剥干净的参数交给插件**——插件拿到的
-     * `ctx.cmd` / `ctx.arg` / `ctx.argv` 里不含 `.` 也不含命令名。
+     * ===== 这个开关到底干什么 =====
      *
-     * 【为什么宿主剥而不是插件剥】沙箱里没有 `require`，公共切分函数没法共享，
-     * 每个插件各写一遍的结果就是同一句 `.天气 北京` 在不同插件里行为不同
-     * （`.天气北京` 支不支持、全角空格算不算分隔符）。这类差异对用户是纯粹的困惑，
-     * 所以规则只能有一份，且在宿主。
+     * 打开后，这个插件会出现在《语音参数》（tts-voice）的「合成通道」下拉里，
+     * 用户选中它，朗读就走它——宿主每次朗读都问它一次「这段文字换成哪个地址」
+     * （[TtsSourceHook.ttsUrl]），拿到地址后自己下载、识别格式、发送。
      *
-     * 匹配对整个词做大小写不敏感的全等比较，不做前缀匹配 —— `.calc2` 不该命中 `calc`。
-     * 多个插件声明同一别名时按「声明了更长别名的优先」，同长按注册序先到先得。
+     * ===== 为什么由插件声明，而不是宿主写死名单 =====
+     *
+     * 宿主不认识任何具体 TTS 服务（edge / azure / 本机 sherpa / 自建网关……）。
+     * 「怎么把文字变成音频」是插件自己的业务知识；宿主只提供两件通用能力：
+     * 调用它拿到地址、按地址下载并发送。多一个 TTS 服务 = 多装一个插件，
+     * 宿主不用改一行、也不用发版。
+     *
+     * ===== 与 [netEnabled] 的关系 =====
+     *
+     * 两者独立，都要。netEnabled 管的是「插件脚本能不能让宿主代发请求」
+     * （面板/probe 的 net 指令循环）；本字段管的是「宿主朗读时会不会来问它」。
+     * 一个 TTS 插件通常两者都开：拿地址可能要请求服务，而下载音频是宿主做的。
+     *
+     * 也接受 `tts:{"enabled":true}` 的对象写法，与 net/dict/shortLink 的声明风格一致。
      */
-    val commands: List<String> = emptyList(),
+    val tts: Boolean = false,
+
+    /**
+     * 本插件接管的命令（`.calc` `/天气` `。dw` 这一类入口）。
+     *
+     * ===== 从哪来 =====
+     *
+     * 唯一来源是插件目录下的 **`commands.json`**，不再是 manifest 里的一行数组。
+     * manifest 的 `commands` 字段已废弃（写了也不认），理由：
+     *
+     *   ① **一条命令不止一个名字**。`汇率 / rate` 是同一条命令的两个写法，合并成
+     *      数组时就没法表达「这两个是同一个」。于是插件作者只能在 name 里塞一个
+     *      「主名」，把其余别名靠再写几行表达——而这些行的差别在 manifest 里看不出来。
+     *   ② **命令需要说明自己打开哪一页**。宿主要把「敲了命令 → 落到哪个面板状态」
+     *      传给插件，这份映射以前写在 plugin.js 的别名表里，宿主完全看不到，
+     *      两边得靠人工对齐。独立成文件后宿主读得到，能原样透传。
+     *   ③ **命令需要人类可读的说明**。详情页原先只能列一串裸名字（`.b64e`），
+     *      用户不知道它是干什么的。
+     *
+     * ===== 别名不是独立命令 =====
+     *
+     * 一个 [PluginCommand] 里 `name` + `aliases` 的全部写法指向**同一条命令**。
+     * 它们在路由上是同义词，在详情页上是同一行（改名/停用一次影响全部写法），
+     * 在 `commands.json` 里也**不占额外文件**——别名是同一个对象的字段。
+     *
+     * ===== 宿主只做三件事 =====
+     *
+     * 剥前缀、切参数、按命令名匹配到插件（[CommandRouter]），然后把剥干净的参数
+     * 和「命中哪一条命令」一起交给插件（`ctx.cmd` / `ctx.arg` / `ctx.argv` /
+     * `ctx.cmdAction`）。宿主不认识任何具体命令名。
+     */
+    val commands: List<PluginCommand> = emptyList(),
 )
+
+/**
+ * 一条命令（在插件目录的 `commands.json` 里是一个对象）。
+ *
+ * @param name    主名，用户敲的那一段（不含前缀）。同时也是详情页展示与存储的主键。
+ * @param aliases 同一命令的其它写法。**不是**独立命令：与 [name] 指向同一个 [action]，
+ *                路由上等价，详情页合并成一行，改名/停用一次作用于全部写法。
+ * @param action  命中后要打开的那一页／那一个动作。宿主原样透传给插件
+ *                （`ctx.cmdAction`），插件自己解释——宿主不认识它的取值。
+ *                留空表示「插件自己按 name 判断」（兼容还没拆出动作表的插件）。
+ * @param label   人类可读的说明（"计算器"），详情页显示。留空退回 [name]。
+ * @param hint    更长的补充说明（"支持 + - * / 与括号"），详情页作为副标题。可空。
+ */
+data class PluginCommand(
+    val name: String,
+    val aliases: List<String> = emptyList(),
+    val action: String = "",
+    val label: String = "",
+    val hint: String = "",
+) {
+    /** 全部写法（主名在前，别名在后，已去重、大小写不敏感）。路由与展示都用它 */
+    val allNames: List<String> get() = (listOf(name) + aliases)
+        .distinctBy { it.lowercase() }
+
+    /** 详情页标题：有 label 用它，否则用主名 */
+    val displayLabel: String get() = label.ifEmpty { name }
+}
 
 /**
  * 插件注册的菜单项：详情页按此渲染入口
@@ -399,5 +464,32 @@ interface PluginSource {
     /** 发现期（启动/重载时）调用；Host 校验 manifest 后纳管 */
     fun discover(): List<Plugin>
 }
-/** 当前宿主支持的插件 API 版本（与 PluginHook.minApiVersion 对齐递增） */
-const val PLUGIN_API_VERSION = 4
+
+/**
+ * 当前宿主支持的插件 API 版本（与 PluginHook.minApiVersion 对齐递增）。
+ *
+ * ===== 版本史 =====
+ *   1~3  各自零散加字段（net 转发、ctx 注入项、设置类型）。
+ *   4    按键音效表（action=keysound）。
+ *   5    **统一入口**：插件只导出 meng.invoke(payload)，宿主按 payload.action
+ *        分派；旧的 renderPanel / transform / probe / keySounds / pairRules
+ *        五个顶层函数名一律不再被宿主调用，也不再回退。
+ *
+ * 【为什么这次是硬断而不是兼容】前几个版本都是纯增量（新字段、新 action），
+ * 旧插件不改也能跑。v5 把「宿主怎么调用插件」这件事整个换掉了，双轨并存会让
+ * 「插件写错了入口」表现为「行为诡异但看起来能用」——宿主悄悄退回旧函数名，
+ * 而旧函数可能是三个月前的实现。宁可让它在装载期就报错。
+ *
+ * 配套约束：MengPackage 只做「不高于此值」的上界校验；下界由插件包自己的
+ * apiVersion 决定——低于某版本的包会被拒装（见 MengPackage.install 下界分支）。
+ */
+const val PLUGIN_API_VERSION = 5
+
+/**
+ * 宿主能接受的最低插件接口版本。
+ *
+ * 与上界取同一个值：v5 删了旧入口，任何 apiVersion < 5 的包即使装进来也调不通。
+ * 让它在安装期就失败，并给出「请更新插件包」的明确指引，比装上之后面板白屏好。
+ * 将来若放宽（比如 v6 保留 v5 入口），把这里改成 5、上界改成 6 即可。
+ */
+const val PLUGIN_API_MIN = PLUGIN_API_VERSION

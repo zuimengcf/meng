@@ -18,7 +18,6 @@ import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
 import splitties.dimensions.dp
 import splitties.resources.drawable
 import splitties.views.dsl.constraintlayout.bottomOfParent
-import splitties.views.dsl.constraintlayout.centerHorizontally
 import splitties.views.dsl.constraintlayout.centerVertically
 import splitties.views.dsl.constraintlayout.constraintLayout
 import splitties.views.dsl.constraintlayout.endOfParent
@@ -29,7 +28,6 @@ import splitties.views.dsl.core.imageView
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
 import splitties.views.dsl.core.wrapContent
-import splitties.views.dsl.core.view
 import splitties.views.imageDrawable
 import splitties.views.setPaddingDp
 
@@ -44,13 +42,6 @@ class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radi
         setTextColor(theme.keyTextColor)
     }
 
-    /** 图片条目的缩略图（type 以 image/ 开头时显示） */
-    val imageView = imageView {
-        visibility = View.GONE
-        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-        setPaddingDp(4, 4, 4, 4)
-    }
-
     val pin = imageView {
         imageDrawable = drawable(R.drawable.ic_baseline_push_pin_24)!!.apply {
             setTint(theme.altKeyTextColor)
@@ -62,9 +53,6 @@ class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radi
         add(textView, lParams(matchParent, wrapContent) {
             centerVertically()
         })
-        add(imageView, lParams(dp(64), dp(64)) {
-            centerHorizontally()
-        })
         add(pin, lParams(dp(12), dp(12)) {
             bottomOfParent(dp(2))
             endOfParent(dp(2))
@@ -74,8 +62,6 @@ class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radi
     override val root = CustomGestureView(ctx).apply {
         isClickable = true
         minimumHeight = dp(30)
-        // 条目较矮，长按期间手指轻微漂移容易滑出 view 边界导致长按被静默取消（表现为「长按偶尔没反应」）。
-        // 额外放宽边界判定（touchSlop 之外再叠加），移动出界取消长按仍保留，只是容忍度变大。
         boundsSlop = dp(16f)
         foreground = RippleDrawable(
             ColorStateList.valueOf(theme.keyPressHighlightColor), null,
@@ -88,17 +74,11 @@ class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radi
             cornerRadius = radius
             setColor(theme.clipboardEntryColor)
         }
-        add(layout, lParams(matchParent, wrapContent))
+        add(layout, lParams(matchParent, matchParent))
     }
 
-    fun setEntry(text: String, pinned: Boolean, imagePath: String? = null) {
-        val isImage = imagePath != null
-        textView.visibility = if (isImage) View.GONE else View.VISIBLE
-        imageView.visibility = if (isImage) View.VISIBLE else View.GONE
+    fun setEntry(text: String, pinned: Boolean) {
         textView.text = text
-        if (isImage) {
-            runCatching { imageView.setImageURI(android.net.Uri.fromFile(java.io.File(imagePath))) }
-        }
         pin.visibility = if (pinned) View.VISIBLE else View.GONE
     }
 }

@@ -49,8 +49,10 @@ class SmartSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().s
                 .onFailure { requireContext().toast(R.string.smart_bundle_failed) }
         }
     }
+    // GetContent（ACTION_GET_CONTENT）：OpenDocument 只开系统文档界面，第三方文件管理器
+    // 不会出现在选择列表里。MIME 给 "*/*" 免得 .json 被过滤掉。
     private val importLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
+        ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null || !isAdded) return@registerForActivityResult
         lifecycleScope.launch {
@@ -116,7 +118,7 @@ class SmartSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().s
             category.addPreference(
                 R.string.smart_bundle_import,
                 R.string.smart_bundle_import_hint,
-                onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                onClick = { importLauncher.launch("*/*") }
             )
             category.addPreference(
                 R.string.smart_stats_view,

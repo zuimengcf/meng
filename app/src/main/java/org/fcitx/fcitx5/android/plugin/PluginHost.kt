@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.plugin
 import android.content.Context
 import org.fcitx.fcitx5.android.plugin.native.NativePanelHook
+import org.fcitx.fcitx5.android.plugin.native.NativeProbeHook
 import org.fcitx.fcitx5.android.plugin.native.NativePlugins
 import org.fcitx.fcitx5.android.utils.appContext
 import timber.log.Timber
@@ -99,9 +100,7 @@ object PluginHost {
     @Synchronized
     fun invalidate() {
         // 释放旧插件持有的 QuickJS 引擎（大数据常驻需显式回收）
-        all.forEach { plugin ->
-            if (plugin is ScriptPlugin) plugin.closeEngine()
-        }
+        all.forEach { plugin -> PluginCaps.release(plugin) }
         all.clear()
         sourceKindCache.clear()
         // 升级/重装后 id 不变，不清空就再也不会预热 —— 新版本带的 Lua 数据永远等不到转换
@@ -122,8 +121,10 @@ object PluginHost {
             sourceKindCache[m.id] = source.kind
             // 大数据脚本插件（pinyin/data 数 MB）首次加载耗时可能数秒，
             // 后台预热引擎，避免首次粘贴被管线 100ms 超时打断。
+            // 【预热仍是脚本专属】它预热的是 QuickJS 引擎与宿主侧词典库，
+            // 原生插件没有这两样可热的东西。判据集中在 PluginCaps，调用点不再写类型。
             if (plugin is ScriptPlugin) {
-                if (plugin.isHeavy()) plugin.warmUp()
+                if (PluginCaps.isHeavy(plugin)) plugin.warmUp()
                 prewarmPanel(plugin)
             }
         }
@@ -257,6 +258,151 @@ object PluginHost {
         }?.manifest?.id
     }
 
+    // ===== 语音合成源（第三方 TTS 插件）=====
+    //
+    // 【这一组方法为什么在宿主而不是插件里】《语音参数》这张设置页是宿主画的，
+    // 下拉列表也在宿主的对话框里。插件脚本跑在设置页之外（它是 settings 型，
+    // 根本没有面板），没法参与这个对话框——所以「有哪些可选通道」只能由宿主列举。
+    // 但**哪些插件算通道**不由宿主规定：插件在 manifest 里写 `tts:true` 自报，
+    // 宿主只按这个声明筛选。多一个 TTS 服务 = 装一个插件，宿主不改一行。
+
+    /**
+     * 列出所有可作为「合成通道」的插件：`(设置值, 显示名)` 列表。
+     *
+     * 设置值是 `plugin:<id>`，与内置通道 `system` / `mtts` 在同一个下拉里共存。
+     * 带前缀的理由：插件 id 是用户可预见的字符串，万一将来某个内置通道恰好叫
+     * 某个插件的 id，裸 id 就会撞车——而撞车的症状是「选了这个却走了那个」，
+     * 没有任何报错。前缀让两个命名空间永久分开。
+     *
+     * 门禁与 [shortLinkOwner] 一致：兼容 / 用户启用 / 未熔断。三缺一都不能出现，
+     * 否则用户会看到一个「选了不生效」的选项。
+     */
+    fun ttsSourceChoices(): List<Pair<String, String>> {
+        ensureInitialized()
+        return all.filter { p ->
+            val m = p.manifest
+            m.tts && compatible(p) && userEnabled(m) && !PluginPipeline.shouldTrip(m.id)
+        }.map { "${TTS_PLUGIN_PREFIX}${it.manifest.id}" to it.manifest.name }
+    }
+
+    /** 设置值的插件前缀，见 [ttsSourceChoices] */
+    const val TTS_PLUGIN_PREFIX = "plugin:"
+
+    /**
+     * 当前选中的合成通道对应哪个插件；内置通道（system/mtts）或插件不可用 → null。
+     *
+     * 【为什么这里要按 id 再查一次而不是直接信设置值】设置值是用户上一步存的字符串，
+     * 从那之后插件可能已被停用、熔断、卸载。朗读时以**当下**的可用性为准，
+     * 不然「插件卸了但下拉还停在它上面」会让朗读一直静默失败。
+     */
+    fun ttsPluginOf(engineValue: String): String? {
+        val id = engineValue.trim().removePrefix(TTS_PLUGIN_PREFIX)
+        if (!engineValue.trim().startsWith(TTS_PLUGIN_PREFIX)) return null
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == id } ?: return null
+        val m = plugin.manifest
+        if (!m.tts || !compatible(plugin) || !userEnabled(m) || PluginPipeline.shouldTrip(m.id)) return null
+        return id
+    }
+
+    /**
+     * 让某个 TTS 插件给出「这段文字的音频地址」。
+     *
+     * 只解析到「地址 + 可选请求头」这一层就交给调用方，**不在宿主这里下载**：
+     * 下载要遵守体积封顶、扩展名识别、代理设置，那些逻辑已经在
+     * [org.fcitx.fcitx5.android.input.MttsTtsClient] 里有一份，复制第二份必然分叉。
+     *
+     * @return 成功给 (url, headers)；插件拒绝/超时/返回 error 给 (null, 原因)
+     */
+    fun ttsUrlOf(
+        pluginId: String,
+        text: String,
+        speed: Float,
+        pitch: Float,
+    ): TtsSourceResult {
+        ensureInitialized()
+        val plugin = all.firstOrNull { it.manifest.id == pluginId }
+            ?: return TtsSourceResult.fail("插件不存在或已卸载")
+        // 【两处 hook 判定】manifest 声明管「该不该被问」，接口判定管「问得到吗」。
+        // 只判一处的话，一个声明了却没实现的插件会让这里 ClassCastException。
+        if (PluginHook.Tts !in plugin.manifest.hooks) return TtsSourceResult.fail("插件未声明 TTS 能力")
+        val source = PluginCaps.ttsSource(plugin)
+            ?: return TtsSourceResult.fail("插件未实现合成源接口")
+        val started = System.nanoTime()
+        var err: Throwable? = null
+        val raw = try {
+            source.ttsUrl(text, speed, pitch)
+        } catch (e: Throwable) {
+            err = e
+            null
+        } finally {
+            // 【这里为什么不套 counted】counted 会把异常原样往外抛，而 TTS 的
+            // 语义是「插件挂了也要给调用方一句人话」——上层拿到 null 会静默
+            // 退回系统 TTS，比抛一个没人 catch 的异常好。所以记账照抄一份，
+            // 但异常不外抛。口径仍是同一套 recordPanelCall：TTS 插件的 calls
+            // 才不会是 0，连续失败也才会被熔断拦下（否则坏插件拖死每次朗读）。
+            PluginPipeline.recordPanelCall(
+                pluginId, (System.nanoTime() - started) / 1_000_000, err,
+            )
+        } ?: return TtsSourceResult.fail(err?.message ?: "插件未返回结果")
+        return parseTtsPayload(raw)
+    }
+
+    /**
+     * 解析插件返回的载荷：可以是裸 URL，也可以是带 headers/error 的对象。
+     *
+     * 【为什么要容错三种形状】插件作者最先想到的一定是「直接返回地址」，
+     * 那是最自然的写法。要求他必须包一层 `{url:...}` 才能用，只会让人写错。
+     * 而真需要额外请求头（有些服务把 key 放头里）时，裸串又表达不了——
+     * 所以两种都收，另外把 `{error:...}` 单独认出来：插件明明说了原因，
+     * 宿主却只报「格式不对」，用户就再也拿不到那句有用的话了。
+     */
+    private fun parseTtsPayload(raw: String): TtsSourceResult {
+        val t = raw.trim().removeSurrounding("\"")
+        if (t.isEmpty() || t == "null") return TtsSourceResult.fail("插件未返回音频地址")
+        // 不像对象就按裸 URL 处理（含 :// 才当地址，避免把一句错误文案当地址去请求）
+        if (!t.startsWith("{")) {
+            return if (t.contains("://")) TtsSourceResult(t, emptyMap())
+            else TtsSourceResult.fail(t)
+        }
+        val o = runCatching { org.json.JSONObject(t) }.getOrNull()
+            ?: return TtsSourceResult.fail("插件返回的不是合法对象")
+        o.optString("error").takeIf { it.isNotBlank() }?.let { return TtsSourceResult.fail(it) }
+        val url = o.optString("url").trim()
+        if (url.isEmpty()) return TtsSourceResult.fail("插件返回里没有 url")
+        val headers = o.optJSONObject("headers")?.let { h ->
+            buildMap {
+                val it = h.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = h.optString(k, "")
+                    if (v.isNotEmpty()) put(k, v)
+                }
+            }
+        } ?: emptyMap()
+        return TtsSourceResult(url, headers)
+    }
+
+    /**
+     * 插件给出的合成源：地址 + 可选请求头，或一句可展示的失败原因。
+     *
+     * 【为什么不用 Pair】两个 String/Map 字段一旦调换位置，编译器照样通过，
+     * 症状是「把原因当地址去请求」——出错点在运行期最深处，排查极难。
+     * 带名字的结果类型让这类错误在装载期就消失。
+     */
+    data class TtsSourceResult(
+        /** 音频地址；null 表示这次合成不了 */
+        val url: String? = null,
+        /** 随下载一起发送的请求头（如 Authorization），由插件给出 */
+        val headers: Map<String, String> = emptyMap(),
+        /** url 为 null 时的可读原因，直接展示给用户 */
+        val reason: String? = null,
+    ) {
+        companion object {
+            fun fail(reason: String) = TtsSourceResult(url = null, reason = reason)
+        }
+    }
+
     /**【.meng 安装】安装成功后重扫 */
     fun installMeng(uri: android.net.Uri): MengPackage.InstallResult {
         ensureInitialized()
@@ -346,6 +492,13 @@ object PluginHost {
         if (!dir.exists()) return false
         prefEdit().remove(pluginKey(pluginId)).commit()
         PluginPipeline.resetStats(pluginId)
+        // 【数据包跟着走】数据包的挂载点是「某个插件」，插件没了它们就没有
+        // 读者了。留着不只是占空间：用户在数据页能看到一坨文件，却找不到
+        // 任何能用到它的地方——那比文件消失更难理解。
+        //
+        // 这个删除不可逆，但和插件本体是同一个动作：用户点的是「卸载这个插件」，
+        // 他的心智里那一整套（代码 + 词库 + 贴纸）都该消失。
+        runCatching { MengDataPack.uninstallAll(appContext, pluginId) }
         return runCatching { dir.deleteRecursively() }.getOrDefault(false).also {
             if (it) invalidate()
         }
@@ -390,6 +543,33 @@ object PluginHost {
      * 宿主窗口用它把空白的等待期换成真实等待动画——不传就只是没有进度提示，
      * 渲染结果完全一样。
      */
+    /**
+     * 记一次插件调用（耗时 + 失败数）后返回结果。
+     *
+     * 【为什么单独抽出来】改造前 `recordPanelCall` 的 try/catch/finally 在
+     * 面板、探针、TTS 五处逐字重复。重复本身不难看，问题是**口径**：
+     * 将来给统计加一列（比如 P99 耗时、按能力分类计数）要改五处，
+     * 漏一处就是某类插件的 calls 恒为 0 —— 而这种错在界面上看不出来，
+     * 只会表现为「这个插件的统计一直是 0」。
+     *
+     * 【为什么异常照样往外抛】记账是旁路，不能改变调用语义。插件抛异常时
+     * 上层要能拿到它（[PluginPipeline] 的熔断、面板的失败提示都靠这个）。
+     */
+    private fun <T> counted(pluginId: String, block: () -> T): T {
+        val started = System.nanoTime()
+        var err: Throwable? = null
+        try {
+            return block()
+        } catch (e: Throwable) {
+            err = e
+            throw e
+        } finally {
+            PluginPipeline.recordPanelCall(
+                pluginId, (System.nanoTime() - started) / 1_000_000, err,
+            )
+        }
+    }
+
     fun panelModelOf(
         pluginId: String,
         query: String? = null,
@@ -398,25 +578,8 @@ object PluginHost {
     ): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
-        // 原生插件：直接调 Kotlin，不经解释器。它没有引擎可预热、没有网络轮次可回喂，
-        // 一次调用就是一次函数返回 —— 所以放在 ScriptPlugin 分支**之前**，
-        // 而不是在脚本分支里加个 if。两者是并列的实现路径，不是特例。
-        if (plugin is NativePanelHook) {
-            val started = System.nanoTime()
-            var err: Throwable? = null
-            try {
-                return plugin.panelModel(query, ctxJson)
-            } catch (e: Throwable) {
-                err = e
-                throw e
-            } finally {
-                // 与脚本插件共用同一套记账：面板型插件的 calls 才不会是 0
-                PluginPipeline.recordPanelCall(
-                    pluginId, (System.nanoTime() - started) / 1_000_000, err,
-                )
-            }
-        }
-        // 【这里不再同步 rimeLua】
+        val renderer = PluginCaps.panelRenderer(plugin) ?: return null
+        // 【不再同步 rimeLua】
         //
         // 原实现在每次渲染面板前无条件 syncDeclared：把万象 tips_show.txt 全表
         // 按四条声明各扫一遍（车牌那条还要逐行判方向 + merge），首次再建 SQLite。
@@ -427,23 +590,11 @@ object PluginHost {
         // 才调 syncRimeLuaIfNeeded()（空 query 直接跳过）。装完插件的后台预热
         // （[prewarmPanel]）仍会提前把数据备好，所以点「数据」时通常也是快的。
         // 铁律不变：不复制数据、跟随万象更新——只是把「什么时候转」挪到真正需要时。
-        if (plugin is ScriptPlugin) {
-            // panel 型插件在这里记账：它的入口是面板，不走粘贴管线，
-            // 旧实现里 calls 恒为 0（AI 助手聊了上百轮统计仍是 0 就是这个原因）。
-            val started = System.nanoTime()
-            var err: Throwable? = null
-            try {
-                return plugin.panelModel(query, ctxJson, onNetStart)
-            } catch (e: Throwable) {
-                err = e
-                throw e
-            } finally {
-                PluginPipeline.recordPanelCall(
-                    pluginId, (System.nanoTime() - started) / 1_000_000, err,
-                )
-            }
-        }
-        return null
+        //
+        // 【记账放在这里而不是各实现里】panel 型插件不走粘贴管线，
+        // 旧实现里 calls 恒为 0（AI 助手聊了上百轮统计仍是 0 就是这个原因）。
+        // 原生与脚本共用这一处记账，才不会出现「换了实现统计就断」。
+        return counted(pluginId) { renderer.render(query, ctxJson, onNetStart) }
     }
 
     /**
@@ -456,6 +607,11 @@ object PluginHost {
      *
      * 为什么不做 AlarmManager：需求语义就是「打开输入法后才提醒」，
      * 键盘不弹不打扰；一次 tick = 一次本地脚本调用，开销毫秒级。
+     *
+     * 【为什么这里仍按 id 取 ScriptPlugin，不走 PluginCaps】tick 不是一项
+     * 「能力」，它要的是**具体那个插件**：ctx.store 注入、store.json 写回、
+     * notified 标记，全都依赖脚本插件那套持久化。换个实现这套语义就变了，
+     * 所以这里判类型是对的——不是遗漏的统一化。
      */
     fun todoTick() {
         ensureInitialized()
@@ -503,33 +659,38 @@ object PluginHost {
             }
         }
     }
-    /** 连通性测试：调插件脚本 probe()，宿主转发其 net 指令并返回报告文本；不支持则 null */
+    /**
+     * 连通性测试：调插件自己的 probe，宿主转发其 net 指令并返回报告文本；不支持则 null。
+     *
+     * 【历史坑·已修】改造前这里只有 `if (plugin is ScriptPlugin)`，原生插件
+     * 一律落到 `return null`；而同一份文件里的 [panelModelOf] 却额外判了
+     * `is NativePanelHook`——两个相邻方法口径不一致，等于**面板能调原生、
+     * 连通性测试不能**。症状是「点了没反应」，而代码看上去完全正常。
+     * 现在两侧都从 [PluginCaps] 取能力，这种不一致在结构上不可能再出现。
+     *
+     * 【返回 null 与返回一句话的区别】null 在 UI 上等于「没反应」。插件不提供
+     * 这项能力时返回 null 是对的（宿主据此隐藏入口）；而「提供了但用不了」
+     * 应该返回一句说明，让用户知道该去开什么开关。
+     */
     fun probeOf(pluginId: String): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
-        if (plugin is ScriptPlugin) {
-            val started = System.nanoTime()
-            var err: Throwable? = null
-            try {
-                return plugin.probe()
-            } catch (e: Throwable) {
-                err = e
-                throw e
-            } finally {
-                PluginPipeline.recordPanelCall(
-                    pluginId, (System.nanoTime() - started) / 1_000_000, err,
-                )
-            }
-        }
-        return null
+        // 【脚本版与原生版的语义差】脚本版靠返回 `{type:"net",requests:[...]}`
+        // 让宿主转发请求再回喂结果（它没有网络能力）；原生插件**自己能发请求**，
+        // 一次调用就是一次完整往返，不需要 net 指令循环。返回的都是最终报告文本。
+        //
+        // 【原生侧为什么不判 netEnabled】原生插件的请求由宿主 Kotlin 代码直接
+        // 发出，不经过 NetForwarder。实现方自己决定「没开联网开关就返回一句说明」——
+        // 那句说明比返回 null 有用：null 在 UI 上等于「点了没反应」。
+        val runner = PluginCaps.probeRunner(plugin) ?: return null
+        return counted(pluginId) { runner.run() }
     }
 
     /** 宿主侧词典搜索（dict.txt 数据不注入脚本，避免超限）；无词典返回 null */
     fun searchDictOf(pluginId: String, query: String, maxResults: Int = 20): String? {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return null
-        if (plugin is ScriptPlugin) return plugin.searchDict(query, maxResults)
-        return null
+        return PluginCaps.dictSearcher(plugin)?.search(query, maxResults)
     }
 
     /**
@@ -542,9 +703,7 @@ object PluginHost {
     fun invalidateDictOf(pluginId: String) {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return
-        if (plugin is ScriptPlugin) {
-            runCatching { plugin.closeDictDb() }
-        }
+        PluginCaps.closeDictDb(plugin)
     }
 
     // ===== 插件菜单数据：自定义规则（插件注册菜单，宿主存储）=====
@@ -600,6 +759,29 @@ object PluginHost {
         ensureInitialized()
         val plugin = all.firstOrNull { it.manifest.id == pluginId } ?: return fallback
         return plugin.manifest.settings.firstOrNull { it.key == key }?.defaultValue ?: fallback
+    }
+
+    /**
+     * 「点图顺手把说明文字放进剪贴板」这个开关，按**插件自己声明的默认值**裁决。
+     *
+     * ===== 为什么必须走这里，而不是各处 settingOf(…, "true") =====
+     * 同一个语义在宿主里有三处触发点：点图直插（IMAGE/IMAGE_DATA/IMGURL）、
+     * 单图分享、多图分享。三处若各自写死一个 "true" 当默认值，插件把
+     * manifest 里的默认值改成 false 后，只有**读过 manifest** 的那条路会跟着变，
+     * 其余几条依旧默认开——用户看到的就是「设置里明明关了，发图还是往剪贴板塞」。
+     * 所以默认值只有一处来源：manifest 的 defaultValue。
+     *
+     * ===== 为什么默认是「开」 =====
+     * 微信/QQ 收图根本不读 EXTRA_TEXT，直插通道也没有文字槽位，剪贴板是唯一
+     * 能捎带说明的地方。默认开等于「开箱就能用」；嫌重复的人（Telegram 那类
+     * 自带图注的接收端）在插件设置里关一次即可。插件没声明这一项时也按开算，
+     * 保持与加开关之前完全一致的行为。
+     *
+     * @return true 表示允许自动写剪贴板
+     */
+    fun autoCopyCaptionEnabled(pluginId: String): Boolean {
+        val def = settingDefaultOf(pluginId, "autoCopyCaption", "true")
+        return settingOf(pluginId, "autoCopyCaption", def) != "false"
     }
 
     /** 该插件 manifest 声明过的设置键集合（面板写设置通道的 key 白名单）。
@@ -873,13 +1055,27 @@ object PluginHost {
 
     /**
      * 一个插件「实际生效」的命令名列表（原名经用户覆盖后）。
+     *
      * 详情页展示与 CommandRouter 路由共用这一份判定，保证「页面上看到的」
      * 与「敲下去命中的」永远是同一批名字。
+     *
+     * ===== 别名怎么算在这里 =====
+     *
+     * 一条命令有多个写法（`name` + `aliases`）。用户改名/停用作用在**整条命令**上，
+     * 不是某一个写法上——否则会出现「`.rate` 改了名，`.汇率` 还叫原名」这种
+     * 半截状态。所以：
+     *
+     *   - 停用 → 这条命令的**全部**写法一起消失；
+     *   - 改名 → 全部写法一起消失，只剩用户给的**这一个**新名字
+     *            （用户表达的是「我要用这个名字」，不是「再给它加个别名」）；
+     *   - 没覆盖 → 全部写法原样生效。
+     *
+     * 存储的主键是命令的主名（[PluginCommand.name]），不是每个写法各存一份。
      */
-    fun effectiveCommands(m: PluginManifest): List<String> = m.commands.mapNotNull { c ->
+    fun effectiveCommands(m: PluginManifest): List<String> = m.commands.flatMap { c ->
         when {
-            commandDisabled(m.id, c) -> null
-            else -> commandAlias(m.id, c) ?: c
+            commandDisabled(m.id, c.name) -> emptyList()
+            else -> commandAlias(m.id, c.name)?.let { listOf(it) } ?: c.allNames
         }
     }
 
@@ -972,6 +1168,9 @@ object PluginHost {
         if (PluginHook.PanelRender in m.hooks && plugin !is PanelRenderHook) return false
         if (PluginHook.CommitObserve in m.hooks && plugin !is CommitObserveHook) return false
         if (PluginHook.KeySound in m.hooks && plugin !is KeySoundHook) return false
+        // 语音合成源：声明了 Tts 却没实现接口 → 拒载。不校验的话，
+        // 朗读时会在 ttsUrlOf 里走到「声明了但调不到」的分支静默失败。
+        if (PluginHook.Tts in m.hooks && plugin !is TtsSourceHook) return false
         return true
     }
     private fun userEnabled(m: PluginManifest): Boolean =
@@ -993,6 +1192,7 @@ object PluginHost {
             if (!root.exists()) return emptyList()
             return root.listFiles()?.filter { it.isDirectory }?.mapNotNull { dir ->
                 // script 插件（QuickJS）优先；否则 data 插件（规则净化）
+                // 两边的 from() 都会把同目录下的 commands.json 并进 manifest.commands
                 ScriptPlugin.from(dir) ?: DataPlugin.from(dir)
             } ?: emptyList()
         }

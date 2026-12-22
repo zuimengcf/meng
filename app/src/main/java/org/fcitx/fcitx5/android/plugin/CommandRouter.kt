@@ -71,8 +71,16 @@ object CommandRouter {
      * 只返回 String? 的话，后两种都是 null，宿主就只能沉默。
      */
     sealed class Route {
-        /** @param pluginId 命中的插件；@param parsed 本次解析结果（参数已剥净） */
-        data class Ok(val parsed: Parsed, val pluginId: String) : Route()
+        /**
+         * @param pluginId 命中的插件；@param parsed 本次解析结果（参数已剥净）
+         * @param command  命中的那条命令。插件有多条命令时，宿主靠它把「敲的是哪一条」
+         *                 （以及那条命令声明的 action）透传给插件，见 [PluginCommand.action]。
+         */
+        data class Ok(
+            val parsed: Parsed,
+            val pluginId: String,
+            val command: PluginCommand? = null,
+        ) : Route()
         /** 没有任何已启用插件声明这个名字 */
         data class Unknown(val parsed: Parsed) : Route()
         /**
@@ -140,7 +148,14 @@ object CommandRouter {
      */
     fun resolve(parsed: Parsed): Route {
         if (parsed.cmd.isEmpty()) return Route.Unknown(parsed)
-        return routeOf(ownersOf(parsed.cmd), parsed)
+        val hits = ownersOfDetailed(parsed.cmd)
+        // 冲突判定只按「有几个插件声明」——同一插件内的多条命令抢同一个名字
+        // 已在 PluginCommands.parse 阶段丢弃，走不到这里。
+        return when (hits.size) {
+            0 -> Route.Unknown(parsed)
+            1 -> Route.Ok(parsed, hits[0].first, hits[0].second)
+            else -> Route.Conflict(parsed, parsed.cmd, hits.map { it.first })
+        }
     }
 
     /**
@@ -164,9 +179,22 @@ object CommandRouter {
      * （「`c` 还被 A 也占着」）——两边共用同一份判定，才不会出现
      * 「详情页说没冲突、真敲下去却说冲突」。
      */
-    fun ownersOf(cmd: String): List<String> {
+    fun ownersOf(cmd: String): List<String> = ownersOfDetailed(cmd).map { it.first }
+
+    /**
+     * 与 [ownersOf] 相同，但把「命中的是哪一条命令」也带出来。
+     *
+     * 【为什么需要命令而不只是插件 id】一个插件可以挂几十条命令，每条命令指向
+     * 面板的不同页（`汇率` → 金融/汇率页，`股价` → 金融/股价页）。只回插件 id
+     * 的话，插件打开后只能靠「自己再按名字猜一遍」——那正是命令表独立成文件要
+     * 消灭的重复。带上 [PluginCommand] 后，宿主可以把它的 action 直接透传
+     * （`ctx.cmdAction`），插件不必再维护一份别名表。
+     *
+     * @return (插件 id, 命中的命令) 列表，按注册序
+     */
+    fun ownersOfDetailed(cmd: String): List<Pair<String, PluginCommand?>> {
         if (cmd.isEmpty()) return emptyList()
-        val owners = ArrayList<String>(2)
+        val owners = ArrayList<Pair<String, PluginCommand?>>(2)
         for (info in PluginHost.snapshot()) {
             val m = info.manifest
             if (m.action != "panel") continue
@@ -178,10 +206,17 @@ object CommandRouter {
             // `crazy4` 改名成 `c4`、或把不用的命令停用后，路由必须跟着变——
             // 否则「页面上显示的是 c4，敲 .crazy4 才有反应」，两边说的不是
             // 同一批名字。改回原名/恢复启用后自动回到 manifest 声明。
-            if (PluginHost.effectiveCommands(m).any { it.equals(cmd, ignoreCase = true) }) {
-                // 同一插件重复声明已由 parseManifest 去重，这里不会重复记
-                owners.add(m.id)
+            //
+            // 【为什么逐个命令自己比对，而不是查 effectiveCommands 的扁平表】
+            // 扁平表只给名字，给不出「这个名字属于哪条命令」。用户改名后旧名字
+            // 应当失效，若不落到具体命令上就判不出来。
+            val hit = m.commands.firstOrNull { c ->
+                if (PluginHost.commandDisabled(m.id, c.name)) return@firstOrNull false
+                val alias = PluginHost.commandAlias(m.id, c.name)
+                if (alias != null) alias.equals(cmd, ignoreCase = true)
+                else c.allNames.any { it.equals(cmd, ignoreCase = true) }
             }
+            if (hit != null) owners.add(m.id to hit)
         }
         return owners
     }

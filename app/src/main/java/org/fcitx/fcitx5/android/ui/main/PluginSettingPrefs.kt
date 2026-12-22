@@ -211,8 +211,27 @@ class PluginSettingPrefs(
     /** select 设置：当前值对应的显示标签（支持 "值|标签" 格式，否则显示原值） */
     private fun selectDisplayLabel(st: PluginSetting): String {
         val current = PluginHost.settingOf(pluginId, st.key, st.defaultValue)
-        return st.options.firstOrNull { it.substringBefore('|') == current }
+        return effectiveOptions(st).firstOrNull { it.substringBefore('|') == current }
             ?.substringAfter('|', missingDelimiterValue = current) ?: current
+    }
+
+    /**
+     * select 设置的生效选项：manifest 静态 options + 宿主运行期追加的动态选项。
+     *
+     * 【为什么需要动态追加】「合成通道」这类下拉的候选有一部分只有宿主知道：
+     * 当前装了哪些声明 tts 能力的插件。manifest 是作者安装时写死的文本，
+     * 追加项在作者预料之外。这里在**渲染时**现查现拼，列表永远反映当下状态。
+     *
+     * 【为什么只对 key="ttsEngine" 生效而不是所有 select】动态选项要求宿主里
+     * 存在一个「该到哪儿去查」的通用函数，而全宿主只有 TTS 一处有这种需求。
+     * 泛化它就得发明一套「select 的运行期数据源」声明——为单个用例造协议，
+     * 等第二个用例出现时几乎必然改设计。先窄后宽：等第二个用例出现再抽。
+     */
+    private fun effectiveOptions(st: PluginSetting): List<String> {
+        if (st.key != "ttsEngine" || st.type != "select") return st.options
+        val base = st.options.toMutableList()
+        PluginHost.ttsSourceChoices().forEach { (value, name) -> base.add("$value|$name") }
+        return base
     }
 
     /** 单选设置：弹窗选择（选项支持 "值|标签" 格式） */
@@ -222,13 +241,21 @@ class PluginSettingPrefs(
         pref: androidx.preference.Preference? = null,
     ) {
         val ctx = fragment.requireContext()
+        // 【系统音色】候选不是写死的：要向系统 TTS 引擎现拉 getVoices()。
+        // 全宿主只有这一个 select 需要「先问一遍系统再出弹窗」，所以单独走一条路，
+        // 不复用 effectiveOptions（那是在渲染时同步算的，等 8 秒会卡住设置页）。
+        if (st.key == "systemVoice") {
+            showSystemVoiceSetting(m, st, pref)
+            return
+        }
         val current = PluginHost.settingOf(m.id, st.key, st.defaultValue)
-        val labels = st.options.map { it.substringAfter('|', missingDelimiterValue = it) }.toTypedArray()
-        val curIdx = st.options.indexOfFirst { it.substringBefore('|') == current }.let { if (it < 0) 0 else it }
+        val opts = effectiveOptions(st)
+        val labels = opts.map { it.substringAfter('|', missingDelimiterValue = it) }.toTypedArray()
+        val curIdx = opts.indexOfFirst { it.substringBefore('|') == current }.let { if (it < 0) 0 else it }
         android.app.AlertDialog.Builder(ctx)
             .setTitle(st.label)
             .setSingleChoiceItems(labels, curIdx) { dialog, which ->
-                PluginHost.setSetting(m.id, st.key, st.options[which].substringBefore('|'))
+                PluginHost.setSetting(m.id, st.key, opts[which].substringBefore('|'))
                 dialog.dismiss()
                 // 有本行引用就就地刷新摘要，没有就整屏重建（兜底）
                 if (pref != null) pref.summary = summaryOf(st) else rebuild()
@@ -237,6 +264,60 @@ class PluginSettingPrefs(
             .show()
     }
 
+    /**
+     * 系统音色选择：向系统 TTS 引擎拉 getVoices() 后弹单选框。
+     *
+     * 【为什么要后台线程】TextToSpeech 的初始化/查询要走主线程消息，但调用方
+     * 本来就在设置页的 UI 线程上——直接等会把界面卡住 8 秒。这里开线程等它回，
+     * 再 post 回主线程出弹窗（与 mtts 的 dynamic 拉取同一个套路）。
+     */
+    private fun showSystemVoiceSetting(
+        m: PluginManifest,
+        st: PluginSetting,
+        pref: androidx.preference.Preference? = null,
+    ) {
+        val ctx = fragment.requireContext()
+        val current = PluginHost.settingOf(m.id, st.key, st.defaultValue)
+        val progress = android.app.ProgressDialog(ctx).apply {
+            setMessage("正在读取系统 TTS 音色列表…")
+            setCancelable(true)
+            setCanceledOnTouchOutside(false)
+            show()
+        }
+        Thread({
+            val names = org.fcitx.fcitx5.android.input.TtsAudioCommit.listSystemVoices(ctx)
+            fragment.activity?.runOnUiThread {
+                if (progress.isShowing) progress.dismiss()
+                if (!fragment.isAdded) return@runOnUiThread
+                if (names.isEmpty()) {
+                    android.widget.Toast.makeText(
+                        ctx, "没读到系统音色（TTS 引擎未就绪？）", android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    showTextSetting(m, st, pref)
+                    return@runOnUiThread
+                }
+                // 第一项固定「用引擎默认」：值空串 = 不调 setVoice
+                val values = mutableListOf("")
+                val labels = mutableListOf("用引擎默认（自动）")
+                for (n in names) { values.add(n); labels.add(n) }
+                if (current.isNotEmpty() && current !in values) {
+                    values.add(0, current); labels.add(0, "$current（当前值，不在列表里）")
+                }
+                val curIdx = values.indexOf(current).let { if (it < 0) 0 else it }
+                android.app.AlertDialog.Builder(ctx)
+                    .setTitle(st.label)
+                    .setSingleChoiceItems(labels.toTypedArray(), curIdx) { dialog, which ->
+                        PluginHost.setSetting(m.id, st.key, values[which])
+                        dialog.dismiss()
+                        if (pref != null) pref.summary = summaryOf(st) else rebuild()
+                    }
+                    .setNeutralButton("刷新") { _, _ -> showSystemVoiceSetting(m, st, pref) }
+                    .setPositiveButton("手动填写") { _, _ -> showTextSetting(m, st, pref) }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+        }, "meng-system-voice-${st.key}").start()
+    }
     /** 数值设置：数字键盘输入，越界自动夹取并提示区间 */
     private fun showNumberSetting(
         m: PluginManifest,

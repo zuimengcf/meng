@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name_release">梦</string>
+    <string name="provider_root_plugins">梦 · 插件</string>
+    <string name="provider_root_datapacks">梦 · 数据包</string>
     <string name="app_name_debug">梦 (调试)</string>
     <string name="save">保存</string>
     <string name="input_methods">输入法</string>
@@ -75,6 +77,7 @@
     <string name="open_source_licenses">开源软件许可</string>
     <string name="licenses_of_third_party_libraries">第三方库许可证</string>
     <string name="github_repo">GitHub 仓库</string>
+    <string name="plugin_repo">插件仓库</string>
     <string name="expanded_candidate_grid_span_count">表格样式展开候选词列数</string>
     <string name="no_config_options">目前没有可用的配置选项</string>
     <string name="unimplemented_type">⛔ 未实现类型</string>
@@ -299,6 +302,9 @@
     <string name="net_prompt_never">不再询问</string>
     <string name="plugin_detail_missing">插件不存在</string>
     <string name="plugin_detail_missing_hint">该插件已不在列表中，点击返回</string>
+    <string name="plugin_probe_running">正在测试连通性…</string>
+    <string name="plugin_probe_failed">测试出错：%1$s</string>
+    <string name="plugin_probe_unsupported">这个插件没有提供连通性测试。\n\n（插件需要在 manifest 里声明 type=probe 的菜单项）</string>
     <string name="plugin_menu_unimplemented">当前版本暂不支持</string>
     <string name="plugin_menu_custom_rules_title">自定义规则</string>
     <string name="plugin_menu_custom_rules_saved">自定义规则已保存</string>
@@ -371,6 +377,8 @@
     <string name="tts_synth_failed">语音合成失败</string>
     <string name="tts_mtts_failed">mtts 合成失败：%1$s</string>
     <string name="tts_synth_timeout">语音合成超时</string>
+    <string name="tts_synth_busy">正在合成，请稍候</string>
+    <string name="tts_synth_empty">语音引擎没有产出音频</string>
     <string name="tts_target_unsupported">当前输入框不支持语音</string>
     <string name="plugin_image_unsupported">当前输入框不支持图片</string>
     <string name="plugin_setting_rejected">设置键未在插件清单中声明，已拒绝写入</string>
@@ -452,4 +460,5 @@
     <string name="plugin_setting_dynamic_manual">手动填写</string>
     <string name="plugin_setting_dynamic_refresh">重新拉取</string>
     <string name="plugin_setting_dynamic_retry">重试</string>
+    <string name="password_vault">密码库</string>
 </resources>

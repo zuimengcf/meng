@@ -217,6 +217,24 @@
                 android:resource="@xml/input_method" />
         </service>
 
+        <!-- 系统自动填充服务（Android 官方 AutofillService）：
+             输入法拿不到网页域名 / autofillHints，只有这里能拿到。 -->
+        <service
+            android:name=".autofill.MengAutofillService"
+            android:exported="true"
+            android:label="@string/autofill_service_label"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.autofill.AutofillService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.autofill"
+                android:resource="@xml/autofill_service" />
+        </service>
+        <activity
+            android:name=".autofill.PasswordVaultActivity"
+            android:exported="false"
+            android:label="@string/autofill_service_label" />
         <service
             android:name=".FcitxRemoteService"
             android:exported="true"

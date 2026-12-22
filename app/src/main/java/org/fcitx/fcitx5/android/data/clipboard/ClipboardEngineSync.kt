@@ -172,18 +172,30 @@ object ClipboardEngineSync {
         a.addedDetails + b.addedDetails, a.updatedDetails + b.updatedDetails, a.deletedDetails + b.deletedDetails)
 
     // ------------------------------------------------------------------ 图片
-
+    /* 【哈希按 mtime+size 缓存】scanUnlocked 在 syncMutex 里对每张图片做
+     * sha256OfFile 全量读盘哈希，blobFile 每次访问还要再校验一遍。剪切板里
+     * 攒几张截图后，一次 scan 就是秒级持锁，面板的 delete()/capture() 都要
+     * 排队等锁——表现为「滑删后空白约 2 秒才补位」。图片内容不可变（写入后
+     * 不再修改），mtime+size 没变就等价于内容没变，缓存哈希是安全的。 */
+    private val shaCache = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, String>>()
+    private fun sha256OfCached(f: File): String? {
+        val m = f.lastModified(); val len = f.length()
+        val cached = shaCache[f.absolutePath]
+        if (cached != null && cached.first == m && cached.second == len) return cached.third
+        val s = ClipboardImageBlobs.sha256OfFile(f) ?: return null
+        shaCache[f.absolutePath] = Triple(m, len, s)
+        return s
+    }
     private fun imageSha(row: ClipboardEntry): String? {
         if (row.deleted || !row.type.startsWith("image/")) return null
         val file = row.imagePath?.takeIf { ClipboardPurge.isPrivateClipboardImage(it) }?.let(::File)?.takeIf { it.isFile } ?: return null
-        val sha = ClipboardImageBlobs.sha256OfFile(file) ?: error("图片读取失败，未确认同步完成")
+        val sha = sha256OfCached(file) ?: error("图片读取失败，未确认同步完成")
         knownBlobs[sha] = file
         return sha
     }
-
-    /** 本机上内容等于 [sha] 的图片文件（每次都校验哈希，文件被替换就作废）。 */
-    fun blobFile(sha: String): File? {
-        knownBlobs[sha]?.let { f -> if (ClipboardImageBlobs.sha256OfFile(f) == sha) return f else knownBlobs.remove(sha) }
+    /** 本机上内容等于 [sha] 的图片文件（mtime+size 未变时直接用缓存哈希校验，文件被替换就作废）。 */
+fun blobFile(sha: String): File? {
+        knownBlobs[sha]?.let { f -> if (sha256OfCached(f) == sha) return f else knownBlobs.remove(sha) }
         return ClipboardImageBlobs.find(ClipboardSnapshotStore.imagesDir(), sha)?.also { knownBlobs[sha] = it }
     }
 

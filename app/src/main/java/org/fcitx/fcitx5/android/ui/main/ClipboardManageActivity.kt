@@ -169,7 +169,6 @@ class ClipboardManageActivity : AppCompatActivity() {
             onClick = { entry -> if (advancedMode || entry.deleted) showAdvancedEntry(entry) else onEntryClick(entry) },
             onShare = { entry -> shareEntry(entry) },
             onDelete = { entry -> confirmDelete(entry) },
-            onMoveToGroup = { entry -> promptMoveToGroup(entry) },
             onStartDrag = { holder ->
                 if (canDragEntries()) {
                     dragging = true
@@ -225,9 +224,7 @@ class ClipboardManageActivity : AppCompatActivity() {
             if (ClipboardSyncClient.joinedRoom.isNotEmpty()) doSyncOnce() else showSyncMenu()
         }
         binding.clipboardRoomCard.setOnClickListener { showSyncMenu() }
-        binding.clipboardManageGroups.setOnClickListener {
-            ClipboardGroupDialog.show(this) { groupSignature = ""; loadEntries() }
-        }
+        binding.clipboardManageGroups.visibility = View.GONE
         binding.clipboardManageSort.setOnClickListener { promptSortMode() }
 
         refreshSyncUI()
@@ -852,22 +849,13 @@ class ClipboardManageActivity : AppCompatActivity() {
     }
 
     private fun renderGroupFilters(groups: List<org.fcitx.fcitx5.android.data.clipboard.db.ClipboardGroup>) {
-        val signature = groups.joinToString { "${it.id}:${it.name}" } + "|$selectedGroup"
+        // 【2.8.14 分组功能已删除】分组筛选条整块隐藏，只显示全部条目
+        binding.clipboardGroupFilters.visibility = View.GONE
+        selectedGroup = 0
+        val signature = "none"
         if (signature == groupSignature) return
         groupSignature = signature
         binding.clipboardGroupFilters.removeAllViews()
-        val filters = listOf(0 to "全部", -1 to "未分组") + groups.map { it.id to it.name }
-        filters.forEach { (id, label) ->
-            binding.clipboardGroupFilters.addView(Chip(this).apply {
-                text = label
-                isCheckable = true
-                isChecked = selectedGroup == id
-                setOnClickListener {
-                    if (selectedGroup != id) { selectedGroup = id; loadEntries() }
-                    else isChecked = true
-                }
-            })
-        }
     }
 
     /** Persist the entire unfiltered custom-order list only; filtered reordering is ambiguous. */
@@ -947,26 +935,12 @@ class ClipboardManageActivity : AppCompatActivity() {
     private fun showDeletedSnackbar() {
         Snackbar.make(binding.root, "已删除", Snackbar.LENGTH_SHORT).show()
     }
-
-    /** 弹出「移到分组」选择框：未分组 + 全部分组。 */
+    /** 弹出「移到分组」选择框：分组功能已删除，不再使用。 */
+    @Suppress("unused")
     private fun promptMoveToGroup(entry: ClipboardEntry) {
-        scope.launch {
-            val groups = withContext(Dispatchers.IO) { ClipboardManager.getGroups() }
-            val labels = arrayOf(getString(R.string.group_ungrouped)) + groups.map { it.name }
-            val groupIds = arrayOf(0) + groups.map { it.id }
-            AlertDialog.Builder(this@ClipboardManageActivity)
-                .setTitle(R.string.move_to_group)
-                .setItems(labels) { _, which ->
-                    val gid = groupIds[which]
-                    scope.launch {
-                        withContext(Dispatchers.IO) { ClipboardManager.setEntryGroup(entry.id, gid) }
-                        loadEntries()
-                    }
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
+        // 分组功能已下线（图片与分组独立成「图片剪贴板」插件入口），保留空实现避免外部引用报错。
     }
+
 
     private fun setSyncClipboard(text: String) {
         clipboardManager.setPrimaryClip(ClipData.newPlainText("clipboard sync addr", text))

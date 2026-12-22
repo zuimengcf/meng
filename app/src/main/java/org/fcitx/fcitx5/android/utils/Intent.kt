@@ -12,6 +12,7 @@ import android.os.Parcelable
 import android.provider.DocumentsContract
 import androidx.annotation.RequiresApi
 import org.fcitx.fcitx5.android.BuildConfig
+import org.fcitx.fcitx5.android.provider.FcitxDataProvider
 
 inline fun <reified T : Parcelable> Intent.parcelable(key: String): T? {
     // https://issuetracker.google.com/issues/240585930#comment6
@@ -47,6 +48,21 @@ fun buildPrimaryStorageIntent(path: String = ""): Intent {
 }
 
 fun buildDocumentsProviderIntent(): Intent {
-    val uri = DocumentsContract.buildRootUri("${BuildConfig.APPLICATION_ID}.provider", "files")
+    val uri = DocumentsContract.buildRootUri("${BuildConfig.APPLICATION_ID}.provider", FcitxDataProvider.ROOT_RIME)
+    return Intent(Intent.ACTION_VIEW, uri)
+}
+
+/**
+ * 直接跳到某个插件在文件管理器里的目录。
+ *
+ * 【为什么给插件单独一个入口】插件目录是第二个根，用户从「梦输入法」根逐层点进去
+ * 也能找到，但那条路径是 `plugins/<id>`——在插件数据页看到「TeleBox 占 3.2 MB」
+ * 之后还要自己记住 id 再去文件管理器翻，是没必要的往返。
+ */
+fun buildPluginDirIntent(pluginId: String): Intent {
+    val uri = DocumentsContract.buildDocumentUri(
+        "${BuildConfig.APPLICATION_ID}.provider",
+        "${FcitxDataProvider.ROOT_PLUGINS}:$pluginId"
+    )
     return Intent(Intent.ACTION_VIEW, uri)
 }

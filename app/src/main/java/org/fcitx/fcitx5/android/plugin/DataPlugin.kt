@@ -248,7 +248,11 @@ class DataPlugin private constructor(
             if (!dir.isDirectory) return null
             val mf = File(dir, "manifest.json")
             if (!mf.exists()) return null
-            val manifest = MengPackage.parseManifest(mf.readText()) ?: return null
+            // 命令表与 manifest 同级、独立成文件（同 ScriptPlugin.from 的处理）
+            val base = MengPackage.parseManifest(mf.readText()) ?: return null
+            val manifest = base.copy(
+                commands = PluginCommands.parse(java.io.File(dir, PluginCommands.FILE)).commands
+            )
             // 只支持数据插件（脚本插件二期）
             if (manifest.type != "data") return null
             var rules: TrackerRules? = null

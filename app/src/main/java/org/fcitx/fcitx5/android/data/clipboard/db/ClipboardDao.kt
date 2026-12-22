@@ -63,6 +63,10 @@ interface ClipboardDao {
     @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE id=:id AND deleted=0 LIMIT 1")
     suspend fun get(id: Int): ClipboardEntry?
 
+    /** 按 id 取行，不区分 deleted（撤销删除时判断该行还在不在：墓碑 vs 已物理删除）。 */
+    @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE id=:id LIMIT 1")
+    suspend fun getAny(id: Int): ClipboardEntry?
+
     @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE rowId=:rowId AND deleted=0 LIMIT 1")
     suspend fun get(rowId: Long): ClipboardEntry?
 
@@ -158,6 +162,17 @@ interface ClipboardDao {
 
     @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE text=:text AND sensitive=:sensitive AND deleted=0 LIMIT 1")
     suspend fun find(text: String, sensitive: Boolean = false): ClipboardEntry?
+    /**
+     * 同一段文本最近的一条删除墓碑。
+     *
+     * 【用来干什么】`find` 只查 `deleted=0`，所以「复制 → 删除」之后那段文本在可见表里
+     * 已经不存在了，捕获链（尤其是进程重启后的补查）会把它当成新条目再插一条——用户看到
+     * 的就是删掉的条目又回来了。这里给捕获链一把对照尺：墓碑的 `updatedAt` 晚于剪贴板
+     * 自带的复制时间戳，说明这次复制发生在删除之前，属于同一次已删除的复制，不入库；
+     * 用户之后真的重新复制一遍（时间戳更新）则照常入库。
+     */
+    @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE text=:text AND sensitive=:sensitive AND deleted=1 ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun findDeletedTombstoneByText(text: String, sensitive: Boolean): ClipboardEntry?
 
     /** 供导入使用：按 id 覆盖式写入一条条目（用于恢复完整记录） */
     @Query("DELETE FROM ${ClipboardEntry.TABLE_NAME} WHERE id=:id")

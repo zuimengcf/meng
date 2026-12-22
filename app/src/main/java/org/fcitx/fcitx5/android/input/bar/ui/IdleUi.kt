@@ -21,6 +21,7 @@ import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent
 import org.fcitx.fcitx5.android.input.bar.ui.idle.ButtonsBarUi
 import org.fcitx.fcitx5.android.input.bar.ui.idle.ClipboardSuggestionUi
+import org.fcitx.fcitx5.android.input.bar.ui.idle.PasswordSuggestionUi
 import org.fcitx.fcitx5.android.input.bar.ui.idle.InlineSuggestionsUi
 import org.fcitx.fcitx5.android.input.bar.ui.idle.NumberRow
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener
@@ -50,7 +51,7 @@ class IdleUi(
 ) : Ui {
 
     enum class State {
-        Empty, Toolbar, Clipboard, NumberRow, InlineSuggestion
+        Empty, Toolbar, Clipboard, NumberRow, InlineSuggestion, PasswordFill
     }
 
     var currentState = State.Empty
@@ -83,6 +84,9 @@ class IdleUi(
 
     val clipboardUi = ClipboardSuggestionUi(ctx, theme)
 
+    /** 密码填充建议条（焦点在密码框时显示，见 State.PasswordFill） */
+    val passwordUi = PasswordSuggestionUi(ctx, theme)
+
     val numberRow = NumberRow(ctx, theme).apply {
         visibility = View.GONE
     }
@@ -94,6 +98,7 @@ class IdleUi(
         add(buttonsUi.root, lParams(matchParent, matchParent))
         add(clipboardUi.root, lParams(matchParent, matchParent))
         add(inlineSuggestionsBar.root, lParams(matchParent, matchParent))
+        add(passwordUi.root, lParams(matchParent, matchParent))
     }
 
     private val inAnimation by lazy {
@@ -223,6 +228,7 @@ class IdleUi(
             State.Clipboard -> animator.displayedChild = 2
             State.NumberRow -> {}
             State.InlineSuggestion -> animator.displayedChild = 3
+            State.PasswordFill -> animator.displayedChild = 4
         }
         if (state == State.NumberRow) {
             numberRow.keyActionListener = commonKeyActionListener.listener

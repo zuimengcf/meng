@@ -49,6 +49,8 @@ import java.util.Locale
 class PluginDataFragment : Fragment() {
 
     /** 导入备份：选 zip 后先 peek 元信息，再问用户怎么恢复 */
+// GetContent（ACTION_GET_CONTENT）而不是 OpenDocument：只有它能唤起第三方文件
+    // 管理器，OpenDocument 只会开系统文档界面。MIME 给 "*/*" 避免 .zip 被置灰。
     private val importLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@registerForActivityResult
         viewLifecycleOwner.lifecycleScope.launch {
@@ -149,7 +151,7 @@ class PluginDataFragment : Fragment() {
             // ===== 1. 导入 =====
             body.addView(sectionTitle(ctx, "导入备份", fg))
             body.addView(row(ctx, "从备份文件恢复", "选择 .zip 备份，可只恢复设置或全部恢复", fg, sub) {
-                importLauncher.launch("application/zip")
+                importLauncher.launch("*/*")
             })
 
             // ===== 2. 使用记录 =====
@@ -204,6 +206,7 @@ class PluginDataFragment : Fragment() {
                     setPadding(0, ctx.dp(8), 0, ctx.dp(4))
                 }
                 actions.addView(chip(ctx, "浏览目录", fg) { openBrowser(m.id, m.name) })
+                actions.addView(chip(ctx, "文件管理器", fg) { openInFileManager(m.id) })
                 actions.addView(chip(ctx, "导出备份", fg) { exportDialog(m.id, m.name, builtin) })
                 block.addView(actions)
                 body.addView(block)
@@ -258,6 +261,23 @@ class PluginDataFragment : Fragment() {
     }
 
     // ===== 目录浏览（二级页面）=====
+
+    /**
+     * 用系统文件管理器打开该插件的目录。
+     *
+     * 【为什么单独给这条入口】「浏览目录」是本页自带的只读浏览（能看层级、能删数据，
+     * 但不能拷进拷出）。真要往里放素材、把日志拖出来，还是得靠文件管理器。
+     * 而插件目录在应用私有区，普通文件管理器从 `Android/data` 进不去——
+     * 唯一的路是走我们自己的 DocumentsProvider，所以这里直接把那个 URI 抛出去。
+     */
+    private fun openInFileManager(pluginId: String) {
+        val ctx = requireContext()
+        runCatching {
+            ctx.startActivity(org.fcitx.fcitx5.android.utils.buildPluginDirIntent(pluginId))
+        }.onFailure {
+            toast("没有可用的文件管理器")
+        }
+    }
 
     private fun openBrowser(pluginId: String, name: String) {
         val ctx = requireContext()

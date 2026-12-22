@@ -13,7 +13,13 @@ QjsEngine().use { qjs ->   // 默认：堆 128MB / 栈 256KB / 脚本 64MB / 单
     val out = qjs.call("transform", text, """{"targetPackage":"com.tencent.mm"}""", 50)
 }
 ```
-插件脚本只需定义全局函数：`function transform(text, ctx) { return text }`，必须返回字符串。
+引擎本身不关心插件约定：`call(name, ...)` 取的是全局作用域里**名为 name 的函数的**，
+不做路径解析（`"meng.invoke"` 会被当成一个名字里带点的全局变量，永远取不到）。
+所以宿主不能直接调 `meng.invoke`，而是由注入的公共库提供顶层桥接函数
+`__meng_dispatch__(firstArg, ctxJson)` 转发过去。插件侧的入口约定见
+`plugin-packages/src/README.md` 第 6.0 节（统一入口 `meng.invoke(payload)`）。
+
+回调结果**必须是字符串**，返回对象会抛 `BAD_RESULT`。
 
 异常统一为 `QjsException`，`kind`：SCRIPT / TIMEOUT / INTERRUPTED / OOM / BAD_RESULT / INTERNAL / TOO_LARGE / CLOSED。任何异常都应上屏原文。
 `interrupt()` 可从任意线程调用；调用可跨线程（内部串行化）。

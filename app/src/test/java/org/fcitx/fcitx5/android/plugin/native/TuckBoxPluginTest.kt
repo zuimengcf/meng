@@ -109,10 +109,10 @@ class TuckBoxPluginTest {
         val texts = cellsOf(JSONObject(plugin(tucked, installed).panelModel(null, null)))
             .map { it.getString("text") }
         // 首格是说明（「已收纳 N 个」），插件格从第二个开始
-        assertEquals("已收纳 4 个 · 点按打开", texts.first())
+        assertEquals("已收纳 4 个 · " + TuckBoxPlugin.HINT_TAP_ICON, texts.first())
         assertEquals("甲", texts[1])
-        assertTrue(texts.any { it == "乙（已停用）" })
-        assertTrue(texts.any { it == "丙（已熔断）" })
+        assertTrue(texts.any { it == "乙（停用）" })
+        assertTrue(texts.any { it == "丙（熔断）" })
         assertTrue(texts.any { it == "丁（不兼容）" })
     }
 
@@ -134,7 +134,11 @@ class TuckBoxPluginTest {
         val texts = cellsOf(JSONObject(plugin(tucked, installed).panelModel(null, null)))
             .map { it.getString("text") }
         // 首格是说明，最后是「全部取回」
-        assertEquals(listOf("已收纳 3 个 · 点按打开", "甲", "乙", "丙", "全部取回"), texts)
+        assertEquals(
+            listOf("已收纳 3 个 · " + TuckBoxPlugin.HINT_TAP_ICON,
+                "甲", "乙", "丙", "全部取回"),
+            texts,
+        )
     }
 
     // ===== 点按通道 =====

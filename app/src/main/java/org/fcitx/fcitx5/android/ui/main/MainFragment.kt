@@ -114,6 +114,15 @@ class MainFragment : PaddingPreferenceFragment() {
                     R.drawable.ic_clipboard,
                     SettingsRoute.Clipboard
                 )
+                addPreference(
+                    R.string.password_vault,
+                    null, // 无副标题；占位防错位到 summary 重载
+                    R.drawable.ic_baseline_fingerprint_24
+                ) {
+                    startActivity(
+                        Intent(requireContext(), org.fcitx.fcitx5.android.autofill.PasswordVaultActivity::class.java)
+                    )
+                }
                 addDestinationPreference(
                     R.string.emoji_and_symbols,
                     R.drawable.ic_baseline_emoji_symbols_24,

@@ -89,23 +89,36 @@ abstract class ClipboardAdapter(
         ViewHolder(ClipboardEntryUi(parent.context, theme, entryRadius))
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
+        // 【修复】洗掉回收视图可能带着的动画残留（alpha<1/位移/scale）。
+        // 弹窗被关闭时 DefaultItemAnimator 的 add/move 动画会死在半程，这些
+        // 毒视图进回收池后若不复位，复用绑定的条目会永久透明/错位 = 可视区
+        // 出现条目高的空洞（布局坐标无缝、top/bottom 全对，只有渲染是坏的）。
+        with(holder.entryUi.root) {
+            animate().cancel()
+            alpha = 1f
+            translationX = 0f
+            translationY = 0f
+            scaleX = 1f
+            scaleY = 1f
+        }
         val entry = getItem(position)
         if (entry == null) {
+            // 【修复】Paging 占位符（null）复用了回收来的视图：必须把旧文本清掉，
+            // 否则会残留上一个条目的文字与行高（如 3 行条目突然变成 4 行高）。
             with(holder.entryUi) {
-                setEntry("", pinned = false)
+                setEntry("", false)
                 root.setOnClickListener(null)
                 root.setOnLongClickListener(null)
-                root.isClickable = false
-                root.isLongClickable = false
             }
             return
         }
         with(holder.entryUi) {
-            val isImage = entry.type.startsWith("image/") && entry.imagePath != null
+            // 图片条目已迁出主列表；只可能剩同步过来的占位行（imagePath 为空）。
+            val imagePlaceholder = entry.type.startsWith("image/") && entry.imagePath == null
             setEntry(
-                if (isImage) "" else excerptText(entry.text, entry.sensitive && maskSensitive),
-                entry.pinned,
-                entry.imagePath
+                if (imagePlaceholder) "［图片］"
+                else excerptText(entry.text, entry.sensitive && maskSensitive),
+                entry.pinned
             )
             root.setOnClickListener {
                 onPaste(entry)
@@ -123,20 +136,11 @@ abstract class ClipboardAdapter(
                         onPin(entry.id)
                     }
                 }
-                menu.item(
-                    if (isImage) R.string.clipboard_image_open else R.string.edit,
-                    R.drawable.ic_baseline_edit_24, iconTint
-                ) {
-                    onEdit(entry)
+                menu.item(R.string.edit, R.drawable.ic_baseline_edit_24, iconTint) {
+                    onEdit(entry.id)
                 }
-                menu.item(
-                    if (isImage) R.string.clipboard_image_copy else R.string.segment,
-                    R.drawable.ic_baseline_scissors_24, iconTint
-                ) {
+                menu.item(R.string.segment, R.drawable.ic_baseline_scissors_24, iconTint) {
                     onSegment(entry)
-                }
-                menu.item(R.string.move_to_group, R.drawable.ic_baseline_extension_24, iconTint) {
-                    onMoveToGroup(entry)
                 }
                 menu.item(R.string.share, R.drawable.ic_baseline_share_24, iconTint) {
                     onShare(entry)
@@ -171,14 +175,11 @@ abstract class ClipboardAdapter(
 
     abstract fun onUnpin(id: Int)
 
-    abstract fun onEdit(entry: ClipboardEntry)
+    abstract fun onEdit(id: Int)
 
-    abstract fun onMoveToGroup(entry: ClipboardEntry)
+    abstract fun onSegment(entry: ClipboardEntry)
 
     abstract fun onShare(entry: ClipboardEntry)
 
     abstract fun onDelete(id: Int)
-
-    abstract fun onSegment(entry: ClipboardEntry)
-
 }

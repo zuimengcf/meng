@@ -52,11 +52,12 @@ class ScriptPlugin private constructor(
     private var dictFiles: List<File>,
     /** 词典所在目录（插件自己的目录）；运行时重扫文件用 */
     private val dictDir: File?,
-) : Plugin, PasteTransformHook, KeyCommitHook, KeySoundHook {
+) : Plugin, PasteTransformHook, KeyCommitHook, KeySoundHook, TtsSourceHook {
 
     /** 懒创建且复用的 QuickJS 引擎：数据随 load 一次常驻 */
     @Volatile
     private var engine: QjsEngine? = null
+
     @Volatile
     private var disposed = false
     private val engineLock = Any()
@@ -81,6 +82,25 @@ class ScriptPlugin private constructor(
                 QjsEngine.DEFAULT_MAX_OUTPUT_BYTES,
             )
             qjs.load(buildSource(), "${manifest.id}/plugin.js", SCRIPT_LOAD_TIMEOUT_MS)
+            // 【装载期入口校验】旧入口已删除，插件必须导出 `meng.invoke`。
+            //
+            // 为什么校验放在这里而不是安装时：安装只解 zip，不跑脚本；脚本能不能
+            // 跑起来只有 load 完才知道。放在 engine() 里，代价是每次建引擎多一次
+            // 极短的 call（__meng_probe__ 只做一个 typeof），换来的是「不合格插件
+            // 在第一次真正使用时就报出人话的错误」，而不是面板白屏 + 一句
+            // 「result is not a string」。
+            //
+            // probe 返回 '1'/'0'，不是布尔——引擎要求结果必须是字符串。
+            val hasInvoke = runCatching {
+                qjs.call(PROBE_INVOKE_SCRIPT, "", "{}", INVOKE_PROBE_TIMEOUT_MS)
+            }.getOrNull()?.trim() == "1"
+            if (!hasInvoke) {
+                runCatching { qjs.close() }
+                throw IllegalStateException(
+                    "插件 ${manifest.id} 未导出统一入口 meng.invoke(payload)，" +
+                        "不符合插件接口 v$PLUGIN_API_VERSION 要求。请更新插件包。"
+                )
+            }
             engine = qjs
             return qjs
         }
@@ -99,19 +119,44 @@ class ScriptPlugin private constructor(
         if (dataJson != null) {
             sb.append("var __DATA__=").append(dataJson).append(";\n")
         }
+        // 公共库分两段拼接，理由见 PluginRuntimeLib.MOUNT 的注释：
+// SOURCE 在源码前只算出 lib（插件顶层就能用 meng.ui.*）；
+// MOUNT 在源码后才挂到全局 meng（否则会覆盖插件的 function meng 声明）。
+        sb.append(PluginRuntimeLib.SOURCE).append("\n")
         sb.append(scriptSource)
-        // 面板插件（action=panel）的 renderPanel 返回 JS 对象，而引擎 call 只接受字符串
-        // 返回值（native 层 "result is not a string"）。统一包一层自动 JSON.stringify，
-        // 宿主 PluginPanelRenderer.render(model: String) 恰好消费 JSON 字符串，插件脚本零改动。
-        if (manifest.action == "panel") {
+        // 返回值序列化包装：引擎 call 只接受字符串结果（native 层
+        // "result is not a string"），而 panel/probe/tts 三种 action 的返回值
+        // 天然是 JS 对象。统一包一层自动 JSON.stringify，宿主侧直接消费 JSON 字符串。
+        //
+        // 【为什么作用域是 panel 型或 Tts 型】面板插件的返回是 UI 树对象；
+        // TTS 插件的返回是 {url,headers} 对象。两者之外（粘贴变换等）返回
+        // 纯文本，wrap 内部按 payload.action 判断后原样透传，不受影响。
+        if (manifest.action == "panel" || PluginHook.Tts in manifest.hooks) {
             sb.append(
-                "\nif (typeof __meng_panel_wrap__ === 'undefined') {\n" +
-                "  var __meng_orig_renderPanel__ = renderPanel;\n" +
-                "  renderPanel = function(query, ctx) {\n" +
-                "    var r = __meng_orig_renderPanel__(query, ctx);\n" +
-                "    if (typeof r === 'string') return r;\n" +
-                "    return JSON.stringify(r);\n" +
-                "  };\n" +
+                "\n// 【为什么先写 var 声明】宿主 load 带 JS_EVAL_FLAG_STRICT，strict mode\n" +
+                "// 下给未声明变量赋值会抛 ReferenceError（同 PluginRuntimeLib 里 meng 那处）。\n" +
+                "// 这里少一行 var，load 就整体失败，症状是所有面板插件一起「面板渲染失败」。\n" +
+                "var __meng_panel_wrap__;\n" +
+                "if (typeof __meng_panel_wrap__ === 'undefined') {\n" +
+                "  __meng_panel_wrap__ = 1;\n" +
+                "  // 插件定义 meng.invoke(payload)。action=panel/probe 时要自动序列化。\n" +
+                "  // 【为什么包在这里而不是 dispatch 里】dispatch 是所有 action 共用的，\n" +
+                "  // 只有 panel/probe 需要 stringify（transform 必须返回纯文本，多引号就废了）。\n" +
+                "  // 包在 meng.invoke 上，dispatch 自然拿到已序列化的结果。\n" +
+                "  // 【为什么不检查 typeof === 'function'】旧入口已删除，没导出 meng.invoke\n" +
+                "  // 的插件在装载期就被判不合格（见 [PluginStatus.PLUGIN_API_VERSION]），\n" +
+                "  // 能跑到这里的插件必然有它。留着判断只会掩盖「这插件其实不该被加载」。\n" +
+                "  if (meng && typeof meng.invoke === 'function') {\n" +
+                "    var __meng_orig_invoke__ = meng.invoke;\n" +
+                "    meng.invoke = function(payload) {\n" +
+                "      var r = __meng_orig_invoke__(payload);\n" +
+                "      // tts：返回值可能是 {url,headers} 对象，引擎同样只收字符串——一并序列化。\n" +
+                "      if (payload && (payload.action === 'panel' || payload.action === 'probe' || payload.action === 'tts') &&\n" +
+                "          r !== null &&\n" +
+                "          typeof r === 'object') return JSON.stringify(r);\n" +
+                "      return r;\n" +
+                "    };\n" +
+                "  }\n" +
                 "}\n"
             )
         }
@@ -218,9 +263,7 @@ class ScriptPlugin private constructor(
         val ctxJson = buildCtxJson(ctx)
         return try {
             val qjs = engine()
-            val out = synchronized(qjs) {
-                qjs.call(ENTRY_FUNCTION, text, ctxJson, SCRIPT_CALL_TIMEOUT_MS)
-            }
+            val out = callEntry(qjs, ACTION_TRANSFORM, text, ctxJson, SCRIPT_CALL_TIMEOUT_MS)
             // 返回字符串 == text 则未改动，走 NotHandled 避免污染
             if (out == text) PasteResult.NotHandled else PasteResult.Text(out)
         } catch (e: QjsException) {
@@ -254,9 +297,7 @@ class ScriptPlugin private constructor(
                 injectSettings(o)
                 o.toString()
             }.getOrDefault("{}")
-            val out = synchronized(qjs) {
-                qjs.call("pairRules", "", ctx, SCRIPT_CALL_TIMEOUT_MS)
-            }
+            val out = callEntry(qjs, ACTION_PAIR_RULES, "", ctx, SCRIPT_CALL_TIMEOUT_MS)
             out.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
         } catch (e: QjsException) {
             Timber.w("ScriptPlugin ${manifest.id} pairRules failed: ${e.kind}, ${e.message}")
@@ -288,9 +329,7 @@ class ScriptPlugin private constructor(
                 injectSettings(o)
                 o.toString()
             }.getOrDefault("{}")
-            val out = synchronized(qjs) {
-                qjs.call("keySounds", "", ctx, SCRIPT_CALL_TIMEOUT_MS)
-            }
+            val out = callEntry(qjs, ACTION_KEY_SOUNDS, "", ctx, SCRIPT_CALL_TIMEOUT_MS)
             out.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
         } catch (e: QjsException) {
             Timber.w("ScriptPlugin ${manifest.id} keySounds failed: ${e.kind}, ${e.message}")
@@ -300,6 +339,106 @@ class ScriptPlugin private constructor(
             null
         }
     }
+    /**
+     * 语音合成源：向脚本要「这段文字对应的音频地址」。
+     *
+     * 脚本约定：在 `meng.invoke` 里处理 `payload.action === 'tts'`，返回
+     *   - 一段纯 URL 字符串；
+     *   - 或 `{url:"...", headers:{...}}`（需要额外请求头时）；
+     *   - 或 `{error:"..."}` 表示合成不了（宿主原样展示）。
+     *
+     * 参数从 ctx 里读（与其它 action 一样走 ctxJson），而不是塞进 firstArg：
+     * firstArg 只有一个字符串位置，而这里要传「文字 + 语速 + 音调」三个入参。
+     * 文字走 ctx.ttsText，语速/音调走 ctx.ttsSpeed / ctx.ttsPitch，
+     * 都与面板的 query 分开命名，插件不会把两者搞混。
+     *
+     * 返回 null 表示不介入：没声明 Tts hook、脚本没处理该 action、或执行出错。
+     * 异常一律吞掉——朗读失败不该让整个输入法崩掉，调用方会退回「合成失败」提示。
+     */
+    override fun ttsUrl(text: String, speed: Float, pitch: Float): String? {
+        if (PluginHook.Tts !in manifest.hooks) return null
+        return try {
+            val qjs = engine()
+            val ctx = runCatching {
+                val o = JSONObject()
+                injectSettings(o)
+                o.put("ttsText", text)
+                o.put("ttsSpeed", speed.toDouble())
+                o.put("ttsPitch", pitch.toDouble())
+                o.toString()
+            }.getOrDefault("{}")
+            // firstArg 留空：文字已经在 ctx.ttsText 里，不重复传一份
+            val out = callEntry(qjs, ACTION_TTS, "", ctx, TTS_CALL_TIMEOUT_MS)
+            out.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+        } catch (e: QjsException) {
+            Timber.w("ScriptPlugin ${manifest.id} tts failed: ${e.kind}, ${e.message}")
+            null
+        } catch (e: Throwable) {
+            Timber.w(e, "ScriptPlugin ${manifest.id} tts host error")
+            null
+        }
+    }
+
+    /**
+     * 统一入口：所有插件调用都走 `meng.invoke(payload)`。
+     *
+     * ===== 为什么要有 =====
+     *
+     * 改造前宿主按**硬编码函数名**调用插件，六处分散在不同方法里：
+     *
+     *   renderPanel(query, ctx)   transform(text, ctx)   probe("", ctx)
+     *   pairRules("", ctx)        keySounds("", ctx)
+     *
+     * 后三个的第一个参数是占位空串，只为凑签名。插件作者写 `pairRules` 时必须
+     * 知道「第一个参数会被传空串」——这个约定没有任何地方声明，只能翻宿主源码。
+     * 而「函数名 ↔ manifest.action」的对应关系也散在 Kotlin 的 if-else 里。
+     *
+     * 统一入口后，插件只导出 `meng.invoke = function (payload) {}`，
+     * payload.action 说明这次是哪种调用，第一个参数叫 query 还是 text 由插件自己认。
+     *
+     * ===== 旧入口已删除 =====
+     *
+     * 上一版留着「探测不到 meng.invoke 就回退 renderPanel/transform/...」的双轨，
+     * 那是为了让存量插件不换包也能装上新宿主。本版把它拆了，两个理由：
+     *
+     *   1. **双轨是永久的维护成本**：每条新增能力都要想「旧路径怎么办」，
+     *      而旧路径永远有人用，于是永远删不掉。
+     *   2. **它让错误静默**：插件写错 `meng.invoke`（比如拼成 meng.invoke2）时，
+     *      宿主会悄悄退回旧函数名，如果它恰好还有个同名的旧函数就「看起来能用」，
+     *      但行为完全是另一套。这种半死状态比直接报错难查得多。
+     *
+     * 现在插件包与宿主一起换大版本（apiVersion 提到 [PLUGIN_API_VERSION]），
+     * 装载期就校验：拿不到 meng.invoke 的插件直接判不合格，不进管线。
+     * 报错点前移到安装/扫描，而不是等用户点开面板才白屏。
+     */
+    private fun callEntry(
+        qjs: org.fcitx.fcitx5.android.script.qjs.QjsEngine,
+        action: String,
+        firstArg: String,
+        ctxJson: String,
+        timeoutMs: Int,
+    ): String = synchronized(qjs) {
+        // action 通过 ctxJson 里的 __action__ 字段传给 dispatch。
+        // 【为什么不单独传】引擎 call 签名固定为 (text, ctxJson)，没有第三个位置。
+        // 而 ctxJson 本来就是字符串，往里加一个字段零成本，也不用多跑一次 call。
+        qjs.call(
+            INVOKE_FUNCTION,
+            firstArg,
+            withActionMarker(action, ctxJson),
+            timeoutMs,
+        )
+    }
+
+    /**
+     * 往 ctxJson 里加一个 `__action__` 字段，供 dispatch 读出本次调用类型。
+     *
+     * 不改原对象的其它内容：解析失败时退回最小合法 JSON，绝不因为
+     * 「ctx 格式不对」让整次调用失败——ctx 是宿主自己产出的，出错说明宿主有 bug，
+     * 而插件不该为宿主的 bug 连累到完全不执行。
+     */
+    private fun withActionMarker(action: String, ctxJson: String): String = runCatching {
+        JSONObject(ctxJson).put("__action__", action).toString()
+    }.getOrElse { JSONObject().put("__action__", action).toString() }
 
     private fun buildCtxJson(ctx: PasteContext): String {
         val o = JSONObject()
@@ -333,7 +472,10 @@ class ScriptPlugin private constructor(
         // 注入插件存储数据（STORE 通道落盘的 store.json，如 AI 历史记录）。
         // 与 settings 同一原则：读不到/损坏一律置空数组，绝不让存储异常拖垮面板。
         o.put("store", readStoreJson())
-        return o.toString()
+        // 与面板路径同一套分层：粘贴变换插件也能读到 ctx.input / ctx.env 等。
+        // 【为什么两条路径都要分】插件作者不会记得「transform 那条路的 ctx 是平的，
+        // renderPanel 那条路是分层的」——那种不对称迟早变成「我这里能用你那里不能用」。
+        return CtxLayout.nest(o).toString()
     }
 
     /** 读插件目录 store.json → JSONArray（缺文件/坏 JSON 返回空数组）。 */
@@ -376,9 +518,10 @@ class ScriptPlugin private constructor(
             val maxRounds = if (manifest.netEnabled) NET_ROUNDS_MAX else 0
             for (round in 0..maxRounds) {
                 val timeoutMs = if (manifest.netEnabled) PANEL_NET_CALL_TIMEOUT_MS else PANEL_CALL_TIMEOUT_MS
-                val out = synchronized(qjs) {
-                    qjs.call("probe", "", cur, timeoutMs)
-                }.takeIf { it.isNotBlank() } ?: return "插件未实现 probe()，或 probe() 返回空。\n（manifest 声明菜单 type=probe 的插件需要定义 probe(ctx)）"
+                // 走统一入口：插件若导出 meng.invoke，这里发的就是 action='probe'；
+                // 否则回退到旧的全局函数 probe()。两个分支结果形状一致（都是字符串）。
+                val out = callEntry(qjs, ACTION_PROBE, "", cur, timeoutMs)
+                    .takeIf { it.isNotBlank() } ?: return "插件未实现 probe()，或 probe() 返回空。\n（manifest 声明菜单 type=probe 的插件需要定义 probe(ctx)）"
                 val directive = if (manifest.netEnabled) NetForwarder.parseDirective(out) else null
                 if (directive == null) { model = out; break }
                 val netResponses = NetForwarder.execute(
@@ -461,10 +604,30 @@ class ScriptPlugin private constructor(
                 if (!o.has("arg")) {
                     runCatching {
                         val parsed = CommandRouter.parse(query)
-                        if (parsed != null &&
-                            manifest.commands.any { it.equals(parsed.cmd, ignoreCase = true) }
-                        ) {
-                            o.put("cmd", parsed.cmd)
+                        // 命中自己的哪一条命令？按「全部写法 + 用户改名」归一，
+                        // 与 CommandRouter.ownersOfDetailed 同一套判定。
+                        val hit = parsed?.let { p ->
+                            manifest.commands.firstOrNull { c ->
+                                if (PluginHost.commandDisabled(manifest.id, c.name))
+                                    return@firstOrNull false
+                                val alias = PluginHost.commandAlias(manifest.id, c.name)
+                                if (alias != null) alias.equals(p.cmd, ignoreCase = true)
+                                else c.allNames.any { it.equals(p.cmd, ignoreCase = true) }
+                            }
+                        }
+                        if (parsed != null && hit != null) {
+                            // ctx.cmd 给**主名**而不是用户敲的那个写法。
+                            //
+                            // 【为什么】`汇率` 和 `rate` 是同一条命令，插件若按
+                            // ctx.cmd 做 if-else，两种写法就会走进两个分支——而这正是
+                            // 别名机制要消灭的分叉。给主名后插件只需认一个名字。
+                            //
+                            // 想复述用户原话（"你敲的是 .汇率"）用 ctx.cmdTyped。
+                            o.put("cmd", hit.name)
+                            // ctx.cmdAction：命令表里声明的动作，宿主原样透传。
+                            // 插件靠它直接跳到对应页，不必再维护一份「名字→动作」表。
+                            if (hit.action.isNotEmpty()) o.put("cmdAction", hit.action)
+                            o.put("cmdTyped", parsed.cmd)
                             o.put("arg", parsed.rest)
                             o.put("argv", org.json.JSONArray(parsed.argv))
                             o.put("cmdPrefix", parsed.prefix.toString())
@@ -561,34 +724,76 @@ class ScriptPlugin private constructor(
                     effCtx.put("formats", arr)
                 }
             }
-            // 插件目录里的图片文件名（ctx.images）：让插件能把「可选素材」列出来。
+            // ===== 插件目录里的文件清单（ctx.images / assets / files / dictFiles）=====
             //
             // 【为什么需要】像中心 logo 这类参数，值是「插件目录里的一个文件名」——
             // 用户看不到目录里有什么，只能去设置里手打，打错一个字母就静默不加 logo。
             // 把清单交给插件，它就能把这些文件排成可点的选项。
             //
-            // 排除 code_*.png：那是码图生成器的产出（每调一次样式就多一张），
-            // 不是用户素材，列为 logo 候选只会把真正的头像挤满屏。
-            if (!effCtx.has("images")) {
+            // 【为什么一次扫出四个字段】它们都是「同一棵目录树的不同视角」。
+            // 分四次 walk 会让每次面板渲染走四遍磁盘，而贴纸包目录里几十上百个
+            // 文件很常见 —— 那是打开面板时肉眼可见的卡顿。PluginFs.scan 一次遍历
+            // 分好桶，这里只负责挑要填哪些字段。
+            //
+            // 【老字段 ctx.images 保留，语义不变：仍是「文件名」数组】17 个存量插件
+            // 都按裸文件名用它（拿去和设置项的值比较、拼 File(dir, name)）。
+            // 若这里改成相对路径，`assets/x.png` 与设置里存的 `x.png` 就对不上，
+            // 表现为「素材明明在，设置页却显示未选」——一次静默回归。
+            // 想看相对路径请用 ctx.assets。
+            if (!effCtx.has("images") || !effCtx.has("assets") ||
+                !effCtx.has("files") || !effCtx.has("dictFiles")
+            ) {
                 runCatching {
-                    val dir = java.io.File(
-                        org.fcitx.fcitx5.android.utils.appContext.filesDir,
-                        "plugins/${manifest.id}",
+                    val scan = PluginFs.scan(
+                        org.fcitx.fcitx5.android.utils.appContext,
+                        manifest.id,
+                        PLUGIN_IMAGES_MAX,
                     )
-                    val arr = org.json.JSONArray()
-                    dir.listFiles()
-                        ?.filter { it.isFile && it.canRead() }
-                        ?.map { it.name }
-                        ?.filter { n ->
-                            val low = n.lowercase()
-                            (low.endsWith(".png") || low.endsWith(".jpg") ||
-                                low.endsWith(".jpeg") || low.endsWith(".webp"))
+                    // ctx.assets：[{path, kind, size}]，path 是**相对路径**。
+                    // 与 ctx.images 的差别就在这里：images 只给根目录的裸名（老契约），
+                    // assets 给全树相对路径 + 类别，插件不必自己判扩展名。
+                    if (!effCtx.has("assets")) {
+                        val arr = org.json.JSONArray()
+                        scan.assets.forEach { a ->
+                            arr.put(
+                                org.json.JSONObject()
+                                    .put("path", a.path)
+                                    .put("kind", a.kind)
+                                    .put("size", a.size)
+                            )
                         }
-                        ?.filter { !it.startsWith("code_") }
-                        ?.sorted()
-                        ?.take(PLUGIN_IMAGES_MAX)
-                        ?.forEach { arr.put(it) }
-                    effCtx.put("images", arr)
+                        effCtx.put("assets", arr)
+                    }
+                    // ctx.files：data/ 下插件自带的数据文件（同结构，kind 恒为 data）
+                    if (!effCtx.has("files")) {
+                        val arr = org.json.JSONArray()
+                        scan.files.forEach { f ->
+                            arr.put(
+                                org.json.JSONObject()
+                                    .put("path", f.path)
+                                    .put("size", f.size)
+                            )
+                        }
+                        effCtx.put("files", arr)
+                    }
+                    // ctx.dictFiles：词典相对路径列表。smart-dict 这类插件要自己
+                    // 展示/管理词库时用得上；宿主自己的建库链路走 scanDictFiles，
+                    // 两边看同一份事实（都含 dict/ 子目录）。
+                    if (!effCtx.has("dictFiles")) {
+                        val arr = org.json.JSONArray()
+                        scan.dictFiles.forEach { arr.put(it) }
+                        effCtx.put("dictFiles", arr)
+                    }
+                    // 老字段 images：只取**根目录**的图片裸名，与改造前逐字等价。
+                    // 排除 code_*.png（码图）与 gen/（生图缓存）——它们不是用户素材，
+                    // 列进去只会把真正的头像/贴纸挤出上限。
+                    if (!effCtx.has("images")) {
+                        val arr = org.json.JSONArray()
+                        scan.assets
+                            .filter { it.kind == "image" && !it.path.contains('/') }
+                            .forEach { arr.put(it.path) }
+                        effCtx.put("images", arr)
+                    }
                 }
             }
             // 当前前台应用包名（ctx.pkg）：onBindInput → pkgNameCache.forUid 的快照。
@@ -598,7 +803,11 @@ class ScriptPlugin private constructor(
                     org.fcitx.fcitx5.android.input.FcitxInputMethodService.currentPkg
                 }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { effCtx.put("pkg", it) }
             }
-var ctx = effCtx.toString()
+// ctx 分层：在全部注入完成之后一次性归类。
+            // 【为什么放最后】分层是遍历「实际存在的键」做的，早于任何一次注入
+            // 都会漏掉后注入的字段（比如 clipboard / actions / images）。
+            // 这一步只加不改：顶层旧名全保留，只是额外挂上 input/env/cache/config。
+            var ctx = CtxLayout.nest(effCtx).toString()
             var model: String? = null
             // 联网插件（manifest 声明 net）：渲染循环——脚本可返回 {type:"net",requests:[...]}
             // 声明「需要请求」，宿主转发执行后把 netResponses 回喂 ctx 再渲染，
@@ -608,7 +817,7 @@ var ctx = effCtx.toString()
             for (round in 0..maxNetRounds) {
                 val timeoutMs = if (manifest.netEnabled) PANEL_NET_CALL_TIMEOUT_MS else PANEL_CALL_TIMEOUT_MS
                 val out = runCatching {
-                    synchronized(qjs) { qjs.call(PANEL_FUNCTION, query ?: "", ctx, timeoutMs) }
+                    callEntry(qjs, ACTION_PANEL, query ?: "", ctx, timeoutMs)
                 }.getOrElse { e ->
                     // 单轮失败（脚本异常/超时/超限）不要静默变成「渲染失败」四个字：
                     // 记下原因，用可读错误屏告诉用户停在哪一步。
@@ -734,6 +943,12 @@ var ctx = effCtx.toString()
             }
             clipBody(last, 512, "（响应过大已截断）")
             onlyLast.put("netResponses", org.json.JSONArray().put(last))
+            // 同步分层视图。注意 onlyLast 是通过遍历 root.keys() 拷出来的，
+            // 已经把旧的 cache 一起带过来了——不同步的话，插件读
+            // ctx.cache.netResponses 会拿到截断前的完整历史，
+            // 而这正是本轮要削掉的东西（体积守卫等于白做）。
+            onlyLast.optJSONObject("cache")
+                ?.put("netResponses", org.json.JSONArray().put(org.json.JSONObject(last.toString())))
             onlyLast.toString()
         }.getOrDefault(ctxJson)
     }
@@ -766,7 +981,13 @@ var ctx = effCtx.toString()
         for (i in 0 until fresh.length()) {
             fresh.opt(i)?.let { merged.put(it) }
         }
-        return root.put("netResponses", merged).toString()
+        root.put("netResponses", merged)
+        // 同步刷新分层视图：ctx 已经带上 cache.netResponses 快照，
+        // 如果只改顶层而不管 cache，插件读 ctx.cache.netResponses 会看到
+        // **上一轮**的响应——表现为「联网结果永远慢一拍」，第二轮又对、第三轮又慢。
+        // 这种错位极难从现象反推，所以在这里一次改两处。
+        root.optJSONObject("cache")?.put("netResponses", org.json.JSONArray(merged.toString()))
+        return root.toString()
     }
 
     /** 把响应对象的 body 截到 keep 字符，并标注截断原因（不动 id/status，状态机靠它们推进） */
@@ -1185,7 +1406,17 @@ var ctx = effCtx.toString()
         dictDb?.let { return it }
         synchronized(dictDbLock) {
             dictDb?.let { return it }
-            val dbFile = File(dictFiles[0].parentFile, "dict.db")
+            // dict.db 固定落在**插件根目录**，不跟着 dictFiles[0] 的父目录走。
+            //
+            // 【为什么必须钉死】多级目录放开后，第一份词典可能位于 dict/ 下。
+            // 若还按 `dictFiles[0].parentFile` 取位置，dict.db 就会被建到
+            // dict/dict.db —— 而 MengPackage 的升级保值清单列的是根目录的
+            // dict.db 与 data/dict.db，两份都对不上，升级后这份缓存被整体
+            // 删掉（不致命，会重建），真正的麻烦是「建库成本」：几万词条要跑
+            // 十几秒，每次升级都白付一次，用户感知是「打开面板卡住」。
+            // 钉在根目录后，保值清单里的 "dict.db" 一项就永远命中。
+            val dbRoot = dictDir ?: dictFiles[0].parentFile
+            val dbFile = File(dbRoot, "dict.db")
             // 缓存失效有两条独立理由，缺一不可：
             //
             // 1) 词库变了：任一 dict_*.txt 比 dict.db 新（插件升级带新词条）→ 重建。
@@ -1343,12 +1574,16 @@ var ctx = effCtx.toString()
     /** 运行时重扫词典文件：插件加载后可能新增 dict_*.txt（LUADICT 通道搬运 Lua 数据）。 */
     private fun refreshDictFiles() {
         val dir = dictDir ?: return
-        val now = runCatching {
-            dir.listFiles { f -> f.isFile && f.name.matches(DICT_FILE_NAME) }
-                ?.sortedBy { it.name } ?: emptyList()
-        }.getOrDefault(emptyList())
-        // 名单不变就不动，避免无谓的 volatile 写入
-        if (now.map { it.name } == dictFiles.map { it.name }) return
+        // 走同一个 [scanDictFiles]：加载期与运行期若用两套扫描规则，
+        // 「先装包再导入数据」和「装包时数据已在」会得到不同的文件名单，
+        // 差异只在特定安装顺序下才出现 —— 那是极难复现的一类 bug。
+        val now = runCatching { scanDictFiles(dir) }.getOrDefault(emptyList())
+        // 比相对路径而不是裸文件名：dict/ 下的 dict.txt 与根下的 dict.txt
+        // 是不同的文件，只比名字会把「新增一份同名词典」判成「名单没变」，
+        // 于是新文件永远进不了库。
+        val nowKeys = now.map { it.relativeTo(dir).path }
+        val oldKeys = dictFiles.map { it.relativeTo(dir).path }
+        if (nowKeys == oldKeys) return
         dictFiles = now
     }
 
@@ -1641,6 +1876,39 @@ var ctx = effCtx.toString()
     private val panelDictMax: Int
         get() = manifest.dictPanelMax.coerceIn(1, 500)
 
+    /**
+     * 剪贴板自动解析（后台）专用调用：与 panelModel 同一调用通路
+     * （callEntry → __meng_dispatch__ → meng.invoke），action=probe。
+     *
+     * 与 panelModel 的区别：
+     * - 不带 onNetStart 回调（后台任务没有 UI 要提示）；
+     * - 不进 PluginPipeline 记账（后台静默任务不该影响熔断统计，
+     *   也不该被面板的连续失败连坐停用）；
+     * - net 轮次由调用方（ClipboardAutoParse）自行驱动：插件返回 net 指令时
+     *   调用方转发并回喂 netResponses（ctx.cache 层），再调本方法继续。
+     *
+     * @return 插件返回的 JSON 字符串；引擎创建/调用失败时 null（后台路径静默）。
+     */
+    fun autoParseInvoke(firstArg: String, ctxJson: String): String? {
+        if (manifest.action != "panel") return null
+        return try {
+            val qjs = engine()
+            val timeoutMs = if (manifest.netEnabled) PANEL_NET_CALL_TIMEOUT_MS else PANEL_CALL_TIMEOUT_MS
+            // 与面板路径同样的 ctx 组装：注入 settings + store（绝不注入剪贴板原文——
+            // 后台自动解析的入参只有 firstArg 里的 "站点:作品号"）
+            val effCtx = runCatching {
+                val o = if (ctxJson.isNotEmpty()) org.json.JSONObject(ctxJson) else org.json.JSONObject()
+                injectSettings(o)
+                if (!o.has("store")) o.put("store", readStoreJson())
+                o
+            }.getOrElse { org.json.JSONObject() }
+            callEntry(qjs, ACTION_PROBE, firstArg, effCtx.toString(), timeoutMs)
+        } catch (e: Exception) {
+            Timber.w("autoParse invoke failed: ${e.message}")
+            null
+        }
+    }
+
     companion object {
         // 数据全局变量随源码一次 load：687KB pinyin + 1.19MB data 解析耗时较长，
         // 首次加载放宽到 8s（仅一次，后续 call 复用引擎不再 load）。
@@ -1728,21 +1996,96 @@ var ctx = effCtx.toString()
          * 30 足够覆盖用户放几张头像/贴纸当 logo 的场景，再多面板也摆不下。
          */
         private const val PLUGIN_IMAGES_MAX = 30
-        /** 脚本出口函数名（固定约定，见 meng-qjs README） */
-        const val ENTRY_FUNCTION = "transform"
-        /** 面板自绘出口函数名（action=panel 时宿主调用） */
-        const val PANEL_FUNCTION = "renderPanel"
+        /**
+         * 统一入口函数名：插件可选导出 `function meng(payload)`。
+         *
+         * 导出它能省掉「我该写 renderPanel 还是 transform」这类问题——
+         * payload.action 会告诉插件这次是哪种调用。
+         * 不导出也完全没问题：宿主回退到上面的旧函数名。
+         */
+        const val INVOKE_FUNCTION = "__meng_dispatch__"
+
+        /** action 取值：与 manifest.action 同名，两边不用记两套词 */
+        const val ACTION_PANEL = "panel"
+        const val ACTION_TRANSFORM = "transform"
+        const val ACTION_PROBE = "probe"
+        const val ACTION_PAIR_RULES = "pairRules"
+        const val ACTION_KEY_SOUNDS = "keySounds"
+        const val ACTION_ANNOTATE = "annotate"
+
+        /** 语音合成源：返回音频地址（见 [TtsSourceHook]） */
+        const val ACTION_TTS = "tts"
+
+        /**
+         * TTS 调用的超时。
+         *
+         * 【为什么比粘贴路径宽得多】粘贴路径 100ms 级就会拖慢打字，而朗读是
+         * 用户主动点的一次性操作，等一两秒完全可接受；插件那边可能要拼 query、
+         * 做本地映射、甚至查一次网络才给出地址。给到 3 秒，仍留了熔断保护
+         * （连续超时会被 PluginPipeline 停用）。
+         */
+        private const val TTS_CALL_TIMEOUT_MS = 3_000
+
+        /**
+         * 入口探测函数名：由公共库注入，返回 "1"/"0"。
+         *
+         * 【为什么必须是一个具名全局函数】引擎的 call(name) 只做
+         * JS_GetPropertyStr(global, name)——它不解析点路径、也不求值表达式。
+         * 想探测 `typeof meng.invoke`，只能事先在库里定义好这个壳函数。
+         *
+         * 【为什么返回字符串而不是布尔】引擎收结果时要求 JS_IsString，
+         * 返回 true/false 会让 call 抛 BAD_RESULT。
+         */
+        private const val PROBE_INVOKE_SCRIPT = "__meng_probe__"
+
+        /** 探测调用的超时：只做一次 typeof，20ms 已经很宽松 */
+        private const val INVOKE_PROBE_TIMEOUT_MS = 20
 
         /** 词典分类文件名白名单：dict.txt / dict_cn.txt / dict_car.txt ……
          *  与 MengPackage.DICT_ENTRY 同口径（那边管解压白名单，这里管运行时重扫）。 */
         private val DICT_FILE_NAME = Regex("^dict[^/]*\\.txt$")
+
+        /** 多级目录布局下词典所在的子目录名（与 MengPackage.NESTED_TOP 的 "dict" 一致） */
+        private const val DICT_SUBDIR = "dict"
+
+        /**
+         * 扫插件目录里所有词典文件，**根目录与 dict/ 子目录都算**。
+         *
+         * 【为什么两处都扫而不是只扫一处】老插件把 dict_*.txt 写在根（存量 17 个
+         * 包全是这样），新插件可以放进 dict/ 分类存放。只认一处就会有一半插件
+         * 「词典装了但面板空白」——而这在装包阶段完全不报错（准入判定两处都放行）。
+         *
+         * 【为什么排序键改成相对路径】`dict/` 下的和根下的可能重名
+         * （`dict.txt` 与 `dict/dict.txt`）。按裸文件名排序 + 按裸名去重会把其中
+         * 一份静默吞掉；按相对路径排序时两者是不同条目，都进库，查询侧按 word
+         * 去重才是「同一词不同来源」的正常语义。
+         *
+         * @return 按相对路径排序的 File 列表（File 对象本身指向真实位置）
+         */
+        private fun scanDictFiles(dir: File): List<File> {
+            val root = dir.listFiles { f -> f.isFile && DICT_FILE_NAME.matches(f.name) }
+                ?.toList() ?: emptyList()
+            // dict/ 下不限 dict_*.txt 前缀：进这个目录就已经表达了「这是词典」，
+            // 再要求文件名带 dict 前缀是多余约束（作者写 dict/poetry.txt 更自然）。
+            val sub = File(dir, DICT_SUBDIR)
+                .listFiles { f -> f.isFile && f.name.endsWith(".txt", ignoreCase = true) }
+                ?.toList() ?: emptyList()
+            // 排序键用「相对插件目录的路径」，保证根目录条目永远排在 dict/ 之前，
+            // 同一位置内再按名序 —— 构建顺序稳定，排查时 SQLite 里的 seq 可复现。
+            return (root + sub).sortedBy { it.relativeTo(dir).path }
+        }
 
         /** 从目录加载脚本插件；缺 manifest.json 或 plugin.js、type!=script 返回 null */
         fun from(dir: File): ScriptPlugin? {
             if (!dir.isDirectory) return null
             val mf = File(dir, "manifest.json")
             if (!mf.exists()) return null
-            val manifest = MengPackage.parseManifest(mf.readText()) ?: return null
+            // 命令表与 manifest 同级、独立成文件。读不到就是没声明命令（不是错误）。
+            // 坏文件也不阻断加载：命令只是附加入口，面板/粘贴变换该照常能用。
+            val base = MengPackage.parseManifest(mf.readText()) ?: return null
+            val manifest = base.copy(
+                commands = PluginCommands.parse(File(dir, PluginCommands.FILE)).commands
+            )
             if (manifest.type != "script") return null
             val script = File(dir, "plugin.js")
             if (!script.exists() || script.length() == 0L) return null
@@ -1755,8 +2098,8 @@ var ctx = effCtx.toString()
             // 词典分类文件不整读：ScriptPlugin 只持 File 引用，宿主侧按需查询。
             // 支持 dict.txt + dict_*.txt 多分类文件（用户「分类储存，不单文件」需求），
             // 排序保证构建顺序稳定（dict.txt 优先，其余按名序）。
-            val dictFiles = dir.listFiles { f -> f.isFile && DICT_FILE_NAME.matches(f.name) }
-                ?.sortedBy { it.name } ?: emptyList()
+            // 根目录 + dict/ 子目录一起扫（见 [scanDictFiles] 的注释）
+            val dictFiles = scanDictFiles(dir)
             return ScriptPlugin(
                 manifest = manifest,
                 scriptSource = script.readText(),

@@ -60,7 +60,9 @@ class KeyboardLayoutEditActivity : AppCompatActivity() {
 
     private var pendingExportConfig: KeyboardLayoutConfig? = null
 
-    private val importDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    // GetContent（ACTION_GET_CONTENT）：OpenDocument 只开系统文档界面，第三方文件管理器
+    // 不会出现在选择列表里。MIME 给 "*/*" 免得 .json 被过滤掉。
+    private val importDocument = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) importConfig(uri)
     }
     private val exportDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -97,7 +99,7 @@ class KeyboardLayoutEditActivity : AppCompatActivity() {
         binding.kbEditorBack.setOnClickListener { finish() }
         binding.kbEditorSave.setOnClickListener { saveConfig() }
         binding.kbEditorReload.setOnClickListener { loadConfig() }
-        binding.kbEditorImport.setOnClickListener { importDocument.launch(arrayOf("application/json", "text/plain", "*/*")) }
+        binding.kbEditorImport.setOnClickListener { importDocument.launch("*/*") }
         binding.kbEditorExport.setOnClickListener { startExport(config, "${layoutName}-layout.json") }
         binding.kbEditorExportDefault.setOnClickListener {
             val defaults = KeyboardLayoutLoader.defaultConfig(layoutName)

@@ -83,7 +83,10 @@ object PluginDataManager {
      * 目录存在就返回（原生插件的数据能被浏览、导出），不存在就是真的没有。
      */
     fun pluginDir(ctx: Context, pluginId: String): File? {
-        val ext = File(ctx.filesDir, "plugins/$pluginId")
+        // 路径拼装收敛到 PluginFs：这条路径原来是第三处手写
+        // `File(filesDir, "plugins/$id")`，和渲染器、面板窗口各写一份。
+        // 改目录结构时只需改 PluginFs.root 一处。
+        val ext = PluginFs.root(ctx, pluginId)
         return if (ext.isDirectory) ext else null
     }
 
@@ -99,11 +102,10 @@ object PluginDataManager {
      */
     fun list(ctx: Context, pluginId: String, relative: String = ""): List<Entry> {
         val root = pluginDir(ctx, pluginId) ?: return emptyList()
-        val dir = if (relative.isEmpty()) root else File(root, relative)
-        // 越界防护：relative 若退化成父目录，就不再往下走
-        val canonicalRoot = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
-        val canonicalDir = runCatching { dir.canonicalPath }.getOrDefault("")
-        if (!canonicalDir.startsWith(canonicalRoot)) return emptyList()
+        // 越界防护交给 PluginFs.resolveUnder：这里原本是第三份手写的
+        // canonicalPath 前缀比较。三份拷贝意味着三处可能判错的逻辑，
+        // 而其中任何一处判错都是「插件目录之外的文件被列出来」。
+        val dir = PluginFs.resolveUnder(root, relative) ?: return emptyList()
         if (!dir.isDirectory) return emptyList()
         return dir.listFiles()?.map {
             Entry(

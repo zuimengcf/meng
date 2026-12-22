@@ -33,9 +33,14 @@ object MengPackage {
     const val ENTRY_ICON = "icon.xml"
     /** icon.xml 的体积上限（与 PluginIcons 的加载上限一致） */
     private const val MAX_ICON_XML = 1024L * 1024L
+    /** commands.json 的体积上限。200 条命令 × 每条几百字节，256KB 极宽松 */
+    private const val MAX_COMMANDS_JSON = 256L * 1024L
     private val ALLOWED_ENTRIES = setOf(
         "manifest.json", "rules.json", "pinyin.json", "plugin.js",
         "data.json", "dict.txt", "README.txt", "README.md", "LICENSE", "LICENSE.txt",
+        // 命令表：一条命令一个对象，别名是同对象的字段（不另建文件、不建子目录）。
+        // 见 PluginCommands。允许随包分发，所以必须在白名单里，否则整包被判 bad entry。
+        PluginCommands.FILE,
         // 插件自绘图标：Android vector XML，固定名 icon.xml（平铺在包根目录）。
         // 与宿主内置图标同一种格式（vector），由 PluginIcons.loadOwn 解析；
         // 只认这一个固定名 —— 允许任意 xml 等于把插件的 XML 解析器交给包作者，
@@ -56,10 +61,171 @@ object MengPackage {
     private val AUDIO_ENTRY = Regex("^[A-Za-z0-9_-]+\\.(mp3|wav|ogg|m4a)$")
     private val SAFE_ID = Regex("^[A-Za-z0-9_-]+$")
 
+    // ===== 多级目录（包内唯一允许的「带路径」写法）=====
+    //
+    // 【为什么只开三个顶层目录，而不是任意路径】开放任意子目录等于把
+    // 「包内文件树」交给包作者，宿主就再也说不出「这是什么」。只认三个**有
+    // 语义**的顶层目录，宿主才能分别对待：assets 进 UI 素材列表、data 进
+    // 数据页与升级保值、dict 进词典扫描。语义清楚，才能把「升级不丢数据」
+    // 与「素材能列」两件事同时做对——而这正是多级目录存在的理由。
+    //
+    // 【为什么根目录平铺规则一个不动】17 个已发布包全是平铺的。新规则必须是
+    // 旧规则的**超集**，老包一行不改照装，才不用碰 apiVersion 门禁。
+    private val NESTED_TOP = setOf("assets", "data", "dict")
+
+    /** 每个顶层目录允许的扩展名。不在表内 → 拒装（不是跳过） */
+    private val NESTED_EXT = mapOf(
+        "assets" to setOf("png", "jpg", "jpeg", "webp", "gif", "tgs", "mp3", "wav", "ogg", "m4a"),
+        "data" to setOf("json", "txt", "csv", "tsv", "md", "lua", "yaml", "yml"),
+        "dict" to setOf("txt"),
+    )
+
+    /** 全路径长度上限。200 字够表达「assets/表情/分类/名字.png」四层 */
+    private const val MAX_NESTED_PATH = 200
+
+    /** 单包条目总数上限：防「几万个空文件」型的解包炸弹 */
+    private const val MAX_ENTRIES = 5000
+
+    /** assets/ 下按扩展名分流用的图片集合（含 .tgs 动画贴纸，与根目录口径一致） */
+    private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif")
+
+    /**
+     * 一段合法路径名：首字符字母数字下划线短横，其后可含点。
+     *
+     * 【为什么首字符要单独约束】`..` 与 `.hidden` 都靠它挡下：
+     * `..` 首字符是点，直接不匹配。这比「事后查是否含两个点」严密——
+     * 后者只能挡写在中间的，`a/../b` 这类要展开后才知道。
+     */
+    private val PATH_SEGMENT = Regex("^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
+
     // 解压体积上限（防 zip 炸弹：压缩比可虚标 entry.size，实际按声明值累计拦截；
     // 大词典插件 53MB 需放行，故上限取宽松值）
     private const val MAX_ENTRY_SIZE = 256L * 1024 * 1024
     private const val MAX_TOTAL_SIZE = 512L * 1024 * 1024
+
+    /**
+     * 多级条目判定：合法则返回顶层目录名（assets/data/dict），否则 null。
+     *
+     * 硬约束（任一不符即 null）：
+     *  - 至少 2 段（第一段顶层目录，最后一段文件名），总段数不超过 4；
+     *  - 顶层目录在白名单内，扩展名属于该目录允许的集合；
+     *  - 每一段都满足 [PATH_SEGMENT]（因此不含两个点、不以点开头、空段也不匹配）；
+     *  - 全路径长度不超过 [MAX_NESTED_PATH]。
+     *
+     * 【为什么不复用根目录那几条正则】`^dict[^/]*\.txt$` 这类是**平铺**语义：
+     * 它明确要求名字里没有斜杠。多级条目天然带斜杠，必须另有一套；而且这套
+     * 只按扩展名归类、不认业务含义（宿主不知道 assets/表情 是什么）。
+     */
+    internal fun nestedKind(name: String): String? {
+        if (name.length > MAX_NESTED_PATH) return null
+        val parts = name.split('/')
+        if (parts.size < 2 || parts.size > 4) return null
+        val top = parts[0]
+        if (top !in NESTED_TOP) return null
+        if (parts.any { !PATH_SEGMENT.matches(it) }) return null
+        val ext = parts.last().substringAfterLast('.').lowercase()
+        if (ext !in (NESTED_EXT[top] ?: return null)) return null
+        return top
+    }
+
+    /**
+     * 多级目录**自身**的条目（zip 里常带 `assets/` 这种目录项）是否放行。
+     *
+     * 【为什么要单独判】目录项末尾带斜杠，按文件名那套正则会把它当非法条目，
+     * 于是「用命令行工具打包」生成的正规 zip 反而装不上。目录项只校验段名
+     * 与顶层目录，不校验扩展名（它本来就没有名字尾）。
+     */
+    internal fun nestedDirAllowed(name: String): Boolean {
+        val t = name.trimEnd('/')
+        if (t.isEmpty() || t.length > MAX_NESTED_PATH) return false
+        val parts = t.split('/')
+        if (parts.size > 3) return false
+        if (parts[0] !in NESTED_TOP) return false
+        return parts.all { PATH_SEGMENT.matches(it) }
+    }
+
+    /**
+     * 相对路径 → 目标文件，越界即抛，并顺手建好父目录。
+     *
+     * 【为什么在写盘处再判一次 canonicalPath】正则已经挡过一轮，但正则与
+     * 文件系统语义之间的缝（符号链接、大小写折叠）不该靠肉眼保证。落盘是
+     * 最后一道，代价只是每个条目一次系统调用。
+     */
+    internal fun dstOf(root: File, rel: String): File {
+        val f = File(root, rel)
+        val base = root.canonicalFile.path + File.separator
+        require(f.canonicalFile.path.startsWith(base)) { "unsafe path: " + rel }
+        f.parentFile?.mkdirs()
+        return f
+    }
+
+    /**
+     * 判断一个 .meng 的三类归属，**只读一个条目**。
+     *
+     * 【为什么要单独探一次而不是在解压循环里顺便判】解压循环遇到第一个
+     * 不认识的条目就会 return「bad entry」——而数据包/主题包的条目本来就
+     * 不在白名单里。必须先在外面知道「这是哪一类」，循环里才有依据决定
+     * 用哪套规则。只读 pack.json 一个条目，代价可以忽略。
+     *
+     * 【为什么没有 pack.json 就一律当插件】存量 17 个包一张 pack.json 都没有，
+     * 它们必须原封不动照装。这条兜底是整次改造「新规则是旧规则超集」的落点。
+     */
+    fun peekPackType(file: File): MengPackType = runCatching {
+        ZipFile(file).use { zip ->
+            val e = zip.getEntry(MENG_PACK_MANIFEST)
+            if (e == null) {
+                MengPackType.Plugin
+            } else {
+                val o = JSONObject(zip.getInputStream(e).bufferedReader().use { it.readText() })
+                MengPackType.of(o.optString("type", ""))
+            }
+        }
+    }.getOrDefault(MengPackType.Plugin)
+
+    /** 数据包安装分支 */
+    private fun installDataPack(file: File, context: Context): InstallResult {
+        val meta = runCatching {
+            ZipFile(file).use { zip ->
+                val e = zip.getEntry(MENG_PACK_MANIFEST) ?: return@use null
+                JSONObject(zip.getInputStream(e).bufferedReader().use { it.readText() })
+            }
+        }.getOrNull() ?: return InstallResult(false, error = "数据包缺少 $MENG_PACK_MANIFEST")
+        val id = meta.optString("id", "").trim()
+        val parent = meta.optString("parent", "").trim()
+        if (id.isEmpty()) return InstallResult(false, error = "数据包 pack.json 缺少 id")
+        // 【为什么 parent 必填】数据包的意义就是「给某个插件补数据」，没有归属
+        // 它就没有读者。允许空 parent 等于允许在 files/ 里堆一坨没人读的文件。
+        if (parent.isEmpty()) {
+            return InstallResult(
+                false,
+                error = "数据包 pack.json 缺少 parent（要挂到哪个插件上）",
+            )
+        }
+        val fmt = meta.optInt("format", 1)
+        if (fmt > MENG_PACK_FORMAT) {
+            return InstallResult(false, error = "数据包格式 $fmt 高于本机支持的 $MENG_PACK_FORMAT")
+        }
+        val r = MengDataPack.install(file, context, parent, id, meta.optString("version", ""))
+        // 装成功后要让插件列表/面板知道「多了个数据根」：数据包的清单进的是
+        // ctx.assets / ctx.files，插件面板下次渲染就会读到，不需要额外刷新钩子。
+        return r.copy(pluginName = meta.optString("name", id))
+    }
+
+    /** 主题包安装分支 */
+    private fun installThemePack(file: File, context: Context): InstallResult {
+        val r = MengThemePack.install(file, context)
+        return if (r.success) {
+            InstallResult(
+                success = true,
+                pluginId = r.themeName,
+                pluginName = r.displayName,
+                firstInstall = r.firstInstall,
+                newVersionText = r.versionText,
+            )
+        } else {
+            InstallResult(false, error = r.error)
+        }
+    }
 
     data class InstallResult(
         val success: Boolean,
@@ -95,11 +261,24 @@ object MengPackage {
 
     /** 从本地文件安装（解析 + 校验 + 原子替换） */
     fun installFromFile(file: File, context: Context): InstallResult {
+        // ===== 先分流：这个 .meng 是插件、数据包，还是主题包 =====
+        //
+        // 【为什么分流必须放在最前面】下面那段校验是按**插件**的条目白名单走的：
+        // 只认 manifest.json / plugin.js / dict*.txt / assets|data|dict 三类子目录。
+        // 数据包的内容是任意格式（插件作者自己定的 .csv/.lua/.db），主题包是
+        // `<name>.json` + 两张图——两者都过不了那份白名单，会得到一句
+        // "bad entry: xxx" 然后整包被拒。分流做在判定之前，两种新类型才可能装进来。
+        val kind = peekPackType(file)
+        if (kind == MengPackType.DataPack) return installDataPack(file, context)
+        if (kind == MengPackType.Theme) return installThemePack(file, context)
+
         val manifestJson: String
         val rulesJson: String?
         val pinyinJson: String?
         val pluginJs: String?
         val dataJson: String?
+        /** 命令表原文本（可选）。安装期只校验 + 落盘，解析结果由扫描期读回 */
+        val commandsJson: String?
         /**
          * 插件自绘图标（包根目录 icon.xml，Android vector）。
          *
@@ -119,17 +298,35 @@ object MengPackage {
         // 却**从来没有写进插件目录**——包安装成功、版本号对、面板也在，但
         // plugin.js 去读 epiano_C4.mp3 时文件不存在，表现就是「提示需要重新导入」。
         val audioEntries = mutableListOf<String>()
+        // data/ 下的插件自带数据文件（json/txt/csv/tsv/md/lua/yaml/yml）。
+        //
+        // 【为什么宿主不归类却要单独收集】这些文件的**内容**宿主一概不解析
+        // （是插件的业务数据），但**落盘**必须由宿主负责——插件没有写包内
+        // 文件的能力，它只能读。若这里不收，多级目录里的 data/ 会被准入
+        // 判定放过、然后静默丢掉，插件读不到自己的模板文件，症状是
+        // 「配置项全空」而没有任何报错。
+        val dataEntries = mutableListOf<String>()
         try {
             ZipFile(file).use { zip ->
                 val e = zip.entries()
                 var totalSize = 0L
+                // 条目总数：防「几万个空文件」把解包阶段拖死（体积判据对空文件无效）
+                var entryCount = 0
                 while (e.hasMoreElements()) {
                     val entry = e.nextElement()
                     val name = entry.name
-                    // 允许 dict_*.txt 分类文件（用户「分类储存」需求）+ 图片资产（贴纸包）+ TGS 动画贴纸 + 音频资产（音乐键盘）+ 既有白名单
+                    if (++entryCount > MAX_ENTRIES) {
+                        return InstallResult(false, error = "too many entries (>$MAX_ENTRIES)")
+                    }
+                    // 三类放行来源，任一命中即过：
+                    //   ① 根目录平铺白名单（固定名 + 四条正则）—— 存量 17 个包全靠它；
+                    //   ② 多级目录条目（assets/ data/ dict/ 下，见 [nestedKind]）；
+                    //   ③ 多级目录自身的目录项（`assets/` 这种，见 [nestedDirAllowed]）。
+                    val nested = if (entry.isDirectory) null else nestedKind(name)
                     val allowed = name in ALLOWED_ENTRIES || DICT_ENTRY.matches(name) ||
                         IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name) ||
-                        AUDIO_ENTRY.matches(name)
+                        AUDIO_ENTRY.matches(name) ||
+                        nested != null || (entry.isDirectory && nestedDirAllowed(name))
                     if (!allowed || name.contains("..") || name.startsWith("/")) {
                         return InstallResult(false, error = "bad entry: $name")
                     }
@@ -143,9 +340,28 @@ object MengPackage {
                             return InstallResult(false, error = "package too large")
                         }
                     }
-                    if (DICT_ENTRY.matches(name)) dictEntries.add(name)
-                    if (IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name)) imageEntries.add(name)
-                    if (AUDIO_ENTRY.matches(name)) audioEntries.add(name)
+                    // 分类收集一律存**相对路径**（根目录条目本身就是名字，两者等价）。
+                    // 【为什么统一存路径】落盘时走同一个 [dstOf]，若这里还存裸名字，
+                    // 多级条目就会丢掉所在目录、被摊平到根——「资产能分类存放」这件事
+                    // 会在最后一步静默失效，且装包过程不报任何错。
+                    if (nested != null) {
+                        when (nested) {
+                            "dict" -> dictEntries.add(name)
+                            "assets" -> {
+                                val ext = name.substringAfterLast('.').lowercase()
+                                if (ext == "tgs" || ext in IMAGE_EXTS) imageEntries.add(name)
+                                else audioEntries.add(name)
+                            }
+                            "data" -> dataEntries.add(name)
+                            // nestedKind 只返回这三个值和 null；读到 null 的条目
+                            // 不可能进到这个分支，写 else 只为让 when 穷尽。
+                            else -> Unit
+                        }
+                    } else {
+                        if (DICT_ENTRY.matches(name)) dictEntries.add(name)
+                        if (IMAGE_ENTRY.matches(name) || STICKER_ENTRY.matches(name)) imageEntries.add(name)
+                        if (AUDIO_ENTRY.matches(name)) audioEntries.add(name)
+                    }
                 }
                 val mEntry = zip.getEntry(ENTRY_MANIFEST)
                     ?: return InstallResult(false, error = "missing manifest.json")
@@ -158,6 +374,13 @@ object MengPackage {
                 pluginJs = jsEntry?.let { zip.getInputStream(it).bufferedReader().use { it.readText() } }
                 val dEntry = zip.getEntry("data.json")
                 dataJson = dEntry?.let { zip.getInputStream(it).bufferedReader().use { it.readText() } }
+                // 命令表：整份读进内存（几 KB 的 JSON），安装期就要校验它写得对不对，
+                // 否则坏文件会被原样落盘，等到加载时才炸。
+                val cEntry = zip.getEntry(PluginCommands.FILE)
+                commandsJson = cEntry?.let { e2 ->
+                    if (e2.size > MAX_COMMANDS_JSON) null
+                    else zip.getInputStream(e2).bufferedReader().use { it.readText() }
+                }
                 // 自绘图标：同 manifest 一样整份读进来（体积在校验时已按白名单通过，
                 // 这里再兜一道 1MB 上限，避免有人把白名单项塞成几 MB 的「图标」）
                 val iEntry = zip.getEntry(ENTRY_ICON)
@@ -180,6 +403,25 @@ object MengPackage {
         if (manifest.version < 1) return InstallResult(false, error = "bad version")
         if (manifest.apiVersion > PLUGIN_API_VERSION) {
             return InstallResult(false, error = "apiVersion ${manifest.apiVersion} > host ${PLUGIN_API_VERSION}")
+        }
+        // 下界：低于 PLUGIN_API_MIN 的包一律拒装。
+        //
+        // 【为什么下界要等于上界】v5 删掉了旧入口（renderPanel / transform / probe /
+        // keySounds / pairRules 不再被调用，也没有回退）。一个 apiVersion=1 的旧包
+        // 能装进来，跑起来却必然失效——装载期那道人话校验虽然会拒用，但对用户
+        // 来说「装上去了但用不了」比「装不上，理由是版本太旧」难理解得多。
+        // 所以这里直接把旧包挡在门外，错误信息说清该怎么办。
+        //
+        // 【为什么不再接受 0 或负数】那本来就是个错字（作者想写最小的兼容版本，
+        // 结果写成 0）。以前只拦上界，`"apiVersion": 0` 能一路装进来并跑起来，
+        // 看起来像「最老的版本」，实际是个无效声明。现在归入同一条下界规则。
+        if (manifest.apiVersion < PLUGIN_API_MIN) {
+            return InstallResult(
+                false,
+                error = "插件接口版本过旧（apiVersion=${manifest.apiVersion}，" +
+                    "本机宿主要求 >= $PLUGIN_API_MIN）。请更新插件包：v$PLUGIN_API_MIN 起" +
+                    "插件统一入口改为 meng.invoke(payload)。",
+            )
         }
         // 按 type 校验数据文件
         if (manifest.type == "script") {
@@ -240,14 +482,21 @@ object MengPackage {
         // 【为什么不能搬清单内资产】manifest.json/plugin.js/rules.json/
         // pinyin.json/data.json/dict*.txt 是包的内容，旧版搬回来会盖掉新版。
         val carryDir = File(context.cacheDir, "meng_carry_${manifest.id}_${System.currentTimeMillis()}")
+        //
+        // 【为什么同一份产物要列两个路径】运行时产物落在哪，取决于插件把数据
+        // 写在根目录还是 data/ 下。老插件（全平铺）在根，新插件可能写进 data/。
+        // 两个都列，搬的时候「存在才搬」，不存在的路径自然跳过——这比「先读
+        // manifest 判断布局」稳，因为布局是运行期写出来的，manifest 里没有。
         val runtimeArtifacts = listOf(
             "dict.db", "dict.db-wal", "dict.db-shm", "store.json",
+            "data/dict.db", "data/dict.db-wal", "data/dict.db-shm", "data/store.json",
             // 同步指纹（RimeLuaDict.FINGERPRINT_FILE）。
             // 【为什么必须一起搬】它记录「上次转换时源文件的内容哈希」，
             // 是「App 升级重写同一份资源 ≠ 数据变了」这一判定的唯一依据。
             // 若不搬，升级后指纹消失 → 所有声明退回「首次同步」→ 重转四份
             // dict_*.txt → dict.db 全量重建。那正是本次要修的病。
             "dictsync.json",
+            "data/dictsync.json",
         )
         // dict_*.txt 也算运行时产物，必须和 dict.db / dictsync.json 同生共死。
         //
@@ -283,9 +532,27 @@ object MengPackage {
                 keys
             } else emptySet()
         }.getOrDefault(emptySet())
-        val runtimeDictFiles = dir.listFiles { f ->
-            f.isFile && DICT_ENTRY.matches(f.name) && f.name in registeredOutputs
-        }?.map { it.name } ?: emptyList()
+        // 词典产物在两个位置扫：包根目录（老布局）与 dict/ 子目录（新布局）。
+        //
+        // 【为什么保值名单要存相对路径】dictsync.json 里登记的键是**产物文件名**
+        // （RimeLuaDict 写入时用的 name）。若产物落在 dict/ 下，只按名字拼
+        // File(dir, name) 会找不到文件 → 不保值 → 升级后指纹还在、txt 没了，
+        // 表现为「面板永远空白且重建不了」，就是这条链最怕的那种状态。
+        // 这里把「目录 + 文件名」拼成相对路径登记，搬回时再按路径还原。
+        val runtimeDictFiles = ArrayList<String>()
+        runCatching {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && DICT_ENTRY.matches(f.name) && f.name in registeredOutputs) {
+                    runtimeDictFiles.add(f.name)
+                }
+            }
+            val dictSub = File(dir, "dict")
+            dictSub.listFiles()?.forEach { f ->
+                if (f.isFile && f.name in registeredOutputs) {
+                    runtimeDictFiles.add("dict/" + f.name)
+                }
+            }
+        }
         // 包内图片资产（贴纸包）：这些属于包内容，不搬
         val packagedImages = imageEntries.toSet()
         val carried = ArrayList<String>()
@@ -295,13 +562,16 @@ object MengPackage {
                 for (name in runtimeArtifacts + runtimeDictFiles) {
                     val src = File(dir, name)
                     if (!src.isFile) continue
-                    carryDir.mkdirs()
-                    if (src.renameTo(File(carryDir, name))) {
+                    // 原名里可能带 `data/` 前缀：carryDir 要还原同一层次，
+                    // 否则三份同名产物（根 store.json 与 data/store.json）会互相覆盖，
+                    // 升级后只剩一份，另一份消失得毫无痕迹。
+                    val dst = dstOf(carryDir, name)
+                    if (src.renameTo(dst)) {
                         carried.add(name)
                     } else {
                         // 跨分区/文件被占用时退化为拷贝
                         runCatching {
-                            src.copyTo(File(carryDir, name), overwrite = true)
+                            src.copyTo(dst, overwrite = true)
                             carried.add(name)
                         }
                     }
@@ -341,44 +611,48 @@ object MengPackage {
             if (pinyinJson != null) File(tmpDir, "pinyin.json").writeText(pinyinJson)
             if (pluginJs != null) File(tmpDir, "plugin.js").writeText(pluginJs)
             if (dataJson != null) File(tmpDir, "data.json").writeText(dataJson)
+            // 命令表属包内容：新包不带就随目录替换一起消失（正确的，包内容即真相）
+            if (commandsJson != null) File(tmpDir, PluginCommands.FILE).writeText(commandsJson)
             // 自绘图标（可选）：与 manifest 一起进临时目录。
             // 【升级语义】新包不带 icon.xml → 旧图随目录整体替换一起消失，
             // 插件自动退回 manifest.icon 的内置图。这是对的：包内容即真相，
             // 否则「撤掉自绘图」反而需要用户手动清理文件。
             if (iconXml != null) File(tmpDir, ENTRY_ICON).writeText(iconXml)
-            if (dictEntries.isNotEmpty()) {
-                // 所有 dict_*.txt 分类文件流式拷贝（不整读进堆）：从 zip 直接写到临时目录
+            // 三张清单合并成一次 zip 遍历。
+            //
+            // 【为什么合并】原来是三个独立的 ZipFile(file).use 块，各扫一遍。
+            // 词库类插件有几十个条目，三次打开同一个 zip 只是浪费；更重要的是
+            // 现在清单里存的是**相对路径**（可能带 assets/ 前缀），三段代码要
+            // 完全一致地走 dstOf，分开写迟早有一处漏掉 mkdirs。
+            //
+            // 【为什么走 dstOf 而不是 File(tmpDir, name)】`File(root, "assets/a/b.png")`
+            // 本身能拼出正确路径，但不会建父目录 —— 父目录不存在时 outputStream()
+            // 直接抛 FileNotFoundException，表现出来是「装包失败」而错误信息只有
+            // 一个文件名，完全看不出多级目录才是原因。dstOf 顺手 mkdirs 并做越界校验。
+            val allAssets = dictEntries + imageEntries + audioEntries
+            if (allAssets.isNotEmpty()) {
                 ZipFile(file).use { zip ->
-                    for (name in dictEntries) {
-                        val dicEntry = zip.getEntry(name) ?: continue
-                        zip.getInputStream(dicEntry).use { input ->
-                            File(tmpDir, name).outputStream().use { output ->
+                    for (name in allAssets) {
+                        val zipEntry = zip.getEntry(name) ?: continue
+                        zip.getInputStream(zipEntry).use { input ->
+                            dstOf(tmpDir, name).outputStream().use { output ->
                                 copyBounded(input, output)
                             }
                         }
                     }
                 }
             }
-if (imageEntries.isNotEmpty()) {
-                // 贴纸图片资产流式拷贝落盘（渲染器缩略图 / commitImage 直插都从插件目录读）
+            // data/ 下插件自带的数据文件（json/txt/csv/lua…）也要落盘。
+            // 【为什么要单独一段】上面三张清单只收「宿主认得的资产」（图片/音频/词典），
+            // data/ 的内容宿主不解析、也不归类，但**必须原样写进插件目录**，
+            // 否则插件按相对路径读 data/xxx.json 时文件不存在——而宿主这边
+            // 一句错都不报（它只是「不认识这个文件」，不是「这个文件有问题」）。
+            if (dataEntries.isNotEmpty()) {
                 ZipFile(file).use { zip ->
-                    for (name in imageEntries) {
-                        val imgEntry = zip.getEntry(name) ?: continue
-                        zip.getInputStream(imgEntry).use { input ->
-                            File(tmpDir, name).outputStream().use { output ->
-                                copyBounded(input, output)
-                            }
-                        }
-                    }
-                }
-            }
-            if (audioEntries.isNotEmpty()) {
-                // 音频资产流式拷贝落盘（SOUND 通道由宿主按文件名从这里读）
-                ZipFile(file).use { zip ->
-                    for (name in audioEntries) {
-                        val aEntry = zip.getEntry(name) ?: continue
-                        zip.getInputStream(aEntry).use { input ->
-                            File(tmpDir, name).outputStream().use { output ->
+                    for (name in dataEntries) {
+                        val dEntry = zip.getEntry(name) ?: continue
+                        zip.getInputStream(dEntry).use { input ->
+                            dstOf(tmpDir, name).outputStream().use { output ->
                                 copyBounded(input, output)
                             }
                         }
@@ -402,17 +676,20 @@ if (imageEntries.isNotEmpty()) {
                 if (dataJson != null) {
                     File(tmpDir, "data.json").copyTo(File(dir, "data.json"), overwrite = true)
                 }
+                if (commandsJson != null) {
+                    File(tmpDir, PluginCommands.FILE)
+                        .copyTo(File(dir, PluginCommands.FILE), overwrite = true)
+                }
                 if (iconXml != null) {
                     File(tmpDir, ENTRY_ICON).copyTo(File(dir, ENTRY_ICON), overwrite = true)
                 }
-                for (name in dictEntries) {
-                    File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
-                }
-                for (name in imageEntries) {
-                    File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
-                }
-                for (name in audioEntries) {
-                    File(tmpDir, name).copyTo(File(dir, name), overwrite = true)
+                // 资产与 data/ 同样按相对路径搬（父目录由 dstOf 建好）。
+                // 这一段是 renameTo 失败时的兜底（跨分区/被占用），漏掉任何一个清单
+                // 都会让那条路径下的文件凭空消失，且只在「rename 恰好失败」时才复现。
+                for (name in dictEntries + imageEntries + audioEntries + dataEntries) {
+                    val srcF = File(tmpDir, name)
+                    if (!srcF.isFile) continue
+                    srcF.copyTo(dstOf(dir, name), overwrite = true)
                 }
             }
         } catch (e: Exception) {
@@ -427,7 +704,11 @@ if (imageEntries.isNotEmpty()) {
                     for (name in carried) {
                         val src = File(carryDir, name)
                         if (!src.isFile) continue
-                        val dst = File(dir, name)
+                        // 目标目录此时是**新版**包刚解出来的，data/ 可能根本不存在
+                        // （新版去掉了那个子目录）。dstOf 顺手 mkdirs，否则 renameTo
+                        // 会因父目录缺失而失败，接着 copyTo 抛 FileNotFoundException
+                        // ——整段被 runCatching 吞掉，用户看到的是「升级成功但数据没了」。
+                        val dst = dstOf(dir, name)
                         if (!src.renameTo(dst)) {
                             runCatching { src.copyTo(dst, overwrite = true) }
                         }
@@ -686,28 +967,13 @@ if (imageEntries.isNotEmpty()) {
                     }
                 }
             } ?: emptyList(),
-            // 通用命令名：commands:["calc","c"] → 输入框里 `.calc 1+1` 点「更多」直接进本插件面板。
-            // 【为什么不复用 menus】menus 是「详情页里的入口列表」，是给用户点的；commands 是
-            // 「输入框里敲的名字」，是给宿主路由的。两者数据源不同、生命周期不同（菜单项要
-            // 有标题和图标，命令名只有一串字符），合在一起会让两边都别扭。
-            // 【为什么去重】同一插件里写 `["calc","Calc"]` 是笔误，不是两个别名——
-            // 大小写不敏感意味着它们本就是同一个入口，留着会让「最长别名优先」算错长度。
-            commands = o.optJSONArray("commands")?.let { arr ->
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        // 只接受真正的字符串项。
-                        // 【为什么不用 optString】org.json 的 optString 会把数字 5 变成 "5"、
-                        // 把对象变成 "{...}"，于是 `"commands":[5]` 会悄悄注册一条叫 `5` 的命令。
-                        // 它虽然永远命中不到（命令名首字符必须是字母），但会让插件详情页
-                        // 「这个插件接哪些命令」的展示里出现一条不存在的命令。
-                        val raw = arr.opt(i) as? String ?: continue
-                        val c = raw.trim().removePrefix(".").removePrefix("/").removePrefix("。")
-                        // 只收「能直接当命令名用」的串：非空、且不含空白（`"calc 1+1"` 是误写）
-                        if (c.isEmpty() || c.any { it.isWhitespace() }) continue
-                        if (none { it.equals(c, ignoreCase = true) }) add(c)
-                    }
-                }
-            } ?: emptyList(),
+            // ⚠️ commands 不再从 manifest 读：命令已独立成插件目录下的 commands.json。
+            // 见 [PluginCommands.parse]（文件名 [PluginCommands.FILE]）。
+            // 这里固定给空列表，由 PluginHost 扫描时用 parse 的结果覆盖（copy）。
+            // 【为什么不在 parseManifest 里塞文件 IO】parseManifest 的入参是一段 JSON
+            // 字符串，它不知道插件目录在哪；安装期（zip 还没解开）与运行期（已落盘）
+            // 两种情况都调它，塞 IO 进去会让「解析声明」和「读文件」两件事耦在一起。
+            commands = emptyList(),
             // 词典能力声明：dict:{"defSearch":true} → 释义列纳入宿主搜索（通用能力，插件自声明）
             dictDefSearch = o.optJSONObject("dict")?.optBoolean("defSearch", false) ?: false,
             // 面板一次查询条数上限：dict:{"panelMax":200} → 覆盖默认 60（夹在 1..500）
@@ -727,6 +993,15 @@ if (imageEntries.isNotEmpty()) {
             shortLink = when (val sl = o.opt("shortLink")) {
                 is Boolean -> sl
                 is JSONObject -> sl.optBoolean("enabled", false)
+                else -> false
+            },
+            // 语音合成源声明：tts:true → 宿主朗读时可把本插件列为「合成通道」候选。
+            // 对象写法 {"enabled":true} 与 net/dict/shortLink 一致。
+            // 【为什么插件只是「被列为候选」而不是自己注册】谁可选由宿主列举，
+            // 插件只声明「我有这个能力」，不掌握「我是否正在被用」——那是用户的选择。
+            tts = when (val tv = o.opt("tts")) {
+                is Boolean -> tv
+                is JSONObject -> tv.optBoolean("enabled", false)
                 else -> false
             },
             // Lua 数据同步声明：rimeLua:[{from,prefix,out,...}] → 宿主开面板前自动搬运。

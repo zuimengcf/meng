@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name_release">梦输入法</string>
+    <!-- 文档提供者的第二个根：插件目录（files/plugins/）。英文环境沿用中文，避免与 rime 根混淆 -->
+    <string name="provider_root_plugins">梦输入法 · 插件</string>
+    <string name="provider_root_datapacks">梦输入法 · 数据包</string>
     <string name="app_name_debug">梦输入法 (Debug)</string>
     <string name="smart_input">智能输入</string>
     <string name="smart_group_stats">智能统计</string>
@@ -123,6 +126,7 @@
     <string name="open_source_licenses">Open source licenses</string>
     <string name="licenses_of_third_party_libraries">Licenses of third-party libraries</string>
     <string name="github_repo">GitHub repository</string>
+    <string name="plugin_repo">Plugin repository</string>
     <string name="expanded_candidate_grid_span_count">Number of expanded candidate spans in grid style</string>
     <string name="no_config_options">Currently no configuration options are available</string>
     <string name="unimplemented_type">⛔ Unimplemented type</string>
@@ -347,6 +351,9 @@ Turn the global switch on as well?</string>
     <string name="net_prompt_never">Never ask</string>
     <string name="plugin_detail_missing">Plugin not found</string>
     <string name="plugin_detail_missing_hint">This plugin is no longer installed. Tap to go back.</string>
+    <string name="plugin_probe_running">Testing connectivity…</string>
+    <string name="plugin_probe_failed">Test failed: %1$s</string>
+    <string name="plugin_probe_unsupported">This plugin does not provide a connectivity test.\n\n(A type=probe menu item must be declared in its manifest)</string>
     <string name="plugin_menu_unimplemented">Not available in this version</string>
     <string name="plugin_menu_custom_rules_title">Custom rules</string>
     <string name="plugin_menu_custom_rules_saved">Custom rules saved</string>
@@ -419,6 +426,8 @@ Turn the global switch on as well?</string>
     <string name="tts_synth_failed">Speech synthesis failed</string>
     <string name="tts_mtts_failed">mtts synthesis failed: %1$s</string>
     <string name="tts_synth_timeout">Speech synthesis timed out</string>
+    <string name="tts_synth_busy">Still synthesizing, please wait</string>
+    <string name="tts_synth_empty">Speech engine produced no audio</string>
     <string name="tts_target_unsupported">This input field does not accept audio</string>
     <string name="plugin_image_unsupported">This input field does not accept images</string>
     <string name="plugin_text_to_file_empty">Input field empty and clipboard has no content</string>
@@ -652,6 +661,7 @@ Turn the global switch on as well?</string>
     <string name="group_delete">删除分组</string>
     <string name="group_delete_confirm">删除分组「%1$s」？组内条目将回到未分组。</string>
     <string name="group_all">全部</string>
+    <string name="group_image_entry">图片</string>
     <string name="group_ungrouped">未分组</string>
     <string name="move_to_group">移到分组</string>
     <string name="clipboard_search_hint">搜索剪切板…</string>
@@ -714,4 +724,16 @@ You can enter it manually.</string>
     <string name="plugin_setting_dynamic_manual">Enter manually</string>
     <string name="plugin_setting_dynamic_refresh">Refresh</string>
     <string name="plugin_setting_dynamic_retry">Retry</string>
+    <string name="autofill_service_label">梦输入法自动填充</string>
+    <string name="autofill_open_vault">打开密码库</string>
+    <string name="autofill_open_vault_hint">还没有保存过这个站点的密码</string>
+    <string name="autofill_footer">密码来自梦输入法密码库</string>
+    <string name="password_vault">密码库</string>
+    <string name="password_quick_fill">密码快速填充</string>
+    <string name="password_quick_fill_title">密码填充</string>
+    <string name="password_quick_fill_empty">密码库还没有条目。到设置 → 自动填充 → 密码库添加。</string>
+    <string name="password_quick_fill_fill_user">填充用户名</string>
+    <string name="password_quick_fill_fill_pass">填充密码</string>
+    <string name="password_quick_fill_fill_both">填入账号与密码</string>
+    <string name="password_quick_fill_done">已填入</string>
 </resources>

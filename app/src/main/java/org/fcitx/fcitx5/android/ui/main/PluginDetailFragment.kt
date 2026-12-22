@@ -29,6 +29,10 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
 
     private val args: SettingsRoute.PluginDetail by lazyRoute()
 
+    // 安装/更新插件：选择 .meng 独立安装包。必须是 GetContent（ACTION_GET_CONTENT），
+    // 不能用 OpenDocument——后者只唤起系统文档界面，第三方文件管理器不会出现在
+    // 选择列表里（用户反馈「不能从其他文件管理器选择了」）。MIME 给 "*/*"，避免
+    // 具体类型严格匹配把 .meng / .zip 置灰。
     private val installPluginLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) installUpdate(uri)
     }
@@ -185,6 +189,43 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                                 addPreference(tp)
                             }
                             // text + editType 表示可编辑（行列表/键值映射）
+                            "probe" -> {
+                                // 连通性测试：点一下跑插件自己的 probe，把报告弹出来。
+                                //
+                                // 【为什么要接上这一段】`PluginMenu.type` 的文档早就写着
+                                // 「probe=连通性测试（点击后调插件 probe()）」，[PluginHost.probeOf]
+                                // 也实现了——但这里只有 toggle 和 else 两个分支，probe 落进
+                                // else 的 editType 判断（它是 null），于是用户看到的是一句
+                                // 「当前版本暂不支持」。三段（manifest 语义、host 实现、UI 分派）
+                                // 各写各的，中间断了两处，症状就是「功能明明做了却没有入口」。
+                                addPreference(menu.title) {
+                                    // 【为什么挂点击而不是做成开关】它是一次性动作，
+                                    // 不是状态。做成开关会让用户以为它"开着"就在持续检测。
+                                    setOnPreferenceClickListener {
+                                        requireContext().toast(getString(R.string.plugin_probe_running))
+                                        // 后台线程：probe 会真的发 HTTP（脚本版还要跑
+                                        // 整个 net 指令循环），在主线程跑一次超时就是明显卡顿。
+                                        Thread {
+                                            val report = runCatching {
+                                                PluginHost.probeOf(m.id)
+                                            }.getOrElse { e ->
+                                                getString(
+                                                    R.string.plugin_probe_failed,
+                                                    e.message ?: e.javaClass.simpleName,
+                                                )
+                                            }
+                                            // 回到主线程弹结果：Toast/Dialog 都必须在主线程。
+                                            // 【为什么要判 isAdded】用户很可能在等结果时切走了
+                                            // 页面，那时 activity 已 detach，直接 show 会崩。
+                                            requireActivity().runOnUiThread {
+                                                if (!isAdded) return@runOnUiThread
+                                                showProbeResult(menu, report)
+                                            }
+                                        }.start()
+                                        true
+                                    }
+                                }
+                            }
                             else -> addPreference(menu.title) {
                                 when (menu.editType) {
                                     "lines" -> openLineEditor(m, menu)
@@ -213,13 +254,25 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                 // 命令 ≥6 条时折叠成一行入口，进二级页逐条管理（改名/停用）；
                 // 少于 6 条保持平铺——两三条命令还要多跳一页，反而更烦。
                 if (m.commands.size >= 6) {
+                    // 撞名按**命令**计数，不按写法计数：同一命令的三个别名撞了，
+                    // 那是一件事（用户只要改一次名），不是三件。
                     val eff = PluginHost.effectiveCommands(m)
-                    val conflictCount = eff.count { n ->
-                        org.fcitx.fcitx5.android.plugin.CommandRouter.ownersOf(n)
-                            .filter { it != m.id }.isNotEmpty()
+                    val conflictCount = m.commands.count { c ->
+                        val probe = eff.firstOrNull { n ->
+                            c.allNames.any { it.equals(n, ignoreCase = true) }
+                        } ?: return@count false
+                        org.fcitx.fcitx5.android.plugin.CommandRouter.ownersOf(probe)
+                            .any { it != m.id }
                     }
+                    // 【分母为什么是命令条数而不是写法数】别名不是独立命令。
+                    // 33 个写法其实只有 11 条命令，拿 33 当分母会让「生效 33/33」
+                    // 显得这插件有三十多个功能，与它实际能做十一件事对不上。
+                    val total = m.commands.size
+                    val alive = m.commands.count { !PluginHost.commandDisabled(m.id, it.name) }
+                    val aliasCount = m.commands.sumOf { it.aliases.size }
                     val summary = buildString {
-                        append("${eff.size}/${m.commands.size} 条生效")
+                        append("$alive/$total 条生效")
+                        if (aliasCount > 0) append(" · $aliasCount 个别名")
                         if (conflictCount > 0) append(" · $conflictCount 条撞名")
                     }
                     addPreference(getString(R.string.plugin_commands), summary) {
@@ -230,18 +283,27 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                         isIconSpaceReserved = false
                         // 判定与真正路由共用 ownersOf，避免「详情页说没冲突、真敲却说冲突」
                         m.commands.forEach { c ->
-                            val eff = if (PluginHost.commandDisabled(m.id, c)) null
-                            else (PluginHost.commandAlias(m.id, c) ?: c)
-                            val others = eff?.let {
+                            // 别名全部摊在标题里：`.汇率 / .rate / .fx`。用户要能一眼
+                            // 看到「这几个都是同一个东西」，而不是以为它占了三行。
+                            val names = c.allNames.joinToString(" / ") { ".$it" }
+                            // 冲突按「这条命令当前生效的写法」判——别名是一体的，
+                            // 拿任意一个去查结果相同。
+                            val probe = PluginHost.effectiveCommands(m).firstOrNull { n ->
+                                c.allNames.any { it.equals(n, ignoreCase = true) }
+                            }
+                            val others = probe?.let {
                                 org.fcitx.fcitx5.android.plugin.CommandRouter.ownersOf(it)
                                     .filter { id -> id != m.id }
                             } ?: emptyList()
                             addPreference(
-                                ".$c",
+                                names,
                                 when {
-                                    eff == null -> getString(R.string.plugin_commands_disabled)
-                                    others.isEmpty() -> getString(R.string.plugin_commands_ok)
-                                    else -> getString(R.string.plugin_commands_conflict, others.joinToString("、"))
+                                    probe == null -> getString(R.string.plugin_commands_disabled)
+                                    others.isNotEmpty() ->
+                                        getString(R.string.plugin_commands_conflict, others.joinToString("、"))
+                                    c.hint.isNotEmpty() -> c.hint
+                                    c.label.isNotEmpty() -> c.label
+                                    else -> getString(R.string.plugin_commands_ok)
                                 },
                             )
                         }
@@ -346,7 +408,7 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
                             .show()
                         return@addPreference
                     }
-                    installPluginLauncher.launch("application/octet-stream")
+                    installPluginLauncher.launch("*/*")
                 }
                 addPreference(R.string.plugin_uninstall) {
                     if (builtin) {
@@ -385,6 +447,26 @@ class PluginDetailFragment : PaddingPreferenceFragment() {
     /** 设置项渲染与分组子页（PluginSettingsFragment）共用一份，保证两入口一致 */
     private val settingPrefs by lazy {
         PluginSettingPrefs(this, args.pluginId) { preferenceScreen = createPreferenceScreen() }
+    }
+
+    /**
+     * 把连通性测试的报告弹给用户。
+     *
+     * 【为什么用对话框而不是 Toast】报告是多行文本（每个请求一行、带状态码与
+     * 失败原因），Toast 会把换行压成一行、几秒后消失。用户恰恰需要**停下来读**
+     * 到底哪一步没通，可滚动的对话框是唯一合适的形式。
+     */
+    private fun showProbeResult(menu: org.fcitx.fcitx5.android.plugin.PluginMenu, report: String?) {
+        val ctx = context ?: return
+        // null 是「这个插件不提供连通性测试」的正常返回，不是错误。
+        // 区分开来，否则用户会以为插件坏了。
+        val text = report?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.plugin_probe_unsupported)
+        android.app.AlertDialog.Builder(ctx)
+            .setTitle(menu.title)
+            .setMessage(text)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
 
     /** 通用行列表编辑器：每行一项（如自定义规则），存 customRules，语言包由插件注册 */

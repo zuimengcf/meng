@@ -185,6 +185,53 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         return extracted.text?.toString()?.takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * 【隐藏快捷命令】`.key`：抹掉输入框里的这条命令并返回 true。
+     *
+     * 用途是「强制打开密码填充面板」：正常的密码填充入口只在 [PasswordFieldKind.Password]
+     * / [PasswordFieldKind.Username] 出现过（见 KawaiiBarComponent 的 passwordButton 与
+     * passwordSuggestionEntry）。万一某个自绘输入框既没标 inputType 变体、也没写 hint，
+     * 分类只能落到 Other ——那时入口整个不显示，用户没有别的路可走。`.key` 就是那条路。
+     *
+     * 【为什么不能用 readCurrentEditorTextForPlugin】它对密码/敏感框返回 null（正确：
+     * 插件不该读到口令）。可这条命令恰恰最需要能在「疑似密码框」里被认出来，所以这里
+     * 单独读一次，只用于比对命令字面量，不保存、不外传。
+     *
+     * @return 本次输入框内容就是 `.key`（`.key` / `/key` / `。key`，大小写不限）时 true
+     */
+    fun consumeHiddenKeyCommand(): Boolean {
+        val ic = currentInputConnection ?: return false
+        val request = ExtractedTextRequest().apply {
+            hintMaxChars = 256
+            hintMaxLines = 4
+        }
+        val raw = runCatching { ic.getExtractedText(request, 0) }.getOrNull()
+            ?.text?.toString() ?: return false
+        if (!hiddenKeyCmd.equals(raw.trim(), ignoreCase = true) &&
+            !isHiddenKeyWithPrefix(raw.trim())
+        ) return false
+        // 抹掉输入框里的 `.key`——它只是命令，不是要上屏的内容
+        runCatching {
+            var done = false
+            ic.withBatchEdit {
+                if (ic.setSelection(0, raw.length)) {
+                    resetComposingState()
+                    done = runCatching { ic.commitText("", 1) }.getOrDefault(false)
+                }
+                if (!done) {
+                    done = runCatching { ic.deleteSurroundingText(raw.length, 0) }.getOrDefault(false)
+                }
+            }
+        }
+        return true
+    }
+    private fun isHiddenKeyWithPrefix(t: String): Boolean {
+        if (t.length < 4) return false
+        if (t[0] != '.' && t[0] != '/' && t[0] != '。' && t[0] != '／') return false
+        return t.substring(1).trim().equals(hiddenKeyCmd, ignoreCase = true)
+    }
+    private val hiddenKeyCmd = "key"
+
     fun readCurrentEditorTextForMessagePhraseCipher(): MessagePhraseCipherEditorSnapshot? {
         if (!isMessagePhraseCipherEnabled() || !isMessagePhraseCipherAllowed()) return null
         val ic = currentInputConnection ?: return null
@@ -1674,10 +1721,22 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val styleBundle = UiVersions.newStylesBuilder()
             .addStyle(style)
             .build()
-        val spec = InlinePresentationSpec
+        val specBuilder = InlinePresentationSpec
             .Builder(Size(0, 0), Size(Int.MAX_VALUE, Int.MAX_VALUE))
             .setStyle(styleBundle)
-            .build()
+        // 【为什么必须 setContentTypes】InlinePresentationSpec 未声明任何 contentTypes 时，
+        // 系统视 IME 为「不接受敏感数据」，autofill provider（GMS 等）会被禁止在
+        // inline suggestion 里返回密码/验证码等敏感条目，onInlineSuggestionsResponse
+        // 只会收到空响应甚至不回调——表现就是「系统提供的验证码填充用不了」。
+        // 声明 text/plain（普通建议）与 text/password（含 OTP 等敏感类目，API 33+）。
+        // 本地 compileSdk 的 android.widget.inline stub 无此方法（API 35 才加入
+        // android.view.inputmethod.InlinePresentationSpec），故反射调用，设备上有就生效。
+        runCatching {
+            specBuilder.javaClass
+                .getMethod("setContentTypes", List::class.java)
+                .invoke(specBuilder, listOf("text/plain", "text/password"))
+        }
+        val spec = specBuilder.build()
         return InlineSuggestionsRequest.Builder(listOf(spec))
             .setMaxSuggestionCount(InlineSuggestionsRequest.SUGGESTION_COUNT_UNLIMITED)
             .build()

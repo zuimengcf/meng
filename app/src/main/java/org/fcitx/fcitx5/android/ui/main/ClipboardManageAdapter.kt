@@ -27,7 +27,6 @@ class ClipboardManageAdapter(
     private val onClick: (ClipboardEntry) -> Unit,
     private val onShare: (ClipboardEntry) -> Unit,
     private val onDelete: (ClipboardEntry) -> Unit,
-    private val onMoveToGroup: (ClipboardEntry) -> Unit,
     private val onStartDrag: (RecyclerView.ViewHolder) -> Unit,
     private val metadata: (ClipboardEntry) -> String = { "" },
     private val onDetails: (ClipboardEntry) -> Unit = {},
@@ -88,7 +87,7 @@ class ClipboardManageAdapter(
             holder.text.text = "[正文已清除 · 防复活删除标记]"
         }
         holder.share.visibility = if (entry.deleted) View.GONE else View.VISIBLE
-        holder.folder.visibility = if (entry.deleted) View.GONE else View.VISIBLE
+        holder.folder.visibility = View.GONE
         holder.drag.visibility = if (entry.deleted) View.GONE else View.VISIBLE
         holder.delete.contentDescription = if (entry.deleted) "删除标记操作" else "删除条目"
         holder.itemView.setOnLongClickListener { onDetails(entry); true }
@@ -96,7 +95,6 @@ class ClipboardManageAdapter(
 
         holder.itemView.setOnClickListener { onClick(entry) }
         holder.share.setOnClickListener { onShare(entry) }
-        holder.folder.setOnClickListener { onMoveToGroup(entry) }
         holder.delete.setOnClickListener { onDelete(entry) }
         holder.drag.setOnClickListener { }
         holder.drag.setOnLongClickListener {

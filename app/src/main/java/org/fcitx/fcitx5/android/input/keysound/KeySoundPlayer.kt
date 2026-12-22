@@ -136,7 +136,11 @@ object KeySoundPlayer {
             var found = 0
             var loaded = 0
             for (name in files) {
-                val f = File(dir, name)
+                // 与 IMAGE/SOUND 通道同一套解析：裸名走根目录（老契约），
+                // 相对路径走 assets/ 子目录。越界返回 null 就跳过这一条，
+                // 不能因为配置里写了个坏名字就让整池音频都加载不了。
+                val f = org.fcitx.fcitx5.android.plugin.PluginFs.resolveUnder(dir, name)
+                    ?: continue
                 if (!f.isFile) continue
                 found++
                 // load 的第三个参数是优先级，1 = 普通

@@ -75,6 +75,7 @@ object NativePlugins {
      */
     val definitions: List<Definition> = listOf(
         TuckBoxPlugin.DEF,
+        ClipImagePlugin.DEF,
         RepeaterPlugin.DEF,
         AutoPairPlugin.DEF,
         TtsVoicePlugin.DEF,

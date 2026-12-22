@@ -84,6 +84,14 @@ class ClipboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance
         screen.addPreference(R.string.clipboard_manage_fullscreen, R.string.clipboard_manage_fullscreen_hint) {
             ctx.startActivity(android.content.Intent(ctx, ClipboardManageActivity::class.java))
         }
+        // 密码库入口：管理条目本身（加密落盘见 PasswordStore）。
+        // 与系统「自动填充服务」设置互为补充：那边是 App 主动申报字段时的系统面板，
+        // 这边是键盘工具栏锁按钮用的同一份库（PasswordFillWindow）。
+        screen.addPreference(R.string.password_vault, R.string.password_quick_fill_empty) {
+            ctx.startActivity(
+                android.content.Intent(ctx, org.fcitx.fcitx5.android.autofill.PasswordVaultActivity::class.java)
+            )
+        }
 
         screen.addPreference(R.string.clipboard_export) {
             // Visible count can be zero while groups, deletion tombstones and history still need backup.

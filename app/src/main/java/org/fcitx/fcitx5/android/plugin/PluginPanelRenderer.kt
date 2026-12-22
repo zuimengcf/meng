@@ -78,7 +78,19 @@ class PluginPanelRenderer(
     private val tabHeightPx = dp(40)
 
     /**
-     * 图片格子的「点一次就锁住」标记。
+     * 图片格子的「点一次就锁住」标记（View tag 名；锁值挂**每格自己身上**）。
+     *
+     * 【v2：从全局一把锁改为逐格上锁】
+     *
+     * 原来整个渲染器共用一个 AtomicBoolean，本意是防手抖连点。但它把
+     * 「同一张图点两次」和「点两张不同的图」当成了同一件事：
+     * 用户点图 A 下载中，接着点图 B——B 的点击被**静默丢弃**，而 A 会先完成。
+     * 结果是输入框里出现 A，用户以为自己点的是 B：这正是「总是发出上一张图」
+     * 那个反馈的真实成因之一（另一半是下载去重只看长度，已在窗口层修掉）。
+     *
+     * 锁的正确粒度是「这一格」。同一个格子在下载中再点一次仍然无效（防手抖），
+     * 但点别的格子应当正常工作。锁值用 View.setTag 挂在自己身上，
+     * 天然随格子生命周期回收，也不需要额外的 Map 去清理。
      *
      * 【为什么需要】图片格子的点按不是即时的：网络图要下字节、内联图要落盘、
      * 文件图要走 commitContent——这几步都在后台线程，用户看不到任何反馈。
@@ -91,7 +103,20 @@ class PluginPanelRenderer(
      * 锁在「提交动作发出」后释放，所以它是**防连点**，
      * 不是「一次会话只准点一次」——发完一张，下一张照样能点。
      */
-    private val imageTapLock = java.util.concurrent.atomic.AtomicBoolean(false)
+    /**
+     * 逐格锁的 tag 键。
+     *
+     * 【为什么必须是资源 id 而不是 generateViewId】View.getTag/setTag 有两套重载：
+     * 无参的那套（tag 属性）已经被图片缩略图用作「这次加载的令牌」
+     * （见 loadUrlThumbnail 里的 iv.tag = token），字符串键那套在 Android 上
+     * 是 getTag(int key)，系统校验 (key >> 24) >= 0x02，只认**应用专属资源 id**。
+     * generateViewId() 生成的是从 1 递增的小整数（ setId() 只要求非负），
+     * 拿来当 tag 键会直接抛 IllegalArgumentException——线上崩溃
+     * 「The key must be an application-specific resource id」正是它。
+     * 改用 res/values/plugin_panel_ids.xml 里声明的 id，编译期落在 0x7f… 段，
+     * 天然满足校验，与缩略图那个 tag 互不干扰。
+     */
+    private val imageTapLockTag = R.id.plugin_image_tap_lock
 
     /**
      * 图片点按锁的持有时长（毫秒）。
@@ -108,8 +133,54 @@ class PluginPanelRenderer(
      * 所有因为「点了图片」而产生的提交都从这里过，插件侧不用关心。
      * 返回 true 表示这次真的执行了，false 表示正在处理上一个点按、本次被忽略。
      */
-    private fun commitImageOnce(view: android.view.View, caption: String, action: () -> Unit): Boolean {
-        if (!imageTapLock.compareAndSet(false, true)) return false
+    /**
+     * 从一条 commit 指令里扭出「这次真会去下载的地址」；扭不出来就返回空串。
+     *
+     * 【为什么不能直接用格子上的 imageUrl】
+     * 插件的缩略图地址与点按要发的地址**可以不同**，而且这是常见用法：
+     * 格子显示 pbs.twimg.com/…?name=small（省流量省时间），点按发 ?name=orig
+     * （原图）。这时 window 层 publish 的 key 是原图地址，渲染层却拿缩略图地址
+     * 去注册——两边永远对不上，进度一直不回调，圈会一直转。
+     *
+     * 还要处理「不是下载」的情况：commit 可能是一条 REPLACE/其他通道的普通文字，
+     * 那根本就不会有下载。返回空串让转圈退回不确定进度，而不是订阅一个死 key。
+     */
+    private fun progressKeyOfCommit(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val payload = when {
+            raw.startsWith(IMAGE_URL_COMMIT_PREFIX) -> raw.removePrefix(IMAGE_URL_COMMIT_PREFIX)
+            raw.startsWith(IMAGE_SHARE_COMMIT_PREFIX) -> raw.removePrefix(IMAGE_SHARE_COMMIT_PREFIX)
+            else -> return ""
+        }
+        val o = runCatching { JSONObject(payload) }.getOrNull() ?: return ""
+        // 分享通道可以是一组：取第一个（窗口层也是从第一个开始下的）
+        o.optString("url", "").takeIf { it.isNotEmpty() }?.let { return it }
+        val arr = o.optJSONArray("urls") ?: return ""
+        for (i in 0 until arr.length()) {
+            val u = arr.optString(i, "")
+            if (u.isNotEmpty()) return u
+        }
+        return ""
+    }
+    private fun commitImageOnce(
+        view: android.view.View,
+        caption: String,
+        /**
+         * 这次点按要下载的媒体地址；本地图/内联图没有可观测的下载，传空串。
+         *
+         * 【为什么由调用方给，而不是在这里从 cell 里翻】本地图（IMAGE_COMMIT_PREFIX）
+         * 与内联图（IMAGE_DATA_COMMIT_PREFIX）根本就没有网络读，传进来只会订阅一个
+         * 永远不回调的 key，圈会一直转。所以只有网络图那一处传值。
+         * 这个 key 必须与窗口层 publish 用的 url 逐字相同，两边不需要握手，
+         * 靠同一个字符串对上。用 [progressKeyOfCommit] 从 commit 里扭而不自己拼。
+         */
+        progressKey: String = "",
+        action: () -> Unit,
+    ): Boolean {
+        // 逐格上锁：只在**这一格**已经处理中时忽略本次点击。
+        // 不能用一个全局标记——那样点第二张图会没有任何反应（见字段说明）。
+        if (view.getTag(imageTapLockTag) == java.lang.Boolean.TRUE) return false
+        view.setTag(imageTapLockTag, true)
         copyCaptionToClipboard(caption)
         /* 【视觉反馈分两层】
          *
@@ -127,13 +198,13 @@ class PluginPanelRenderer(
         view.isEnabled = false
         view.alpha = 0.45f
         val spinner = SpinnerOverlay(view)
-        spinner.show()
+        spinner.show(progressKey)
         view.postDelayed({
             try {
                 action()
             } finally {
                 view.postDelayed({
-                    imageTapLock.set(false)
+                    view.setTag(imageTapLockTag, java.lang.Boolean.FALSE)
                     spinner.hide()
                     view.isEnabled = true
                     view.alpha = 1f
@@ -153,6 +224,9 @@ class PluginPanelRenderer(
     private inner class SpinnerOverlay(private val anchor: android.view.View) {
         private var anim: android.animation.ObjectAnimator? = null
         private var drawable: RingDrawable? = null
+        /** 当前订阅的下载地址；空串表示这一格没有可报进度的下载（本地图/内联图）。 */
+        private var progressKey: String = ""
+        private var progressListener: MediaProgress.Listener? = null
 
         /* 【为什么画在格子自己身上，而不是加个子 View】
          *
@@ -166,11 +240,14 @@ class PluginPanelRenderer(
          * 原先 "coerceAtLeast(1)" 只是把 0 换成 1，得到 1×1 的隐形转圈。
          * 所以尺寸不在这里定，交给 RingDrawable 在每次 draw 时读 bounds 现算，
          * 并在 setBounds 时按当次的实际宽高重算直径（见 RingDrawable.setBounds）。*/
-        fun show() {
+        /**
+         * @param key 这次要下载的媒体地址；有值就订阅真实进度，空串则无限转圈
+         */
+        fun show(key: String = "") {
             val iv = anchor as? android.widget.ImageView ?: return
             if (anim != null) return
             val d = RingDrawable(
-                ring = 2.5f * ctx.resources.displayMetrics.density,
+                ring = RING_WIDTH_DP * ctx.resources.displayMetrics.density,
                 accent = theme.keyTextColor,
                 plate = plateColor(),
             )
@@ -204,6 +281,12 @@ class PluginPanelRenderer(
             }
             iv.foreground = d
             iv.invalidate()
+            /* 【动画只负责「准备好接进度」这件事】
+             *
+             * level 现在是双职责：有真实进度时它当进度刻度（0..LEVEL_MAX 映射 0..100%），
+             * 没真实进度时它当旋转时钟。两种状态共用同一个 ObjectAnimator，
+             * 所以这里照常启动——真进度一到，RingDrawable.setProgress 会把 mode
+             * 切到 determinate，那个旋转动画随即被 cancel（继续转会让刻度乱跳）。 */
             val a = android.animation.ObjectAnimator.ofInt(d, "level", 0, LEVEL_MAX).apply {
                 duration = 900
                 repeatCount = android.animation.ValueAnimator.INFINITE
@@ -212,9 +295,33 @@ class PluginPanelRenderer(
             anim = a
             drawable = d
             a.start()
+            // 订阅真实进度：窗口层那边一开始读字节就会回调，这里只管把数字交给 drawable
+            progressKey = key
+            if (key.isNotEmpty()) {
+                val l = MediaProgress.Listener { read, total ->
+                    val dd = drawable ?: return@Listener
+                    if (total > 0) {
+                        // 真进度：停掉旋转，改画帶刻度的弧
+                        if (anim?.isStarted == true) {
+                            anim?.cancel()
+                            anim = null
+                        }
+                        dd.setProgress(read.toFloat() / total)
+                        iv.invalidate()
+                    }
+                    // total <= 0：服务端没给长度，保持不确定进度（继续转圈，不谎报百分比）
+                }
+                progressListener = l
+                MediaProgress.register(key, l)
+            }
         }
 
         fun hide() {
+            // 退订要先做：面板销毁后窗口层的下载线程可能还在报，
+            // 留着监听就是往一个已经 detach 的 View 上写。
+            progressListener?.let { MediaProgress.unregister(progressKey, it) }
+            progressListener = null
+            progressKey = ""
             anim?.cancel()
             anim = null
             drawable = null
@@ -267,12 +374,32 @@ class PluginPanelRenderer(
             color = accent
             alpha = 0xEE
         }
+        /**
+         * 进度轨道（整圈淡底线）。
+         *
+         * 只在确定进度时画：不确定进度不需要分母，画了轨道反而像个坏掉的进度条。
+         * 用同一个 accent 色但压到很低的不透明度——它是参照，不该比实弧抢眼。
+         */
+        private val trackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = ring
+            color = accent
+            alpha = 0x38
+        }
 
         /** 圆弧的可见直径上限：格子大时不要把圈画成满格，留出边距更像「加载中」。 */
         private var diameter: Float = 0f
         private var cx: Float = 0f
         private var cy: Float = 0f
         private var plateRadius: Float = 0f
+        /**
+         * 真实进度（0f..1f）；负数表示还没有真实进度，此时按旋转时钟走。
+         *
+         * 【为什么用负数当哨兵而不是另开一个 Boolean】下载可能真的停在 0%
+         * （刚建连、还没读到第一个字节），0f 不能拿来表示「未知」。
+         * 用 -1f 表示未知，0f 就是实打实的「已读 0 字节」，两者不会混淆。
+         */
+        private var progress: Float = -1f
 
         override fun setBounds(l: Int, t: Int, r: Int, b: Int) {
             super.setBounds(l, t, r, b)
@@ -280,23 +407,52 @@ class PluginPanelRenderer(
             val h = (b - t).toFloat()
             cx = l + w / 2f
             cy = t + h / 2f
-            // 取短边，再留一圈呼吸空间：min(w,h) * 0.42 作为弧直径
-            // 下限 20px 防止小格子里画成一粒看不见的点
-            diameter = (kotlin.math.min(w, h) * 0.42f).coerceAtLeast(ring * 4f)
-            plateRadius = diameter / 2f + ring * 2.2f
+            /* 【圈的大小：0.42 → 0.26】
+             *
+             * 0.42 是按「转圈是这一格的主角」定的：弧直径接近短边一半，
+             * 背板再加一圈 padding，整块几乎盖满缩略图。用户反馈这个圈太大、
+             * 把底下那张图挡得看不清——而点图时用户恰恰要确认「点的是哪张」。
+             *
+             * 缩到 0.26 之后，圈只占短边四分之一左右，位置仍在正中，
+             * 图的大部分露出；描边同时从 2.5dp 收到 2.0dp（见 RING_WIDTH_DP），
+             * 免得小圈配上粗笔画像一枚实心点。背板的 padding 也从 2.2 倍收到 1.6 倍，
+             * 否则外圈那层半透明圆会比弧本身还显眼。
+             * 下限仍按 ring * 3f 兜住小格子（0.26 时短边小于 24px 才会触发）。
+             */
+            diameter = (kotlin.math.min(w, h) * 0.26f).coerceAtLeast(ring * 3f)
+            plateRadius = diameter / 2f + ring * 1.6f
+        }
+
+        /**
+         * 设置真实进度（0f..1f）。负数 = 回到不确定进度（继续转圈）。
+         *
+         * 【为什么进度环要留一小段「底环」】下载到一半时，用户需要同时看见两件事：
+         * 「还剩多少」（刻度）和「这是个环，不是饼图」（形状）。
+         * 所以背板之外再画一圈极淡的整环作轨道，实弧按进度长上去。
+         * 没有轨道时，进度 8% 会变成一小段孤零零的弧，看不出它在环上长。
+         */
+        fun setProgress(p: Float) {
+            progress = p.coerceIn(-1f, 1f)
+            invalidateSelf()
         }
 
         override fun draw(canvas: android.graphics.Canvas) {
             if (diameter <= 0f) return
             // 半透明背板（正圆），让弧在任何底图上都有对比度
             canvas.drawCircle(cx, cy, plateRadius, platePaint)
-            // 只画 3/4 圈：整圈转起来看不出在动，留个缺口才读得出旋转
-            val start = -90f + level.toFloat() / LEVEL_MAX * 360f
             val half = diameter / 2f
-            canvas.drawArc(
-                cx - half, cy - half, cx + half, cy + half,
-                start, 270f, false, arcPaint
-            )
+            val box = android.graphics.RectF(cx - half, cy - half, cx + half, cy + half)
+            if (progress >= 0f) {
+                // ── 确定进度：底环 + 按刻度生长的实弧，不再旋转 ──
+                canvas.drawArc(box, -90f, 360f, false, trackPaint)
+                // 至少给 3° 的可见量：0 字节时也让人看出「环在这儿，刚开始」
+                val sweep = (progress * 360f).coerceIn(3f, 360f)
+                canvas.drawArc(box, -90f, sweep, false, arcPaint)
+            } else {
+                // ── 不确定进度：只画 3/4 圈并旋转（留缺口才读得出在动） ──
+                val start = -90f + level.toFloat() / LEVEL_MAX * 360f
+                canvas.drawArc(box, start, 270f, false, arcPaint)
+            }
         }
 
         // level 是本 Drawable 的动画时钟：ObjectAnimator 每帧改它，draw 跟着转
@@ -322,7 +478,10 @@ class PluginPanelRenderer(
             val tabs = node.optJSONArray("tabs")
             if (want.isNotEmpty() && tabs != null) {
                 for (i in 0 until tabs.length()) {
-                    if (tabs.optJSONObject(i)?.optString("label", "") == want) {
+                    // 与 renderTabs 同一套兼容读取：label 优先，退回 title
+                    val o = tabs.optJSONObject(i)
+                    val lb = o?.optString("label", "").orEmpty().ifEmpty { o?.optString("title", "") ?: "" }
+                    if (lb == want) {
                         ts.set("", i)
                         break
                     }
@@ -346,7 +505,48 @@ class PluginPanelRenderer(
         return when (node.optString("type", "label")) {
             "grid" -> renderGrid(node)
             "tabs" -> renderTabs(node)
+            // 单一图片（新版统一形态）：包成单格 grid 复用既有渲染与提交流程。
+            // 不单独写一套图片视图——那会有两处「点按后提交什么」的实现，
+            // 迟早分叉成不一致的行为。
+            "image" -> renderGrid(JSONObject().apply {
+                put("type", "grid")
+                put("cols", 1)
+                put("cells", JSONArray().put(imageNodeToCell(node)))
+            })
             else -> renderLabel(node)
+        }
+    }
+
+    /**
+     * 把 `{type:"image", src:{kind,value}, imageHeight}` 归一化成旧的格子字段。
+     *
+     * 【为什么要归一化而不是新增分支】宿主下游（缩略图加载、commitImage、
+     * FILE 通道提交、copyText 写剪贴板）全都以「格子 + 字段名」为输入。
+     * 在入口处一次性翻译成旧字段，下游一行都不用改，也就不会出现
+     * 「新形态走通了渲染但提交走丢了」这种半条路的 bug。
+     *
+     * kind → 旧字段的对应关系就是 schema 里写明的那张表：
+     *   ref   → imageRef   （插件目录文件名）
+     *   data  → imageData  （内联 base64，需 imageExt）
+     *   url   → imageUrl   （远程地址）
+     *   share → imageUrl + share 标记（分享意图，按远程地址处理）
+     */
+    private fun imageNodeToCell(node: JSONObject): JSONObject {
+        val src = node.optJSONObject("src")
+        val kind = src?.optString("kind", "") ?: ""
+        val value = src?.optString("value", "") ?: ""
+        return JSONObject().apply {
+            when (kind) {
+                "data" -> {
+                    put("imageData", value)
+                    put("imageExt", node.optString("imageExt", "png"))
+                }
+                "url", "share" -> put("imageUrl", value)
+                else -> put("imageRef", value)
+            }
+            node.optString("copyText", "").takeIf { it.isNotEmpty() }?.let { put("copyText", it) }
+            node.optInt("imageHeight", 0).takeIf { it > 0 }?.let { put("imageHeight", it) }
+            node.optString("text", "").takeIf { it.isNotEmpty() }?.let { put("text", it) }
         }
     }
 
@@ -433,10 +633,14 @@ class PluginPanelRenderer(
                         // FILE 通道按「文件附件」提交：系统分享/接收方按文件名+真实 MIME 处理，
                         // Telegram 能识别成动画贴纸，其它 App 至少能存成文件。
                         val isTgs = imageName.endsWith(".tgs", ignoreCase = true)
+                        // 【2.8.14 图片格可自带 commit】默认点图 = 图片直插；若格子给了
+                        // commit（例如图片剪贴板批量模式的「打勾」ACTION），就用它。
+                        val imgCommit = cell.optString("commit", "")
                         setOnClickListener {
                             commitImageOnce(this, caption) {
                                 commit(
-                                    if (isTgs) {
+                                    if (imgCommit.isNotEmpty()) imgCommit
+                                    else if (isTgs) {
                                         FILE_COMMIT_PREFIX + JSONObject().put("name", imageName).toString()
                                     } else {
                                         IMAGE_COMMIT_PREFIX + imageName
@@ -445,14 +649,26 @@ class PluginPanelRenderer(
                             }
                         }
                         // 后台加载图片失败也不影响布局（缩略图缺省显示空框）
-                        if (pluginDir != null) {
-                            val path = java.io.File(pluginDir, imageName)
-                            if (path.exists()) {
-                                // .tgs（Telegram Lottie 动画贴纸）：gzip 压缩的 Lottie JSON，
-                                // BitmapFactory 认不出来（缩略图会是空白格），必须交给 Lottie 解码。
-                                // 放到后台线程解码 + 主线程回填：面板一屏可能有几十个贴纸，
-                                // 同步解码会让面板打开明显卡顿（这写在主线程的点击路径上）。
-                                if (path.name.endsWith(".tgs", ignoreCase = true)) {
+                        //
+                        // 路径统一走 PluginFs.resolveUnder：`image` 可能是裸名
+                        // （老契约，等价于根目录下这个文件），也可能是相对路径
+                        // （assets/stickers/001.png）。越界时返回 null，这一格就按
+                        // 「图不存在」渲染空框 —— 不崩、不越界、也不用手写 .. 检查。
+                        //
+                        // 【数据包路径也走这里】`@packId/x.png` 要按前缀换根，
+                        // 光靠 resolveUnder(pluginDir) 永远找不到——那样数据包里的
+                        // 贴纸「列在 ctx.assets 里、点开面板却是空框」，作者会以为
+                        // 是自己路径写错了。pluginId 在就交给 resolveInRoots，
+                        // 它内部对普通路径的行为与 resolveUnder 完全一致。
+                        val path = if (pluginId != null) {
+                            PluginFs.resolveInRoots(
+                                org.fcitx.fcitx5.android.utils.appContext, pluginId, imageName,
+                            )
+                        } else {
+                            pluginDir?.let { PluginFs.resolveUnder(java.io.File(it), imageName) }
+                        }
+                        if (path != null && path.exists()) {
+                            if (path.name.endsWith(".tgs", ignoreCase = true)) {
                                     loadTgsThumbnail(this, path)
                                 } else if (path.name.endsWith(".gif", ignoreCase = true)) {
                                     // GIF 贴纸：按动图播放，而不是只显示第一帧。
@@ -477,7 +693,6 @@ class PluginPanelRenderer(
                                     // 128px 再放大 4 倍显示——这就是「预览图变糊」的直接原因。
                                     // 采样率低于显示尺寸就是不可逆的细节丢失。
                                     loadImageThumbnail(this, path, if (fixH > 0) dp(fixH) else dp(56))
-                                }
                             }
                         }
                     }
@@ -590,7 +805,14 @@ class PluginPanelRenderer(
                         // 占位先画个浅色空框，下载失败也保持可点（点按在窗口层会给出错误提示）
                         setBackgroundColor((theme.keyTextColor and 0x00FFFFFF) or 0x18000000)
                         setOnClickListener {
-                            commitImageOnce(this, caption) {
+                            // 网络图：把「真会去下的那个地址」交给转圈。
+                            //
+                            // 不能直接传 imageUrl：插件可以用 commit 把点按改到另一个地址
+                            // （缩略图 small / 点按 orig），那时 imageUrl 永远不会被下载。
+                            // 也不传自己的 imageUrl 当兼容——对不上就退不确定进度，
+                            // 至少圈还在转，不会停在一个假的 0%。
+                            val pgKey = progressKeyOfCommit(urlCommit).ifEmpty { imageUrl }
+                            commitImageOnce(this, caption, pgKey) {
                                 if (urlCommit.isNotEmpty()) {
                                     commit(urlCommit)
                                 } else {
@@ -825,7 +1047,15 @@ class PluginPanelRenderer(
         val singleTab = tabs.length() == 1
         for (i in 0 until tabs.length()) {
             val t = tabs.getJSONObject(i)
-            val label = t.optString("label", "")
+            // 页签标题：优先读 label，读不到再读 title。
+            //
+            // 【为什么要兼容两个名字】这里是历史遗留的约定分歧：
+            //   · schema/panel.json 与公共库 meng.ui.tabs() 的注释写的是 title；
+            //   · 渲染器与现有 17 个插件实际用的是 label。
+            // 两边都只认一个名字时，写另一边的插件页签就是空白——不是崩，
+            // 是「标题栏一片空白、正文却正常」，最难被当成 bug 报上来。
+            // 统一改名要动所有存量插件包，代价远大于在这里多读一个字段。
+            val label = t.optString("label", "").ifEmpty { t.optString("title", "") }
             // 子级标签的记忆键：父路径 + 本级 label。用 label 而不是下标，
             // 因为插件重渲染时页签数量/顺序可能变化（结果页会换顺序），
             // 用下标会「点样式却停在生成」。
@@ -923,6 +1153,19 @@ class PluginPanelRenderer(
      */
     private fun copyCaptionToClipboard(caption: String) {
         if (caption.isEmpty()) return
+        /* 【必须过插件开关】
+         *
+         * 这一处是「点图直插」路径（IMAGE / IMAGE_DATA 格子），与窗口层的
+         * IMGURL / IMGSHARE（走 copyCaptionForShare）是两个入口。原来这里只写
+         * 剪贴板、不看设置，于是 autoCopyCaption 只对分享路径生效：用户在
+         * 插件设置里关掉「自动复制说明文字」，点图还是往剪贴板里塞——
+         * 关了没用，是比没有这个开关更坏的体验。
+         *
+         * 收口到 PluginHost.autoCopyCaptionEnabled 之后，三处触发点共用同一个
+         * 判据，默认值也只有 manifest 一处来源。
+         */
+        val pid = pluginId ?: return
+        if (!org.fcitx.fcitx5.android.plugin.PluginHost.autoCopyCaptionEnabled(pid)) return
         runCatching {
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
                 as? android.content.ClipboardManager
@@ -1196,6 +1439,12 @@ class PluginPanelRenderer(
          * 弧就会转不到一圈或多转几圈。
          */
         private const val LEVEL_MAX = 10000
+        /**
+         * 环的描边宽度（dp）。转圈画在图片格子的正中央，直径已缩到格子的
+         * 四分之一左右（见 [RingDrawable.setBounds]），描边必须跟着收细，
+         * 否则小圈会被自己的笔画糊成一团。
+         */
+        private const val RING_WIDTH_DP = 2.0f
 
         /**
          * 点按图片格子的 commit 前缀：IMAGE_COMMIT_PREFIX + 图片文件名。

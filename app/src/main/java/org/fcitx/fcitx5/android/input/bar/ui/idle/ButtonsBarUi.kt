@@ -43,6 +43,10 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
     val clipboardButton = toolButton(R.drawable.ic_clipboard).apply {
         contentDescription = ctx.getString(R.string.clipboard)
     }
+    /** 密码填充入口：点开是密码库按当前 App 排好序的条目表（见 PasswordFillWindow） */
+    val passwordButton = toolButton(R.drawable.ic_baseline_lock_24).apply {
+        contentDescription = ctx.getString(R.string.password_quick_fill)
+    }
 
     val moreButton = toolButton(R.drawable.ic_baseline_more_horiz_24).apply {
         contentDescription = ctx.getString(R.string.status_area)

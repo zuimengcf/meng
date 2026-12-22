@@ -279,8 +279,11 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             ClipboardSyncNotificationStore.sanitizeLegacy()
             ClipboardPurge.purgeExpiredDeleted()
             updateItemCount()
-            // 预建默认「图片」分组，使剪切板窗口的分组栏首屏即能看到它
-            ensureDefaultImageGroup()
+            // 【2.8.14 图片剪贴板独立】旧版把图片存在 clipboard 表里；升级后第一次启动
+            // 把它们一次性搬到插件数据目录（ClipImageStore），并清掉旧图片行与分组。
+            // 幂等：没有旧图片行时什么也不做。
+            runCatching { ClipImageStore.migrateLegacyFromClipboard() }
+            runCatching { ClipImageStore.migrateIfNeeded() }
         }
         launch {
             while (isActive) {
@@ -417,6 +420,7 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
                 updateItemCount()
                 return@withSyncLock true
             }
+            rememberDeletedClip(old)
             val stable = old.syncId.ifEmpty { ClipboardOplog.newSyncId() }
             val now = nextMutationTime()
             val paths = (listOfNotNull(old.imagePath) + ClipboardOplog.imagePathsForSyncId(stable)).distinct()
@@ -598,6 +602,8 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
 
     /** Unexposed local rows are erased; shared/uncertain rows retain recoverable content for seven days. */
     internal suspend fun deleteEntryUnlocked(old: ClipboardEntry, now: Long = nextMutationTime()) {
+        // 先留档再删：捕获协程可能正排队等锁，拿到锁后靠这张表认出「这是刚删的那条」。
+        rememberDeletedClip(old)
         val stable = old.syncId.ifEmpty { ClipboardOplog.newSyncId() }
         val tombstone = ClipboardDeletionPolicy.retainedDeletion(old, stable, now, ClipboardOplog.deviceId)
         if (tombstone != null) {
@@ -608,6 +614,8 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             ClipboardOplog.append(ClipboardOplog.OP_DELETE, stable, entry = entryOp(tombstone, true), ts = now)
         } else {
             val paths = (listOfNotNull(old.imagePath) + ClipboardOplog.imagePathsForSyncId(stable)).distinct()
+            // 硬删（未同步过的本地条目）前留内存快照，供 Snackbar「撤销」恢复。
+            synchronized(deletedSnapshots) { deletedSnapshots[old.id] = old }
             clbDao.deleteById(old.id)
             ClipboardOplog.stageDeletion(ClipboardOplog.Deletion(stable, now, hard = true, imagePaths = paths))
         }
@@ -635,8 +643,46 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         }
     }
 
-    /** Retained for source compatibility; explicit recovery goes through the validated history panel. */
-    suspend fun undoDelete(vararg ids: Int) = Unit
+    /**
+     * 【撤销删除】把刚删掉的条目恢复回来（Snackbar 上点「撤销」）。
+     * 两条路径：
+     *  1）墓碑还在（deleted=1 的行）→ 直接 deleted=0，并写一条新的 OP_INSERT 让同步
+     *    把「复活」传播出去（新时间戳晚于墓碑，不会被同步侧的墓碑守卫拒绝）；
+     *  2）行已被物理删除（未同步过的本地条目）→ 用删除时留在内存里的快照重新插入。
+     */
+    suspend fun undoDelete(vararg ids: Int) = ClipboardDelivery.withLock {
+        withSyncLock {
+            ClipboardOplog.withTransaction(clbDb) {
+                val now = nextMutationTime()
+                for (id in ids) {
+                    val row = clbDao.getAny(id)
+                    if (row != null) {
+                        if (!row.deleted) continue
+                        val stable = row.syncId.ifEmpty { ClipboardOplog.newSyncId() }
+                        val revived = row.copy(
+                            syncId = stable, deleted = false,
+                            updatedAt = now, lastModifiedBy = ClipboardOplog.deviceId
+                        )
+                        clbDao.upsert(revived)
+                        ClipboardOplog.append(ClipboardOplog.OP_INSERT, stable,
+                            entry = entryOp(revived, false), ts = now)
+                    } else {
+                        val snap = synchronized(deletedSnapshots) { deletedSnapshots[id] }
+                            ?: continue
+                        val stable = ClipboardOplog.newSyncId()
+                        val revived = snap.copy(
+                            id = 0, deleted = false, syncId = stable,
+                            updatedAt = now, lastModifiedBy = ClipboardOplog.deviceId
+                        )
+                        clbDao.insert(revived)
+                        ClipboardOplog.append(ClipboardOplog.OP_INSERT, stable,
+                            entry = entryOp(revived, false), ts = now)
+                    }
+                }
+            }
+            updateItemCount()
+        }
+    }
 
     suspend fun realDelete() = withSyncLock {
         // 只物理清理“从未同步过”的本地残留（无 syncId）。
@@ -945,9 +991,60 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             updateItemCount()
         }
     }
-
     private var lastClipTimestamp = -1L
     private var lastClipHash = 0
+
+    /**
+     * 刚删掉的剪贴板条目「回头又被同一次复制写回来」的拦截表。
+     *
+     * 【为什么需要】捕获走 `launch {}` 异步写库，删除走面板点按。用户快速「复制 → 删除」时，
+     * 复制产生的捕获协程可能还排在锁外，删除先提交；等它拿到锁，`clbDao.find()` 已经查不到
+     * 那一行（硬删）或查不到可见行（墓碑），于是当成「新条目」再插一条——用户看到的就是
+     * 「删掉的又复活了」。重查剪辑板（recheckPrimaryClip）在进程重建后同样会走这条路。
+     *
+     * 【判据】文本相同，且（剪贴板时间戳不晚于被删那一条）或（删除发生还不到 5 秒）。
+     * 前者覆盖「同一次复制被重查补录」，后者覆盖「连点复制产生的新时间戳」。
+     * 真正重新复制一次（时间戳更新且已过窗口）不受影响。
+     */
+    private val deletedClipGuards = object : LinkedHashMap<String, Pair<Long, Long>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Long>>?) = size > 32
+    }
+    /**
+     * 兜底窗口：Android 8 以下取不到剪贴板时间戳，靠这段时长认「同一次复制」。
+     * 取 1.5 秒而不是更长——用户删完立刻又真的复制一遍同一段文本是合理操作，
+     * 窗口太长会把那次正当的复制也挡掉。
+     */
+    private const val DELETED_CLIP_GUARD_MS = 1_500L
+    /** 墓碑兜底的比对窗口：删除时刻比这次复制晚多久之内仍算「同一次已删的复制」。 */
+    private const val DELETED_CLIP_TOMBSTONE_WINDOW_MS = 10 * 60 * 1000L
+
+    /**
+     * 【撤销删除】被物理删除的条目在内存里留个快照（最多 64 条）。
+     * 未同步过的本地条目删除是硬删（行没了），撤销时只能靠这份快照重新插入；
+     * 有墓碑的行不受影响，直接走 deleted=0。
+     */
+    private val deletedSnapshots = object : LinkedHashMap<Int, ClipboardEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ClipboardEntry>?) = size > 64
+    }
+
+    private fun clipGuardKey(text: String): String = text.length.toString() + "#" + text.hashCode()
+
+    /** 删除条目时留档：之后同一段文本不要被捕获链再写回来。 */
+    private fun rememberDeletedClip(entry: ClipboardEntry) {
+        if (entry.type.startsWith("image/")) return
+        if (entry.text.isBlank()) return
+        synchronized(deletedClipGuards) {
+            deletedClipGuards[clipGuardKey(entry.text)] = entry.timestamp to System.currentTimeMillis()
+        }
+    }
+
+    /** 这次捕获是不是刚被用户删掉的那条（是则不再入库）。 */
+    private fun isDeletedClipReplay(text: String, clipTimestamp: Long): Boolean = synchronized(deletedClipGuards) {
+        val guard = deletedClipGuards[clipGuardKey(text)] ?: return false
+        if (clipTimestamp in 1..guard.first) return true
+        System.currentTimeMillis() - guard.second < DELETED_CLIP_GUARD_MS
+    }
+
 
     /** 应用主动写系统剪贴板（图片发送/粘贴）后抑制重新捕获的截止时刻（毫秒）。 */
     @Volatile private var suppressNextCaptureUntil = 0L
@@ -1080,7 +1177,20 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
                     )
                 ) return@withSyncLock
                 val imageEntry = captureImageEntry(clip)
-                val rawEntry = imageEntry ?: ClipboardEntry.fromClipData(clip, transformer) ?: return@withSyncLock
+                // 【2.8.14 图片不再进 clipboard 表】图片改由内置插件「图片剪贴板」管：
+                // 捕获到图就落进 ClipImageStore（文件 + index.json），然后直接返回，
+                // 不写库、不记 oplog、不进同步。
+                if (imageEntry != null) {
+                    runCatching {
+                        ClipImageStore.adoptFile(
+                            File(imageEntry.imagePath!!),
+                            imageEntry.timestamp,
+                            imageEntry.type,
+                        )
+                    }
+                    return@withSyncLock
+                }
+                val rawEntry = ClipboardEntry.fromClipData(clip, transformer) ?: return@withSyncLock
                 // 超长文本只保存开头并标注：整行超过 CursorWindow 会让之后所有读库、同步都失败。
                 val entry = if (ClipboardSizeLimits.isOversized(rawEntry.text)) {
                     val chars = rawEntry.text.length
@@ -1090,6 +1200,25 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
                     rawEntry.copy(text = ClipboardSizeLimits.shorten(rawEntry.text))
                 } else rawEntry
                 if (!entry.type.startsWith("image/") && entry.text.isBlank()) return@withSyncLock
+                // 【防复活】刚被用户删掉的那条，捕获链再送进来就不入库。
+                // 位置必须在这把锁之内：删除也只在这把锁里发生，两者不会交错判漏。
+                if (!entry.type.startsWith("image/") && isDeletedClipReplay(entry.text, clip.description.timestamp)) {
+                    Timber.d("clipboard capture skipped: entry was just deleted")
+                    return@withSyncLock
+                }
+                // 【防复活·落库兜底】进程重启后上面的内存表就空了，重查剪贴板仍会把已删除的
+                // 那次复制补回来。这里拿墓碑的删除时刻对一次：删除晚于这次复制 = 同一次已删
+                // 的复制。基线取条目自己的时间戳，删完再复制一遍（时间戳变新）照常入库。
+                if (!entry.type.startsWith("image/")) {
+                    val tombstone = clbDao.findDeletedTombstoneByText(entry.text, entry.sensitive)
+                    val gap = tombstone?.let { it.updatedAt - entry.timestamp }
+                    // 只在「删除就发生在这之后的短时间内」认作同一次复制；不设上界的话，
+                    // 多设备同步把逻辑时钟推快会让同一段文本以后再也进不来。
+                    if (gap != null && gap > 0L && gap < DELETED_CLIP_TOMBSTONE_WINDOW_MS) {
+                        Timber.d("clipboard capture skipped: tombstone is newer than this copy")
+                        return@withSyncLock
+                    }
+                }
                 val isImage = entry.type.startsWith("image/") && entry.imagePath != null
                 try {
                     val captured = ClipboardOplog.withTransaction(clbDb) {
@@ -1137,6 +1266,10 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
                     }
                     updateLastEntry(captured)
                     updateItemCount()
+                    // 【复制后后台自动解析】落库成功后交给 autoParse 链路：
+                    // 内部自行严格匹配 + 开关门控 + 异步执行，失败静默，
+                    // 绝不影响捕获链本身。跑在独立协程，不占这把同步锁。
+                    runCatching { ClipboardAutoParse.onClipCaptured(captured.text) }
                 } catch (exception: Exception) {
                     Timber.w("Failed to update clipboard database (%s)", exception.javaClass.simpleName)
                     updateLastEntry(entry)
@@ -1242,7 +1375,8 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             "image/webp" -> ".webp"
             else -> ".jpg"
         }
-        val file = File(imageDir, "import_${System.currentTimeMillis()}$ext")
+        val now = System.currentTimeMillis()
+        val file = File(imageDir, "import_${now}$ext")
         runCatching {
             appContext.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(file).use { out -> input.copyTo(out) }
@@ -1252,43 +1386,10 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             file.delete()
             return@withSyncLock null
         }
-        val now = nextMutationTime()
-        val groupId = ensureDefaultImageGroupUnlocked()
-        val syncId = ClipboardOplog.newSyncId()
-        val entry = ClipboardEntry(
-            text = "图片",
-            timestamp = now,
-            type = mime,
-            imagePath = file.absolutePath,
-            groupId = groupId,
-            groupSyncId = clbGroupDao.get(groupId)?.syncId.orEmpty(),
-            syncId = syncId,
-            updatedAt = now,
-            lastModifiedBy = ClipboardOplog.deviceId,
-        )
-        val rowId = clbDao.insert(entry)
-        ClipboardOplog.append(
-            ClipboardOplog.OP_INSERT,
-            syncId,
-            ClipboardOplog.EntryOp(
-                text = entry.text,
-                pinned = entry.pinned,
-                timestamp = entry.timestamp,
-                type = entry.type,
-                sensitive = entry.sensitive,
-                deleted = false,
-                groupName = groupNameById(entry.groupId),
-                imagePath = entry.imagePath,
-                groupSyncId = entry.groupSyncId,
-                sortOrder = entry.sortOrder,
-            ),
-            ts = now
-        )
-        removeOutdatedUnlocked()
-        val captured = clbDao.get(rowId) ?: entry.copy(id = rowId.toInt())
-        updateLastEntry(captured)
-        updateItemCount()
-        captured
+        // 【2.8.14 图片不进 clipboard 表】交给内置「图片剪贴板」插件的数据层
+        val name = ClipImageStore.adoptFile(file, now, mime) ?: return@withSyncLock null
+        // 调用方只看「是否为 null」判断成功；返回一个不落库的临时对象即可
+        ClipboardEntry(text = "图片", timestamp = now, type = mime, imagePath = ClipImageStore.fileOf(name).absolutePath)
     }
 
     private fun captureImageEntry(clip: android.content.ClipData): ClipboardEntry? {

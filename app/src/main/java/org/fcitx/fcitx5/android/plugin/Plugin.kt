@@ -99,6 +99,46 @@ interface KeySoundHook {
     suspend fun keySounds(): String?
 }
 
+/**
+ * 语音合成源：插件把「这段文字该怎么念」变成一个**音频地址**，交回宿主去下载与发送。
+ *
+ * ===== 为什么插件只给 URL，不直接给音频字节 =====
+ *
+ * 脚本层没有文件写权限，也不该有——它做出来的字节只能经 ctx 的 base64 字段
+ * 搬运回宿主，而一段 30 秒的语音是几百 KB，跨沙箱搬一遍要额外耗一倍内存
+ * 与一次字符串编码。URL 是一个几百字节的字符串，宿主自己下载，
+ * 既能沿用现成的体积封顶、扩展名识别、错误体解析，也顺带让这份流量
+ * 正常经过联网审计（下载者是宿主，账记在插件 id 上）。
+ *
+ * ===== 参数里为什么有 speed/pitch 而没有 token =====
+ *
+ * 语速与音调是**用户在这台手机上**调的旋钮，插件无法自己知道；
+ * 而 token/api key 是插件自己的设置项，宿主已经通过 ctx.settings 注入，
+ * 再由插件自己拼进 URL 的 query——宿主不碰别人的鉴权约定
+ * （X-Auth-Token 是 mtts 的私有约定，别家服务不认这个头）。
+ *
+ * ===== 为什么不是 suspend =====
+ * 与 [org.fcitx.fcitx5.android.plugin.native.NativeProbeHook] 同因：
+ * 脚本版的调用本身是阻塞的（跑完整个 QuickJS 往返才返回），
+ * 两侧签名相同，宿主调用点才能用一个返回类型把两个分支并列起来。
+ * 线程由调用方保证（TTS 合成本来就在后台线程池里）。
+ */
+interface TtsSourceHook {
+    /**
+     * 产出一段音频的地址。
+     *
+     * @param text  要念的文字（已由宿主截断到上限长度）
+     * @param speed 语速倍率（1.0 正常）
+     * @param pitch 音调比例（1.0 为基准）
+     * @return 插件原样返回的载荷，由宿主解析：
+     *   - 一段纯 URL 字符串；
+     *   - `{"url":"...","headers":{"X-Key":"..."}}`（需要额外请求头时）；
+     *   - `{"error":"..."}` 表示这次合成不了，宿主原样展示这句话。
+     *   null / 空串 / `"null"` 表示插件拒绝或没有产出。
+     */
+    fun ttsUrl(text: String, speed: Float, pitch: Float): String?
+}
+
 /** Hook 枚举：minApiVersion 表示承载该 hook 需要的最低插件 API 版本 */
 enum class PluginHook(val minApiVersion: Int) {
     PasteTransform(1),
@@ -109,4 +149,13 @@ enum class PluginHook(val minApiVersion: Int) {
     KeyCommit(3),
     /** 按键发声（音乐键盘等）：apiVersion 4 起提供 */
     KeySound(4),
+    /**
+     * 语音合成源（第三方 TTS）：apiVersion 5 起提供。
+     *
+     * 【为什么也要一个 hook 枚举】与 [shortLink] 那种「实现全在宿主」的能力不同，
+     * 这里**插件真的要被调用**（每次朗读都要问它「这段文字换成哪个地址」）。
+     * 所以它必须有 hook 身份：[org.fcitx.fcitx5.android.plugin.PluginHost.compatible]
+     * 才能校验「声明了 Tts 却没实现 [TtsSourceHook]」并拒载。
+     */
+    Tts(5),
 }

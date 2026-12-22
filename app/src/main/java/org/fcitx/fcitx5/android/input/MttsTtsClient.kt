@@ -61,10 +61,6 @@ object MttsTtsClient {
         val usable: Boolean get() = baseUrl.isNotBlank() && engine.isNotBlank()
     }
 
-    /** 合成通道是否选成了 mtts（tts-voice 的 ttsEngine 设置） */
-    fun enabled(): Boolean =
-        PluginHost.settingOf(PLUGIN_ID, "ttsEngine", "system").trim() == "mtts"
-
     fun configOf(): Config = Config(
         // 默认值一律向 manifest 要，宿主不再自带一份。
         //
@@ -80,7 +76,7 @@ object MttsTtsClient {
     )
 
     /**
-     * 异步合成到 [dir] 下的文件。
+     * 异步合成到 [dir] 下的文件（内置 mtts 通道）。
      *
      * 回调在线程池线程触发（不是主线程），调用方负责切回 UI 线程。
      * 成功 [onResult] 给 (file, null)，失败给 (null, 原因)。
@@ -100,51 +96,133 @@ object MttsTtsClient {
         // 文件主名先算好：合成用的是截断后的原文，文件名也要跟着同一份，
         // 否则「说的」和「文件叫的」会不一致（正文里 800 字截断后差别不小）。
         val base = TtsAudioName.core(text, "mtts_${System.currentTimeMillis()}")
+        val headers = if (cfg.token.isNotEmpty()) mapOf("X-Auth-Token" to cfg.token) else emptyMap()
+        // pluginId 传 null：mtts 是宿主内置通道，没有插件身份，只听代理总开关
+        pool.execute { download(urlOf(cfg, text, speed, pitchRatio), headers, base, dir, null, onResult) }
+    }
+
+    /**
+     * 通知服务端结束当前会话（合成完成/失败后都要发）。
+     *
+     * 服务端契约：GET {base}/api/v1/stop，鉴权同 synthesize（X-Auth-Token）。
+     * 服务端靠它把这一单标记为结束、释放合成会话；客户端从不发的话，服务端
+     * 会话一直挂着——这就是「客户端没发 stop」的现象。失败只记日志：
+     * stop 是收尾动作，不应影响音频的交付与提示。
+     */
+    fun stop() {
+        val cfg = configOf()
+        if (!cfg.usable) return
+        val endpoint = cfg.baseUrl.trimEnd('/') + "/api/v1/stop"
         pool.execute {
             var conn: HttpURLConnection? = null
-            var tmp: File? = null
             try {
-                val url = URL(urlOf(cfg, text, speed, pitchRatio))
-                android.util.Log.i(TAG, "mtts GET ${url.toString().take(240)}")
-                // TTS 是宿主自身功能（用户点「朗读」），没有插件身份：
-                // pluginId 传 null → 只听代理总开关。在必须经代理出网的环境里，
-                // 朗读同样需要通，否则「文本能发出去、声音出不来」很难解释。
+                android.util.Log.i(TAG, "tts GET ${endpoint.take(240)} (stop)")
                 conn = (org.fcitx.fcitx5.android.plugin.NetProxySettings.open(
-                    org.fcitx.fcitx5.android.utils.appContext, null, url
+                    org.fcitx.fcitx5.android.utils.appContext, null, URL(endpoint)
                 ) as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
-                    setRequestProperty("Accept", "audio/*, application/json")
                     if (cfg.token.isNotEmpty()) setRequestProperty("X-Auth-Token", cfg.token)
                 }
                 val code = conn.responseCode
-                if (code !in 200..299) {
-                    val body = runCatching {
-                        conn.errorStream?.bufferedReader()?.use { it.readText() }
-                    }.getOrNull().orEmpty()
-                    android.util.Log.w(TAG, "mtts HTTP $code body=${body.take(500)}")
-                    onResult(null, "HTTP $code ${errorOf(body)}".trim())
-                    return@execute
-                }
-                dir.mkdirs()
-                tmp = File(dir, "$base.part")
-                val total = copyCapped(conn, tmp)
-                if (total <= 0L) {
-                    tmp.delete()
-                    onResult(null, "服务返回了空音频")
-                    return@execute
-                }
-                val target = withRealExtension(tmp, dir)
-                android.util.Log.i(TAG, "mtts ok bytes=$total file=${target.name}")
-                onResult(target, null)
+                android.util.Log.i(TAG, "tts stop HTTP $code")
             } catch (e: Exception) {
-                android.util.Log.w(TAG, "mtts failed", e)
-                tmp?.delete()
-                onResult(null, e.message ?: e.javaClass.simpleName)
+                android.util.Log.w(TAG, "tts stop failed", e)
             } finally {
                 conn?.disconnect()
             }
+        }
+    }
+
+    /**
+     * 插件通道：先问插件「这段文字的音频地址」，再由宿主下载。
+     *
+     * 【为什么下载仍在宿主】插件只产出一个几百字节的地址；下载的体积封顶、
+     * 扩展名识别、错误体解析、代理与审计，全部复用 [download] 那一份实现——
+     * 第二份实现迟早与 mtts 那份分叉，症状是「内置的能发、插件的发不出去」。
+     *
+     * 【为什么 token/头由插件给】X-Auth-Token 是 mtts 的私有约定，别的服务不认。
+     * 插件自己决定带什么头（它可以把自己的 api key 拼进 query 或 headers）。
+     */
+    fun synthesizeFromPlugin(
+        pluginId: String,
+        text: String,
+        speed: Float,
+        pitchRatio: Float,
+        dir: File,
+        onResult: (File?, String?) -> Unit,
+    ) {
+        val base = TtsAudioName.core(text, "tts_${System.currentTimeMillis()}")
+        pool.execute {
+            val r = PluginHost.ttsUrlOf(pluginId, text, speed, pitchRatio)
+            val url = r.url
+            if (url == null) {
+                android.util.Log.w(TAG, "plugin TTS no url: ${r.reason}")
+                onResult(null, r.reason ?: "插件没有给出音频地址")
+                return@execute
+            }
+            download(url, r.headers, base, dir, pluginId, onResult)
+        }
+    }
+
+    /**
+     * 下载一段音频并落盘（两条通道共用）。
+     *
+     * 【为什么共用而不是各写一份】mtts 与插件通道只在「URL 和头怎么来」上不同，
+     * 之后的下载、体积封顶、扩展名识别、错误体解析完全一致。复制一份就会分叉——
+     * 改一处忘一处时，症状是「内置的能发、插件的发不出去」，而两份代码看着都正常。
+     *
+     * @param auditPluginId 请求记在哪个插件名下：null = 宿主自身（mtts，只听代理
+     *   总开关）；非 null = 插件通道，走该插件的联网开关与审计日志。
+     */
+    private fun download(
+        url: String,
+        headers: Map<String, String>,
+        base: String,
+        dir: File,
+        auditPluginId: String?,
+        onResult: (File?, String?) -> Unit,
+    ) {
+        var conn: HttpURLConnection? = null
+        var tmp: File? = null
+        try {
+            android.util.Log.i(TAG, "tts GET ${url.take(240)} plugin=${auditPluginId ?: "mtts"}")
+            conn = (org.fcitx.fcitx5.android.plugin.NetProxySettings.open(
+                org.fcitx.fcitx5.android.utils.appContext, auditPluginId, URL(url)
+            ) as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("Accept", "audio/*, application/json")
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val body = runCatching {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                android.util.Log.w(TAG, "tts HTTP $code body=${body.take(500)}")
+                onResult(null, "HTTP $code ${errorOf(body)}".trim())
+                return
+            }
+            dir.mkdirs()
+            tmp = File(dir, "$base.part")
+            val total = copyCapped(conn, tmp)
+            if (total <= 0L) {
+                tmp.delete()
+                onResult(null, "服务返回了空音频")
+                return
+            }
+            val target = withRealExtension(tmp, dir)
+            android.util.Log.i(TAG, "tts ok bytes=$total file=${target.name}")
+            onResult(target, null)
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "tts failed", e)
+            tmp?.delete()
+            onResult(null, e.message ?: e.javaClass.simpleName)
+        } finally {
+            conn?.disconnect()
         }
     }
 

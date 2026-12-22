@@ -104,6 +104,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private val clipboardSuggestion = prefs.clipboard.clipboardSuggestion
     private val clipboardItemTimeout = prefs.clipboard.clipboardItemTimeout
     private val clipboardMaskSensitive by prefs.clipboard.clipboardMaskSensitive
+    private val passwordQuickFill by prefs.clipboard.passwordQuickFill
     private val expandedCandidateStyle by prefs.keyboard.expandedCandidateStyle
     private val expandToolbarByDefault by prefs.keyboard.expandToolbarByDefault
     private val toolbarNumRowOnPassword by prefs.keyboard.toolbarNumRowOnPassword
@@ -115,6 +116,14 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private var isClipboardFresh: Boolean = false
     private var isInlineSuggestionPresent: Boolean = false
     private var isCapabilityFlagsPassword: Boolean = false
+    /**
+     * 当前焦点所在的密码框能用的密码条目（null = 没有建议条）。
+     *
+     * 【为什么存条目本身而不是布尔】点击时要用它；且「有没有可填」这件事
+     * 每次 onStartInput 只能算一次（读加密库要解密整表，别在每帧重算）。
+     * 只在 onStartInput 里刷新——输入过程中库或包名不会变。
+     */
+    private var passwordSuggestionEntry: org.fcitx.fcitx5.android.data.password.PasswordEntry? = null
     private var isKeyboardLayoutNumber: Boolean = false
     private var isToolbarManuallyToggled: Boolean = false
 
@@ -184,6 +193,13 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             numberRowState == NumberRowState.ForceShow -> IdleUi.State.NumberRow
             isClipboardFresh -> IdleUi.State.Clipboard
             isInlineSuggestionPresent -> IdleUi.State.InlineSuggestion
+            /* 【密码建议条的最高优先级】焦点在密码框、库里有能对上的条目、
+             * 且用户没关开关 → 状态栏变成「🔒 填入 xxx」。放在数字行
+             * （isCapabilityFlagsPassword）之前：密码框里那行数字键
+             * 现在被「一句话填好」比多一排数字更有用；数字行在
+             * 用户点过菜单折叠后照样能出现（numberRowState 的 ForceShow
+             * 仍排第一）。 */
+            passwordSuggestionEntry != null -> IdleUi.State.PasswordFill
             isCapabilityFlagsPassword && !isKeyboardLayoutNumber && numberRowState != NumberRowState.ForceHide -> IdleUi.State.NumberRow
             /**
              * state matrix:
@@ -314,6 +330,16 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 clipboardButton.setOnClickListener {
                     windowManager.attachWindow(ClipboardWindow())
                 }
+                passwordButton.setOnClickListener {
+                    windowManager.attachWindow(
+                        org.fcitx.fcitx5.android.input.password.PasswordFillWindow()
+                    )
+                }
+                // 密码填充按钮：开关打开且库里至少有一条才显示（空库时点开只有一句提示，
+                // 摆个永远「点了没东西」的按钮比不显示更糟）
+                passwordButton.visibility =
+                    if (passwordQuickFill && org.fcitx.fcitx5.android.data.password.PasswordStore.list().isNotEmpty())
+                        View.VISIBLE else View.GONE
                 moreButton.setOnClickListener {
                     // 通用命令入口：输入框以 `.` `/` `。` 开头且命令已注册 → 直接进插件面板；
                     // 否则照常弹「更多」。
@@ -328,6 +354,19 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     //
                     // 【为什么这里读输入框】点按发生在主线程，读一次全文很快；
                     // 而解析与查表都在 [CommandRouter] 里，本处只做「照着结果走」。
+                    // 【隐藏快捷命令 .key】强制打开密码填充面板。
+                    //
+                    // 正常入口只在密码框/账号框上出现（见 onStartInput 里那两处
+                    // PasswordFieldKind 判断）；遇上既没标 inputType 变体、也没 hint
+                    // 的自绘输入框，分类落到 Other，[passwordButton] 整个不显示，
+                    // 用户就没有别的路了。敲 `.key` 点「更多」是那条后路。
+                    // 命令本身从输入框里抹掉，不算上屏内容。
+                    if (service.consumeHiddenKeyCommand()) {
+                        windowManager.attachWindow(
+                            org.fcitx.fcitx5.android.input.password.PasswordFillWindow(forceShow = true)
+                        )
+                        return@setOnClickListener
+                    }
                     val q = service.readCurrentEditorTextForPlugin()
                     when (val routed = org.fcitx.fcitx5.android.plugin.CommandRouter.route(q)) {
                         null -> windowManager.attachWindow(StatusAreaWindow())
@@ -388,6 +427,30 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     numberRowState = NumberRowState.ForceHide
                     evalIdleUiState(fromUser = true)
                 }
+            }
+            /* 密码建议条：点一下 → 把条目填进当前输入框。
+             * 填完清掉建议条状态（焦点还在密码框，但已经填过一次了——
+             * 再显示只会让用户以为没填上；重新聚焦框时 onStartInput 会再算）。 */
+            passwordUi.suggestionView.setOnClickListener {
+                val e = passwordSuggestionEntry
+                if (e != null) {
+                    val text = e.password.ifEmpty { e.username }
+                    if (text.isNotEmpty()) {
+                        service.commitPaste(text)
+                        android.widget.Toast.makeText(
+                            context, context.getString(R.string.password_quick_fill_done),
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                passwordSuggestionEntry = null
+                evalIdleUiState()
+            }
+            passwordUi.suggestionView.setOnLongClickListener {
+                windowManager.attachWindow(
+                    org.fcitx.fcitx5.android.input.password.PasswordFillWindow()
+                )
+                true
             }
         }
     }
@@ -497,6 +560,35 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             idleUi.privateMode(info.imeOptions.hasFlag(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
         }
         isCapabilityFlagsPassword = toolbarNumRowOnPassword && capFlags.has(CapabilityFlag.Password)
+        /* 【密码建议条的数据源】只在「焦点在密码框」时算：非密码框不打扰用户。
+         * 条目用 PasswordStore.match 按包名打分（与系统自动填充同一套），
+         * 取第一条没重名冲突的。开关关掉 → 直接置 null。 */
+        passwordSuggestionEntry = if (
+            passwordQuickFill &&
+                org.fcitx.fcitx5.android.data.password.PasswordFieldKind.of(info) ==
+                org.fcitx.fcitx5.android.data.password.PasswordFieldKind.Password
+        ) {
+            runCatching {
+                val pkg = runCatching { info.packageName?.toString() }.getOrNull()
+                // 刚在账号框填过哪条，就优先建议那一条（同一个表单，见 PasswordFormMemory）
+                val hit = org.fcitx.fcitx5.android.data.password.PasswordFormMemory.prefer(
+                    pkg, org.fcitx.fcitx5.android.data.password.PasswordStore.match(null, pkg)
+                )
+                hit.firstOrNull { it.password.isNotEmpty() || it.username.isNotEmpty() }
+            }.getOrNull()
+        } else null
+        if (passwordSuggestionEntry != null) {
+            val e = passwordSuggestionEntry!!
+            idleUi.passwordUi.text.text = "填入 " + e.site.ifBlank { e.username }
+        }
+        // 密码填充按钮的显隐每次开输入都重算：用户可能刚在密码库里加/删了条目，
+        // 也可能刚拨了开关——只在工具栏初次构建时判一次会一直停在旧状态。
+        idleUi.buttonsUi.passwordButton.visibility =
+            if (passwordQuickFill &&
+                org.fcitx.fcitx5.android.data.password.PasswordFieldKind.of(info) !=
+                org.fcitx.fcitx5.android.data.password.PasswordFieldKind.Other &&
+                org.fcitx.fcitx5.android.data.password.PasswordStore.list().isNotEmpty()
+            ) View.VISIBLE else View.GONE
         isInlineSuggestionPresent = false
         numberRowState = NumberRowState.Auto
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

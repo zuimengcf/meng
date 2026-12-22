@@ -43,88 +43,48 @@ object OfficialFingerprints {
      * 旧版本行留着没有意义：装旧包的人本来就该看到「第三方」。
      */
     private val Fingerprints: Map<String, String> = mapOf(
-        // ai-assistant v1.17（图标 smart_toy）—— 由每夜版 1.16.2 收编为正式版
-        "ai-assistant:1017000" to "d5651829d8979db14716427ae762748588e76f4397d0197a7747b214ea9101ca",
-        // api-console v3.6（图标 terminal）—— 由每夜版 3.5.1 收编为正式版
-        // 3.5：MCP 通用客户端（tools/list → tools/call，streamable HTTP + SSE）
-        "api-console:3006000" to "da4eba29646217c0473950db83bf92275815794c2b9b7ac9fb7fdfc8ed9aa968",
-        // barcode v1.12（图标 qr_code）—— 由每夜版 1.11.1 收编为正式版
-        "barcode:1012000" to "e8830527229441a1103357c65f65c571334485fc037cf50110b1f67c31fa5932",
-        // art-symbols v2.2（图标 style）
-        "art-symbols:2002000" to "aae295a3f27b82fe7e5f1697e93f724a87361f8f33f6485b2527d87748f571de",
-        // dreamworks v1.13（图标 auto_fix_high）
-        // 1.13：解析入口合并 + 「妹子图」改名「定向抓取」。
-        // 面板原本是两个格子「万能解析（Pixiv）」「推文解析（X）」，现在合并成
-        // 一个入口，名字**仍是「万能解析」**：粘什么链接都行，插件自己认站
-        // （Pixiv 5–12 位 / X 15–25 位，两条正则区间不重叠，不会误判；
-        // fixupx/fxtwitter/vxtwitter/fixvx 镜像与 /i/status 短链一并认）。
-        // 认出 X 就转到「推文解析」子页，认出 Pixiv 就转「作品页」子页——
-        // 两个子页各自保留原名，进去以后还能翻页、看多图。认不出给提示页，
-        // 不替用户发一个必然 404 的请求。`.解析 <链接>` 两种链接都接，
-        // 「推文」仍是独立命令（老用户敲惯了）。面板因此从七格变六格。
-        // 「妹子图」→「定向抓取」：这些站不是「随机给你一张」，是按你给的源 +
-        // 分类 + 关键词去指定站点取，随机只是其中一种取法。**没有**为它新增命令名
-        // （这条流程从输入框敲命令也只能落到「选源」页，与点格子完全等价）；
-        // 旧名「壁纸/girl/妹子图」三条保留为别名。
-        // 另修一处死链：写真站（4khd/lovecutes/knit.bid）没有标签体系、只有路径分类，
-        // 把关键词虚拟分类 @kw 传进去会拼出 `https://www.4khd.comundefined`。
-        // 现在直接明说该源不支持关键词，并列出可搜的五个源。
-        //
-        // 1.12：多图与影音。解析面板从「一次一张、靠翻页」改成「一屏 9 张」，
-        // 缩略图改由宿主按地址下载（不占插件单轮 8 条联网配额）。
-        // GIF 与视频走系统分享：宿主那条分享通道原先只认位图，现在放宽到
-        // mp4/mov/webm，并改为边下边写盘（视频几十 MB，整段进内存会 OOM）；
-        // 所以**这一版必须配新宿主**，旧宿主会把视频判成「不支持的格式」。
-        // 包内变化：plugin.js 的 Pixiv/X 两个面板、manifest 版本与说明。
-        //
-        // 1.11：命令入口落地。manifest.commands 声明 33 个名字（含中文别名
-        // 「解析」「抓取」「股价」「汇率」等），敲「.股价 AAPL」点「更多」直接落到那一页；
-        // 命令后的参数作为本页第一个操作数，认不出就照常回列表页。
-        // 包内多出的是 manifest.commands 与 plugin.js 的别名表（CMD_ALIAS），
-        // 数据文件与联网声明未变。
-        //
-        // 1.10：tag 同义词映射落地。插件目录新增 data.json（4,835 词条 /
-        // 21 万字节 TSV，宿主的 buildSource 把它当 __DATA__ 一次注入），
-        // 随机壁纸每个图源分类页多一格「🔍 搜输入框里的词」，三套写法分开：
-        //   booru 站 → ASCII 下划线（碧蓝档案→blue_archive，可数名词优先复数：
-        //             cat_ears，danbooru 上 cat_ear 的 post_count 是 0 已弃用）
-        //   wallhaven → 全文检索要空格（blue archive 1576 条 / blue_archive 0 条；
-        //             cat ears 2317 / cat_ear 0；genshin impact 5979 / _ 0）
-        //   pixiv → 日文且汉字优先（泳装→水着 36 万条，不追 みずぎ 411 条的冷门假名；
-        //             初音未来→初音ミク 62 万条、水手服→セーラー服 21 万条）
-        // 多词按最长片段优先匹配（blue archive 不会被拆成两个词），空格即 AND。
-        // 1.9：新增 pixiv 搜索源（tag 搜索，非解析）、尺寸/收藏/横竖筛选
-        // （源级 cap 声明能力）、yande.re 与 safebooru 改单跳 dapi。
-        "dreamworks:1015000" to "b00f6afdb765c3b4fb0314295643e4bf74b0d5b197b8535f3b08896e015a0c49",
-        // juxueli v1.1（图标 gif）
-        "juxueli:1001000" to "fc1db756593397b0dabeb1065ade081ebb1e93b3c362575722ac567d0d8ceada",
-        // link-tools v1.10（图标 insert_link）短链展开：manifest 加 shortLink 声明
-        "link-tools:1010000" to "b1fa5ef1b84f545f4d2a647931fe7db3525dba9c9e297e44bba2e39fd82a2dcd",
-        // music-keyboard v2.5（图标 piano）
-        "music-keyboard:2005000" to "a311ff9ea96558a5bae3ce492f3d633571bf80634bc4feedda39f7b1758b141b",
-        // smart-dict v1.9：新增七个古文/蒙学词典（诗经/唐诗/宋词/论语/四书/楚辞/蒙学/others）、
-        // 出处中文化（〔全唐诗〕而非〔poet〕）、简繁双向可搜
-        "smart-dict:1009000" to "b39467298791fa5d633fbe3ce3e7dcc0463ebbe8b1170b9a07cf029b30e70151",
-        // smart-phrases v1.15（图标 text_snippet）
-        "smart-phrases:1015000" to "98308c3ac60e137c510cdccd1fb026f2d0cb7d3e946e4873b0a3d3f09b3b44f8",
-        // stickers-tieba v1.6（图标 add_reaction）
-        "stickers-tieba:1006000" to "821d6eb480bceb95da090a6a771166fe7c012b7d0f243bc6054f46fd83a987d1",
-        // telebox v2.4（图标 send）—— 由每夜版 2.3.0 收编为正式版
-        // 2.0–2.3：语录卡改气泡绘制、头像三档 + 人物模板、面板主题与配色；
-        // 每夜版期间未登记指纹，正式版起进本表。
-        "telebox:2004000" to "b1b6d5699bb40668e3a517ca02858161233c7752e54838156802b350b785e767",
-        // text-to-file v1.15：排图忠于原文——行首空格/全角空格/制表符不再被清掉（缩进能看见了）
-        "text-to-file:1015000" to "6df6cd060e09008e8df3f789e7e519518a0b247d506032114425da52f9d5c130",
-        // text-tools v1.3（图标 text_format）
-        "text-tools:1003000" to "cafb602c4671e4efe7741b4c78c7e41f335c2293652cdb2b3a8d09ccc4f46270",
-        // todo v1.4（图标 checklist）
-        "todo:1004000" to "1c3de9b62e3f02dc324d4bb6e3bfb997d3806bd56ce309aa7ec264e3fd49e465",
-        // translate v2.7（图标 translate）
-        "translate:2007000" to "ca82eb5b2b97be3d04c3b255c655c8f64e066bfe9ff23b2a2621f28d3bf443d0",
-        // tts-voice v1.10（图标 record_voice_over）
-        "tts-voice:1010000" to "2e6ea8c640a4a623e6bbd345200931a9336f00141346fab49db86774bb3667cf",
-        // wanxiang-assistant v1.15（图标 widgets）
-        "wanxiang-assistant:1015000" to "00db2d5fd6ebab829d9fda3a81d39d862f3dc62dc52a470cafce9015ce8ba1ed",
+        // ai-assistant v2.0（图标 smart_toy）
+        "ai-assistant:2000000" to "fb582b601f393320c15a1f5020dee74844040900997f98dcb1d34be2ca444365",
+        // api-console v4.0（图标 terminal）
+        "api-console:4000000" to "eaf15a5e083f72e1d9fa9747a7b9f5213abd4c8e3dae8d70776bc29b080a09d7",
+        // art-symbols v3.0（图标 style）
+        "art-symbols:3000000" to "1ed098361234a989615690672543df98cf63d8245a01bf9efc0b07bc74f7edba",
+        // barcode v2.0（图标 qr_code）
+        "barcode:2000000" to "dfd715ee3f3250ce67da4d46aaad9cef6a284706d2cf0b9cc221f363b2b8c3cc",
+        // dreamworks v2.0（图标 auto_fix_high）
+        "dreamworks:2000000" to "756bfee20a4ca4a13e66183d66220bee35a77766080163c790905fb85684f64e",
+        // dreamworks v2.8.7：剪贴板自动解析 + 72h 解析历史 + 严格纯链接
+        "dreamworks:2008007" to "2c0fb06abfc0acecb404133872d25e6f9ad249847846e5b1feba71e26dd77feb",
+        // dreamworks v2.8.8：X 卡片多图「完整显示」按图比例撑高图片区
+        "dreamworks:2008008" to "cde0ace891655bf9b20f1a2b194e074398d9555e716837a14cebd176d3551ad3",
+        // dreamworks v2.8.9：多图/竖图高度预算防 OOM + 假名检测送翻 + 手动解析入历史并按 72h 缓存复用
+        "dreamworks:2008009" to "3ede55d721d4ff646cc4289db45bac94c75785e4180204ed9750529ecd7c1479",
+        // dreamworks v2.8.10：多图还原 mosaic 合成图背后的 4 张原图 + 小型大写字母折回后送翻 + 设置项立刻生效
+        "dreamworks:2008010" to "1c7a17cf4cf7839cb66c9e2894b1a4f9870cf7437df600e4837446e25a2dd952",
+        // juxueli v2.0（图标 gif）
+        "juxueli:2000000" to "c31c6f1ff75af8ff57418b25dea99d6958e01ca1c9f82e996b9d03bb12b2e5ef",
+        // link-tools v2.0（图标 insert_link）
+        "link-tools:2000000" to "adcfdc223c9382dc32373f7a458a6c3edade166314a2a63c12b8390f181175cd",
+        // music-keyboard v3.0（图标 piano）
+        "music-keyboard:3000000" to "764c30f73b6d1d8bbd70b36426f5a5f711ea8deeb7680ced541fd775b2948858",
+        // smart-dict v2.0（图标 library_books）
+        "smart-dict:2000000" to "fa8cdd8b4f5e66a81856e0e5569fa48dabf99c15417e617d3f3e36c94e2e2ea1",
+        // smart-phrases v2.0（图标 text_snippet）
+        "smart-phrases:2000000" to "01a921d89dacaa739c970a800488d3de8f0de4be5c11977b8100b1e3d3e5984d",
+        // stickers-tieba v2.0（图标 add_reaction）
+        "stickers-tieba:2000000" to "8f8d488b004ffee4bec661b1f36db2072c7f6194943a3293dcd259949db0da16",
+        // telebox v3.0
+        "telebox:3000000" to "c822dfc534549f605572f4d57ecd3fffe6da30eae068d7c5d890b22c15b57f5c",
+        // text-to-file v2.0（图标 description）
+        "text-to-file:2000000" to "505c21be2b722a918be5975565bc431f2f75b870c40cb7d8573090b47a892904",
+        // text-tools v2.0（图标 text_format）
+        "text-tools:2000000" to "51cf11d4b7fa4738d5565414e00bae7cefc726b143577fe571b39819b22c6ce2",
+        // todo v2.0（图标 checklist）
+        "todo:2000000" to "a69a239143fb294f5c7e8d47b99253e267c21f3894932ef09bed8e4a581b360a",
+        // translate v3.0（图标 translate）
+        "translate:3000000" to "3d0ca91ad0d064f9e4298b90cb8de4a94977fcee27223011f59cacb3f183b40f",
+        // wanxiang-assistant v2.0（图标 widgets）
+        "wanxiang-assistant:2000000" to "0fe6ffdbe80a28a97e987e50367bcb6a622680531e787da596fbbcd5bd0368e5",
     )
     /** 包指纹是否命中官方表（id + 版本 + 指纹三方一致；每夜版一律不查表） */
     fun isOfficial(pluginId: String, version: Int, fingerprint: String): Boolean =

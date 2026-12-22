@@ -83,7 +83,7 @@ class TuckBoxPlugin(
         // 占满整行才不与图标格挤在一起——它是面板标题，不是一格内容。
         cells.put(
             JSONObject()
-                .put("text", "已收纳 ${entries.size} 个 · 点按图标打开")
+                .put("text", "已收纳 ${entries.size} 个 · " + HINT_TAP_ICON)
                 .put("commit", "")
                 .put("span", 3)
         )
@@ -127,6 +127,16 @@ class TuckBoxPlugin(
     companion object {
         /** 插件条目的 orderKey 前缀（见 StatusAreaEntry.orderKey） */
         private const val PLUGIN_KEY_PREFIX = "a:plugin:"
+
+        /**
+         * 首格标题里的动作提示。
+         *
+         * 【为什么写成常量】这句话原本在实现和单测里各写了一遍，实现后来改成
+         * 「点按图标打开」（更准确：可点的是下面的图标格，不是这行标题本身），
+         * 单测那份没跟着改，于是两个测试长期红着——而红着没人管，就等于没测。
+         * 提成常量后只有一处文案，单测直接引用它，改文案不会再漏。
+         */
+        internal const val HINT_TAP_ICON = "点按图标打开"
 
         /**
          * 点按通道：打开另一个插件的面板。

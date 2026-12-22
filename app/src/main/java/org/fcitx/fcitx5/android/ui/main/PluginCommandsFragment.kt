@@ -61,7 +61,8 @@ class PluginCommandsFragment : PaddingPreferenceFragment() {
             }
             addCategory(getString(R.string.plugin_commands)) {
                 isIconSpaceReserved = false
-                m.commands.forEach { orig ->
+                m.commands.forEach { cmd ->
+                    val orig = cmd.name
                     val alias = PluginHost.commandAlias(m.id, orig)
                     val disabled = PluginHost.commandDisabled(m.id, orig)
                     val effName = if (disabled) null else (alias ?: orig)
@@ -69,18 +70,24 @@ class PluginCommandsFragment : PaddingPreferenceFragment() {
                         org.fcitx.fcitx5.android.plugin.CommandRouter.ownersOf(n)
                             .filter { it != m.id }
                     } ?: emptyList()
+                    // 全部写法一行摊开：`.汇率 / .rate / .fx`。
+                    // 【为什么不是每行一个写法】别名是同一条命令的多个叫法，
+                    // 分三行会让用户以为能分开停用——而停用本来就是作用于整条命令的。
+                    val names = cmd.allNames.joinToString(" / ") { ".$it" }
 
-                    // ── 开关行：停用/恢复 ──
+                    // ── 开关行：停用/恢复（作用于整条命令，含全部别名）──
                     val sw = SwitchPreferenceCompat(requireContext()).apply {
                         isSingleLineTitle = false
-                        title = ".$orig"
-                        // 摘要说清当前状态：改名了显示「原名→现名」，冲突把双方都点名
+                        title = names
+                        // 摘要说清当前状态：有说明优先显示说明，再是改名/冲突
                         summary = when {
                             disabled -> getString(R.string.plugin_commands_disabled)
                             conflict.isNotEmpty() -> getString(
                                 R.string.plugin_commands_conflict, conflict.joinToString("、")
                             )
                             alias != null -> getString(R.string.plugin_commands_alias, ".$alias")
+                            cmd.hint.isNotEmpty() -> cmd.hint
+                            cmd.label.isNotEmpty() -> cmd.label
                             else -> getString(R.string.plugin_commands_ok)
                         }
                         isChecked = !disabled
