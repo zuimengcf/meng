@@ -156,6 +156,12 @@ class FcitxApplication : Application() {
         // 梦 · 首次启动：安装并设为默认主题「梦」，仅执行一次
         if (!isDirectBootMode) {
             ThemeMarket.ensureDefaultThemeOnFirstRun()
+            // 梦 · 节令限定：到点自动换/换回（键盘弹出时也会比一次，这里只是让冷启动也生效）
+            try {
+                org.fcitx.fcitx5.android.data.theme.ThemeSeasonal.maybeAutoSwitch()
+            } catch (t: Throwable) {
+                Timber.w(t, "ThemeSeasonal.maybeAutoSwitch failed")
+            }
         }
         registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isDirectBootMode) {

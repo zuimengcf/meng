@@ -95,7 +95,10 @@ class PopupComponent :
             lastShowTime = System.currentTimeMillis()
             setText(content)
         }
-        popup.root.layoutParams = FrameLayout.LayoutParams(popupWidth, popupHeight).apply {
+        // 字泡盒子只有文字那么高（popupKeyHeight），位置仍按 popupHeight(116dp) 定位——
+        // 文字本来就画在这 116dp 盒子的顶部 48dp，老代码只是把盒子下方的空留白也涂成了不透明底，
+        // 盖住整颗键把按键特效全挡掉。盒子缩短到文字高度后，字泡位置不变、键面不再被压。
+        popup.root.layoutParams = FrameLayout.LayoutParams(popupWidth, popupKeyHeight).apply {
             // bounds are in window coordinates; popup.root margins are local to root.
             // Subtracting rootBounds is essential when the IME window is offset (notably
             // in one-handed mode), otherwise previews drift by the window origin.

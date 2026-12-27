@@ -54,8 +54,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             // there's some feedback that this workaround is no longer necessary on Origin OS 4, which based on Android 14
             Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE && DeviceUtil.isVivoOriginOS
         )
+        // 默认开启：忽略系统 WindowInsets。不忽略时键盘面板会为导航栏/手势条
+        // 预留底部内衬，背景图主题在按键区下方出现一条无按键的空白带。
         val ignoreSystemWindowInsets = switch(
-            R.string.ignore_system_window_insets, "ignore_system_window_insets", false
+            R.string.ignore_system_window_insets, "ignore_system_window_insets", true
         )
         val keyboardHeightPercentBase = enumList(
             R.string.keyboard_height_percent_base,

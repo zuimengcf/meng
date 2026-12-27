@@ -7,6 +7,7 @@ package org.fcitx.fcitx5.android.input.keyboard
 import android.content.Context
 import android.graphics.Rect
 import android.view.MotionEvent
+import android.view.View
 import androidx.annotation.CallSuper
 import androidx.annotation.DrawableRes
 import androidx.constraintlayout.widget.ConstraintLayout
@@ -78,6 +79,26 @@ abstract class BaseKeyboard(
 
     private val keyRows: List<ConstraintLayout>
 
+    /**
+     * 按键特效的统一画布（铺满整块键盘）。
+     *
+     * 特效不能塞在键位里——Android 会按 View 自己的 bounds 裁掉绘制，
+     * 键位那点面积装不下要溢出键帽的光晕。这一层铺满整块键盘，光的边界
+     * 只受每个光池自己的 fxPad 约束（见 [KeyboardFxOverlay]）。
+     * 它在 init 末尾加 → 画在所有键之上；自身不接收触摸（都是非 clickable 的 View）。
+     */
+    private val fxOverlay: KeyboardFxOverlay = KeyboardFxOverlay(context).apply {
+        id = View.generateViewId()
+    }
+
+    /** 供 [KeyView] 申请/摆放特效层（见 [KeyboardFxOverlay]）。 */
+    fun fxOverlay(): KeyboardFxOverlay = fxOverlay
+
+    /** 切键盘/换布局时把残留特效收干净。 */
+    fun cancelKeyEffects() {
+        fxOverlay.cancelAll()
+    }
+
     init {
         isMotionEventSplittingEnabled = true
         keyRows = keyLayout.map { row ->
@@ -135,6 +156,13 @@ abstract class BaseKeyboard(
                 centerHorizontally()
             })
         }
+        // 特效画布最后加 → 画在所有键之上，且铺满整块键盘。
+        add(fxOverlay, lParams(0, 0) {
+            topOfParent()
+            bottomOfParent()
+            leftOfParent()
+            rightOfParent()
+        })
         spaceSwipeMoveCursor.registerOnChangeListener(spaceSwipeChangeListener)
     }
 
@@ -511,6 +539,7 @@ abstract class BaseKeyboard(
 
     open fun onDetach() {
         releaseAllTouchTargets()
+        cancelKeyEffects()
     }
 
 }

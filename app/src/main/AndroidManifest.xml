@@ -97,6 +97,16 @@
             android:exported="false"
             android:label="@string/edit_theme" />
         <activity
+            android:name=".ui.main.settings.theme.ThemeStoreActivity"
+            android:configChanges="orientation|screenSize"
+            android:exported="false"
+            android:label="主题商店" />
+        <activity
+            android:name=".ui.main.settings.theme.ThemeMixActivity"
+            android:configChanges="orientation|screenSize"
+            android:exported="false"
+            android:label="主题混搭" />
+        <activity
             android:name=".ui.main.CropImageActivity"
             android:exported="false" />
         <activity
@@ -163,6 +173,16 @@
             android:label="@string/clipboard_search"
             android:launchMode="singleInstance"
             android:taskAffinity=".ui.main.ClipboardSearchActivity"
+            android:theme="@style/Theme.DialogTheme"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
+        <!-- 主题试打窗口：输入框唤起键盘，直接看当前主题效果 -->
+        <activity
+            android:name=".ui.main.settings.theme.ThemeTryActivity"
+            android:autoRemoveFromRecents="true"
+            android:excludeFromRecents="true"
+            android:label="试打主题"
+            android:launchMode="singleInstance"
+            android:taskAffinity=".ui.main.settings.theme.ThemeTryActivity"
             android:theme="@style/Theme.DialogTheme"
             android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
         <!-- TODO 插件精确表单窗口：独立 Activity，可正常弹出输入法输入 -->

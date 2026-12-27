@@ -43,6 +43,16 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
 
     val keyRippleEffect = switch(R.string.key_ripple_effect, "key_ripple_effect", false)
 
+    /**
+     * 层级开关：主题的三个渲染层各自可单独关掉。
+     * 关背景层 = 只留色底；关键帽层 = 不画键帽图；关特效层 = 不播按下/长按特效。
+     */
+    val layerBackground = switch(R.string.layer_background, "layer_background", true)
+
+    val layerKeycap = switch(R.string.layer_keycap, "layer_keycap", true)
+
+    val layerEffect = switch(R.string.layer_effect, "layer_effect", true)
+
     val keyHorizontalMargin: ManagedPreference.PInt
     val keyHorizontalMarginLandscape: ManagedPreference.PInt
 

@@ -21,7 +21,10 @@ class NostalgicSerializer<T, U>(
 ) : KSerializer<Pair<T, U>> {
     override fun deserialize(decoder: Decoder): Pair<T, U> {
         val json = (decoder as JsonDecoder).decodeJsonElement()
-        return Json.decodeFromJsonElement(serializer, json) to f(json)
+        // 用外层解码器的 Json 实例（尊重调用方的 ignoreUnknownKeys 等配置）；
+        // 之前写的 Json.xxx 会落回默认实例，主题包加字段就解不开。
+        val j = (decoder as JsonDecoder).json
+        return j.decodeFromJsonElement(serializer, json) to f(json)
     }
 
     override val descriptor: SerialDescriptor = serializer.descriptor

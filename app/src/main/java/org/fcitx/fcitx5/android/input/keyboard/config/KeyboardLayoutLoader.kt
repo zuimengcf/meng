@@ -19,6 +19,8 @@ import org.fcitx.fcitx5.android.input.keyboard.ReturnKey
 import org.fcitx.fcitx5.android.input.keyboard.SeparatorKey
 import org.fcitx.fcitx5.android.input.keyboard.SpaceKey
 import org.fcitx.fcitx5.android.input.keyboard.SymbolKey
+import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.utils.appContext
 import timber.log.Timber
 import java.io.File
@@ -30,8 +32,30 @@ object KeyboardLayoutLoader {
     @Volatile var revision: Long = 0L
         private set
 
+    /** 主题切换可能换了键盘布局来源，让 KeyboardWindow 重建一次键盘。 */
+    fun invalidate() {
+        revision++
+    }
+
     fun decodeConfig(text: String): KeyboardLayoutConfig = KeyboardLayoutCodec.decode(text)
     fun encodeConfig(config: KeyboardLayoutConfig): String = KeyboardLayoutCodec.encode(config)
+
+    /**
+     * 主题包里的布局条目名（`Text-layout.json` / `English-layout.json` / `Number-layout.json`）
+     * → 布局名；不是布局条目返回 null。
+     *
+     * 为什么用文件名而不是 pack.json 里的字段声明目标布局：
+     * ① 名字与 `configFile()` 落盘文件名、键盘布局编辑器导出名完全一致，
+     *    作者从编辑器导出的文件可以直接丢进 zip，不用改名、不用另写字段；
+     * ② 主题包 zip 里「恰好一个主题 json」的判据（`importTheme` 找第一个 .json）
+     *    会被这种额外 .json 抢走，靠这个名字把它们排除掉。
+     */
+    fun layoutNameOfEntry(entryName: String): String? {
+        val m = LAYOUT_ENTRY_PATTERN.matchEntire(entryName) ?: return null
+        return m.groupValues[1].takeIf { it == "Text" || it == "English" || it == "Number" }
+    }
+
+    private val LAYOUT_ENTRY_PATTERN = Regex("^([A-Za-z]+)-layout\\.json$")
 
     fun defaultConfig(layoutName: String): KeyboardLayoutConfig? = runCatching {
         requireLayoutName(layoutName)
@@ -49,7 +73,55 @@ object KeyboardLayoutLoader {
 
     fun loadOrNull(layoutName: String): List<List<KeyDef>>? = loadConfig(layoutName)?.let(::toKeyDefs)
 
+    /**
+     * 内存缓存：键是布局名，值是「来源签名 + 结果」。
+     *
+     * 重建键盘（换输入法、换主题、旋转屏幕）会反复走 loadConfig，
+     * 每次都 open/read/decode 磁盘文件。签名由来源路径、文件 mtime/长度、
+     * [revision] 组成，任何一方变了就失效重读 —— 缓存不需要显式清理。
+     */
+    private data class Cached(val signature: String, val config: KeyboardLayoutConfig?)
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
+
+    /** 主题自带布局的路径（没有则 null），供签名用。 */
+    private fun themeLayoutPath(layoutName: String): String? {
+        val theme = ThemeManager.activeTheme
+        if (theme !is Theme.Custom) return null
+        val path = theme.keyboardLayouts[layoutName] ?: return null
+        return if (File(path).isFile) path else null
+    }
+
     fun loadConfig(layoutName: String): KeyboardLayoutConfig? {
+        val themePath = themeLayoutPath(layoutName)
+        val file = configFile(layoutName)
+        val signature = buildString {
+            append(revision).append('|')
+            append(themePath ?: "-").append('|')
+            if (themePath == null && file != null) {
+                append(file.path).append(':').append(file.length()).append(':').append(file.lastModified())
+            }
+        }
+        cache[layoutName]?.let { if (it.signature == signature) return it.config }
+        val loaded = loadConfigUncached(layoutName)
+        cache[layoutName] = Cached(signature, loaded)
+        return loaded
+    }
+
+    private fun loadConfigUncached(layoutName: String): KeyboardLayoutConfig? {
+        // 主题自带布局优先：主题 json 里登记了该布局就用它，用户副本让位。
+        // 主题被换掉/卸载后这条自然失效，落回用户副本或内置模板。
+        ThemeManager.activeTheme.let {
+            if (it is Theme.Custom) {
+                it.keyboardLayouts[layoutName]?.let { path ->
+                    val file = File(path)
+                    if (file.isFile) {
+                        runCatching { decodeConfig(file.readText()) }
+                            .onSuccess { return it }
+                            .onFailure { Timber.w(it, "Invalid theme keyboard layout: $path") }
+                    }
+                }
+            }
+        }
         val file = configFile(layoutName)
         if (file != null && (file.exists() || File(file.path + ".bak").exists())) {
             val custom = runCatching {

@@ -9,6 +9,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.preference.Preference
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.data.theme.ThemeSeasonal
 import org.fcitx.fcitx5.android.ui.main.settings.theme.ResponsiveThemeListView
 import org.fcitx.fcitx5.android.ui.main.settings.theme.SimpleThemeListAdapter
 
@@ -27,7 +28,8 @@ class ThemeSelectPreference(context: Context, private val defaultTheme: Theme) :
             // force AlertDialog's customPanel to grow
             minimumHeight = Int.MAX_VALUE
         }
-        val allThemes = ThemeManager.getAllThemes()
+        // 隐藏的节令主题不在可选列表里（若当前正在用，仍可从列表中选中保持不动）
+        val allThemes = ThemeManager.getSelectableThemes()
         val adapter = SimpleThemeListAdapter(allThemes).apply {
             selected = allThemes.indexOfFirst { it.name == currentThemeName }
         }
@@ -38,6 +40,8 @@ class ThemeSelectPreference(context: Context, private val defaultTheme: Theme) :
                 adapter.selectedTheme?.let {
                     if (callChangeListener(it.name)) {
                         persistString(it.name)
+                        // 用户在这选了 Muse：手动选择 → 解锁（永久可见）
+                        ThemeSeasonal.onUserSetTheme(it)
                         notifyChanged()
                     }
                 }

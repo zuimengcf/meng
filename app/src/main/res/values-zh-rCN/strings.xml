@@ -109,6 +109,9 @@
     <string name="input_method_options">输入法设置</string>
     <string name="theme">主题</string>
     <string name="key_ripple_effect">启用按键水波纹特效</string>
+    <string name="layer_background">背景层</string>
+    <string name="layer_keycap">键帽层</string>
+    <string name="layer_effect">特效层</string>
     <string name="key_border">启用按键边框</string>
     <string name="brightness">亮度</string>
     <string name="key_radius">按键圆角半径</string>

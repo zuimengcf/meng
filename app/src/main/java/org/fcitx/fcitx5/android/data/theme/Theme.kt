@@ -18,6 +18,39 @@ import org.fcitx.fcitx5.android.utils.alpha
 import org.fcitx.fcitx5.android.utils.appContext
 import java.io.File
 
+/**
+ * 主题详情页用的可选描述字段（ json 里写作 `"info": {...}` ）。
+ * 名称用 [Theme.name] 本身，这里只放“作者/简介/来源/编号”这类附加信息。
+ */
+@Parcelize
+@Serializable
+data class ThemeInfo(
+    /** 主题编号（站点的数字 id 或自定义字符串编号） */
+    val themeId: String = "",
+    val author: String = "",
+    val description: String = "",
+    /** 来源链接（详情页可点开） */
+    val sourceUrl: String = "",
+    /** 作者头像（站点相对路径或绝对 URL，可空） */
+    val authorAvatar: String = "",
+    /** 作者主页（如 GitHub） */
+    val authorUrl: String = "",
+    /** 主题包版本号（如 1.0.0） */
+    val version: String = "",
+    /** 需要的最低输入法版本（如 1.0.0） */
+    val minAppVersion: String = "",
+    /** 使用许可说明 */
+    val license: String = "",
+    /** 备注（展示用，可空） */
+    val note: String = "",
+    /** 备注别名，兼容旧字段名 */
+    val remark: String = "",
+    /** 更新日期 yyyy-MM-dd */
+    val updatedAt: String = "",
+    /** 留言反馈链接（如 GitHub Issues） */
+    val feedbackUrl: String = "",
+) : Parcelable
+
 @Serializable
 sealed class Theme : Parcelable {
 
@@ -55,6 +88,9 @@ sealed class Theme : Parcelable {
     abstract val genericActiveBackgroundColor: Int
     abstract val genericActiveForegroundColor: Int
 
+    /** 高级主题的图片键帽（文件名 → 绝对路径）；普通主题为空 */
+    open val keycaps: Map<String, String> get() = emptyMap()
+
     open fun backgroundDrawable(keyBorder: Boolean = false): Drawable {
         return ColorDrawable(if (keyBorder) backgroundColor else keyboardColor)
     }
@@ -88,7 +124,43 @@ sealed class Theme : Parcelable {
         override val dividerColor: Int,
         override val clipboardEntryColor: Int,
         override val genericActiveBackgroundColor: Int,
-        override val genericActiveForegroundColor: Int
+        override val genericActiveForegroundColor: Int,
+        /**
+         * 下标符号色（字母键角上的小符号，有符号 ARGB）。
+         * null = 跟随主键文字色（自动按背景对比度选）。主题/用户在编辑器可单独指定。
+         */
+        val altTextColor: Int? = null,
+        /**
+         * 主题自带的键盘布局：布局名（`Text` / `English` / `Number`）→ 主题目录里布局 json 的绝对路径。
+         * 缺省空 map：旧主题 json 没有该字段也能正常解码。
+         */
+        val keyboardLayouts: Map<String, String> = emptyMap(),
+        /**
+         * 高级主题配置（按键背景/图标/字体/按键特效）。null = 普通主题，按老逻辑渲染。
+         * 缺省 null：旧主题 json 没有该字段也能正常解码。
+         */
+        val advanced: ThemeAdvanced? = null,
+        /**
+         * 高级主题的图片键帽：文件名（`keycap-flame.webp` 等）→ 主题目录里图片的绝对路径。
+         * 缺省空 map：旧主题 json 没有该字段也能正常解码。
+         */
+        override val keycaps: Map<String, String> = emptyMap(),
+        /**
+         * 多背景：一个主题可以挂多张背景（主背景 + 限定第二背景…）。
+         *
+         * 【为什么另开一个数组而不是复用 backgroundImage】backgroundImage 是
+         * 全局唯一「正在用的那张」，几十处代码（toDrawable / 自动字色 / 导出）
+         * 都直接读它。多背景的意义是「有得选」而不是「同时画两张」，所以：
+         * backgrounds 是候选清单，backgroundImage 仍然是当前生效的那张。
+         *
+         * 缺省空：旧主题 json 没有该字段也能正常解码（多背景视为只有主背景）。
+         */
+        val backgrounds: List<CustomBackground> = emptyList(),
+        /**
+         * 主题详情信息（可选字段，随主题 json / 主题包走）：
+         * themeId / author / description / sourceUrl。全缺省也能正常解码。
+         */
+        val info: ThemeInfo? = null,
     ) : Theme() {
         @Parcelize
         @Serializable
@@ -97,19 +169,42 @@ sealed class Theme : Parcelable {
             val srcFilePath: String,
             val brightness: Int = 70,
             val cropRect: @Serializable(RectSerializer::class) Rect?,
-            val cropRotation: Int = 0
+            val cropRotation: Int = 0,
+            /** 背景名（多背景里给用户看的名字，如「圣诞限定」）；空 = 无名 */
+            val label: String = "",
+            /**
+             * 节令标记：非空表示这张背景只在该节令的时间窗内自动启用。
+             * 目前只有 "christmas"（12-24 22:00 → 12-25 08:00）。空 = 普通候选。
+             */
+            val season: String = ""
         ) : Parcelable {
-            fun toDrawable(): Drawable? {
+            fun toDrawable(brightnessOverride: Int? = null): Drawable? {
                 val cropped = File(croppedFilePath)
                 if (!cropped.exists()) return null
                 val bitmap = BitmapFactory.decodeStream(cropped.inputStream()) ?: return null
                 return BitmapDrawable(appContext.resources, bitmap).apply {
-                    colorFilter = DarkenColorFilter(100 - brightness)
+                    colorFilter = DarkenColorFilter(100 - (brightnessOverride ?: brightness))
                 }
             }
         }
 
         override fun backgroundDrawable(keyBorder: Boolean): Drawable {
+            // 背景层开关：关掉后只留色底（不画背景图/内置素材）
+            if (!ThemeManager.prefs.layerBackground.getValue()) {
+                return super.backgroundDrawable(keyBorder)
+            }
+            val brightnessOverride = advanced?.backgroundBrightness
+            // 高级主题可指定内置背景素材（混搭用），优先于背景图
+            advanced?.backgroundAsset?.let { asset ->
+                KeycapImages.decodeBackgroundAsset(asset)?.let { bmp ->
+                    return BitmapDrawable(appContext.resources, bmp).apply {
+                        colorFilter = DarkenColorFilter(100 - (brightnessOverride ?: backgroundImage?.brightness ?: 70))
+                    }
+                }
+            }
+            if (backgroundImage != null && brightnessOverride != null) {
+                backgroundImage.toDrawable(brightnessOverride)?.let { return it }
+            }
             return backgroundImage?.toDrawable() ?: super.backgroundDrawable(keyBorder)
         }
 

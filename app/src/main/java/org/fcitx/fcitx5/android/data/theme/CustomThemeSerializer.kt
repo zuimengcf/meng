@@ -55,6 +55,8 @@ object CustomThemeSerializer : JsonTransformingSerializer<Theme.Custom>(Theme.Cu
     private val strategies: List<MigrationStrategy> =
         // Add migrations here
         listOf(
+            // 2.2：高级主题（advanced / keycaps）。旧主题没有这些字段，缺省即回退老逻辑。
+            MigrationStrategy("2.2") { it },
             MigrationStrategy("2.1") {
                 JsonObject(it.toMutableMap().apply {
                     put("candidateTextColor", getValue("keyTextColor"))
@@ -87,7 +89,7 @@ object CustomThemeSerializer : JsonTransformingSerializer<Theme.Custom>(Theme.Cu
 
     private const val VERSION = "version"
 
-    private const val CURRENT_VERSION = "2.1"
+    private const val CURRENT_VERSION = "2.2"
     private const val FALLBACK_VERSION = "1.0"
 
     private val knownVersions = strategies.map { it.version }

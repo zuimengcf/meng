@@ -62,6 +62,13 @@ class ThemeFragment : Fragment() {
             scaleY = 0.5f
             outlineProvider = ViewOutlineProvider.BOUNDS
             elevation = dp(4f)
+            // 长按预览图 → 渲染成图并分享（发主题宣传图用）
+            isLongClickable = true
+            setOnLongClickListener {
+                val act = activity ?: return@setOnLongClickListener false
+                ThemePreviewShare.share(act, previewUi, ThemeManager.activeTheme.name)
+                true
+            }
         }
 
         tabLayout = TabLayout(this)

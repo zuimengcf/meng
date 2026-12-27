@@ -19,8 +19,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.data.theme.ThemeBatchImport
+import org.fcitx.fcitx5.android.data.theme.ThemeDisplayNames
 import org.fcitx.fcitx5.android.data.theme.ThemeFilesManager
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.data.theme.ThemeSeasonal
 import org.fcitx.fcitx5.android.ui.common.withLoadingDialog
 import org.fcitx.fcitx5.android.utils.applyNavBarInsetsBottomPadding
 import org.fcitx.fcitx5.android.utils.importErrorDialog
@@ -83,28 +86,27 @@ class ThemeListFragment : Fragment() {
                 val cr = ctx.contentResolver
                 lifecycleScope.withLoadingDialog(ctx) {
                     val name = cr.queryFileName(uri) ?: return@withLoadingDialog
-                    val ext = name.substringAfterLast('.')
-                    if (ext != "zip") {
+                    val ext = name.substringAfterLast('.').lowercase()
+                    // 兼容 zip 批量容器（多个 .meng/.zip 主题）与单个 .meng 包；
+                    // 真正的格式判定在 ThemeBatchImport 里按内容做，不看扩展名。
+                    if (ext != "zip" && ext != "meng") {
                         ctx.importErrorDialog(R.string.exception_theme_filename, ext)
                         return@withLoadingDialog
                     }
-                    try {
-                        val (newCreated, theme, migrated) = withContext(Dispatchers.IO) {
+                    val result = try {
+                        withContext(Dispatchers.IO) {
                             val inputStream = cr.openInputStream(uri)!!
-                            ThemeFilesManager.importTheme(inputStream).getOrThrow()
-                        }
-                        ThemeManager.refreshThemes()
-                        if (newCreated) {
-                            themeListAdapter.prependTheme(theme)
-                        } else {
-                            themeListAdapter.replaceTheme(theme)
-                        }
-                        if (migrated) {
-                            ctx.toast(R.string.theme_migrated)
+                            ThemeBatchImport.importFromStream(inputStream)
                         }
                     } catch (e: Exception) {
                         ctx.importErrorDialog(e)
+                        return@withLoadingDialog
                     }
+                    ThemeManager.refreshThemes()
+                    val themes = ThemeManager.getSelectableThemes()
+                    themeListAdapter.setThemes(themes)
+                    updateSelectedThemes()
+                    ctx.showThemeBatchResult(result)
                 }
             }
         exportLauncher =
@@ -138,7 +140,7 @@ class ThemeListFragment : Fragment() {
             override fun onExportTheme(theme: Theme.Custom) = exportTheme(theme)
         }
         ThemeManager.refreshThemes()
-        themeListAdapter.setThemes(ThemeManager.getAllThemes())
+        themeListAdapter.setThemes(ThemeManager.getSelectableThemes())
         updateSelectedThemes()
         ThemeManager.addOnChangedListener(onThemeChangeListener)
         return ResponsiveThemeListView(requireContext()).apply {
@@ -171,7 +173,7 @@ class ThemeListFragment : Fragment() {
             .setItems(actions) { _, i ->
                 when (i) {
                     0 -> imageLauncher.launch(null)
-                    1 -> importLauncher.launch("application/zip")
+                    1 -> importLauncher.launch("*/*")
                     2 -> {
                         val view = ResponsiveThemeListView(ctx).apply {
                             // force AlertDialog's customPanel to grow
@@ -186,7 +188,11 @@ class ThemeListFragment : Fragment() {
                             SimpleThemeListAdapter<Theme.Builtin>(ThemeManager.BuiltinThemes) {
                             override fun onClick(theme: Theme.Builtin) {
                                 val newTheme =
-                                    theme.deriveCustomNoBackground(UUID.randomUUID().toString())
+                                    theme.deriveCustomNoBackground(
+                                        ThemeFilesManager.nextCustomThemeName(
+                                            ThemeDisplayNames.of(theme.name)
+                                        )
+                                    )
                                 themeListAdapter.prependTheme(newTheme)
                                 ThemeManager.saveTheme(newTheme)
                                 dialog.dismiss()
@@ -211,6 +217,8 @@ class ThemeListFragment : Fragment() {
                     followSystemDayNightTheme = false
                     lifecycleScope.launch {
                         ThemeManager.setNormalModeTheme(theme)
+                        // 关掉跟随系统、手动指定了主题：节令主题解锁
+                        ThemeSeasonal.onUserSetTheme(theme)
                         updateSelectedThemes()
                     }
                 }

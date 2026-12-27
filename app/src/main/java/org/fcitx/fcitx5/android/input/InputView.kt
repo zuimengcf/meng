@@ -348,7 +348,11 @@ class InputView(
             // although it should be default for apps targeting Honeycomb (3.0, API 11) and higher,
             // but it's not the case on some devices ... just set it here
             isMotionEventSplittingEnabled = true
-            add(customBackground, lParams {
+            // 背景图必须铺满整个键盘面板（含底部导航栏留白带）。
+            // 只居中不约束尺寸时 ImageView 会按图片固有尺寸摆放，面板比图高时
+            // 上下留出空白带（用户看到的「键盘底部空白」）；matchParent 后
+            // CENTER_CROP 始终以面板为单位裁切，背景从顶到底连续。
+            add(customBackground, lParams(matchParent, matchParent) {
                 centerVertically()
                 centerHorizontally()
             })

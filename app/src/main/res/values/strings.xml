@@ -158,6 +158,9 @@
     <string name="input_method_options">Input Method Options</string>
     <string name="theme">Theme</string>
     <string name="key_ripple_effect">Enable key ripple effect</string>
+    <string name="layer_background">Show background layer</string>
+    <string name="layer_keycap">Show keycap layer</string>
+    <string name="layer_effect">Show key effects layer</string>
     <string name="key_border">Enable key border</string>
     <string name="brightness">Brightness</string>
     <string name="key_radius">Key radius</string>
@@ -673,15 +676,22 @@ Turn the global switch on as well?</string>
 
     <!-- 梦 · 主题商店 -->
     <string name="theme_market">主题商店</string>
-    <string name="theme_market_empty">暂无可安装主题</string>
-    <string name="theme_market_install">安装</string>
-    <string name="theme_market_apply">应用</string>
-    <string name="theme_market_installing">安装中…</string>
-    <string name="theme_market_desc" formatted="false">%1$s · 第%2$d号主题</string>
+    <string name="theme_market_cat_builtin">内置主题库</string>
+    <string name="theme_market_cat_more">更多</string>
+    <string name="theme_market_summary_installed">已安装 · 点按应用，长按卸载</string>
+    <string name="theme_market_summary_not">未安装 · 点按安装并应用</string>
+    <string name="theme_market_edit">编辑</string>
+    <string name="theme_market_install_pkg">安装主题包</string>
+    <string name="theme_market_install_pkg_hint">从文件导入 .meng 主题包，装完立即应用</string>
+    <string name="theme_market_repo">主题展示站</string>
+    <string name="theme_market_repo_url">zuimengcf.github.io/meng-plugins</string>
+    <string name="theme_market_uninstall">卸载主题</string>
+    <string name="theme_market_uninstall_confirm">要卸载主题「%1$s」吗？\n自定义主题与其背景文件会被一并删除。</string>
+    <string name="theme_market_uninstall_ok">已卸载主题「%1$s」</string>
+    <string name="theme_market_uninstall_fail">卸载失败：不是可卸载的自定义主题</string>
     <string name="theme_market_install_ok">主题「%1$s」已安装并应用</string>
     <string name="theme_market_install_fail">主题安装失败</string>
     <string name="theme_market_apply_ok">已应用主题「%1$s」</string>
-    <string name="theme_market_installed">已安装</string>
 
     <string name="message_phrase_cipher">Phrase cipher</string>
     <string name="message_phrase_cipher_encrypt">Encrypt entire input field</string>

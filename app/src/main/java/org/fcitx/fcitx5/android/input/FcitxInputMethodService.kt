@@ -354,6 +354,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         prefs.keyboard.expandKeypressArea,
         prefs.advanced.disableAnimation,
         prefs.advanced.ignoreSystemWindowInsets,
+        // 层级开关（背景 / 键帽 / 特效）一改，键盘要重建才能生效
+        ThemeManager.prefs.layerBackground,
+        ThemeManager.prefs.layerKeycap,
+        ThemeManager.prefs.layerEffect,
     )
 
     private fun replaceInputView(theme: Theme): InputView {
@@ -1182,6 +1186,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         postFcitxJob { reset() }
+        // 主题多套搭配的自动切换（日夜 / 时段 / 轮换）到点就换
+        ThemeManager.refreshVariantIfNeeded()
+        // 节令限定主题到点自动换 / 换回
+        org.fcitx.fcitx5.android.data.theme.ThemeSeasonal.maybeAutoSwitch()
         /**
          * skip keyboard|keyboardHidden changes, because we have [inputDeviceMgr]
          * skip uiMode (system light/dark mode) changes, because we have [onThemeChangeListener]
@@ -1446,6 +1454,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         lifecycleScope.launch {
             org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.preload(this@FcitxInputMethodService)
         }
+        ThemeManager.refreshVariantIfNeeded()
+        // 节令限定主题到点自动换 / 换回（键盘弹出是必然触发点，比定时器可靠）
+        org.fcitx.fcitx5.android.data.theme.ThemeSeasonal.maybeAutoSwitch()
         if (inputDeviceMgr.evaluateOnStartInputView(info, this)) {
             // because onStartInputView will always be called after onStartInput,
             // editorInfo and capFlags should be up-to-date
