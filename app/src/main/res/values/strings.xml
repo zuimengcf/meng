@@ -294,6 +294,8 @@
     <string name="clipboard_return_after_paste">Return after pasting</string>
     <string name="plugin_return_after_key">Return to keyboard after panel tap</string>
     <string name="plugin_return_after_key_hint">Plugins like Wanxiang Assistant only feed a trigger code into the IME; the result (candidates) is visible only on the keyboard. Turn off to stay in the panel after tapping.</string>
+    <string name="plugin_panel_background_dim">Darken plugin panel background</string>
+    <string name="plugin_panel_background_dim_hint">Plugins draw their own UI and only cover the area they use. When off (default), the theme background shows through the plugin panel as-is; when on, a translucent dim layer is added over the whole panel for a consistent dark look.</string>
     <string name="plugin_file_missing">Plugin file is missing, please reinstall the plugin</string>
     <string name="plugin_file_share_failed">Unable to open the share sheet</string>
     <string name="plugin_settings_basic">General</string>

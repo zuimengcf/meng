@@ -22,8 +22,11 @@ import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
 import org.fcitx.fcitx5.android.utils.Const
 import org.fcitx.fcitx5.android.utils.addCategory
 import org.fcitx.fcitx5.android.utils.addPreference
+import org.fcitx.fcitx5.android.utils.RedDotPreference
 import org.fcitx.fcitx5.android.utils.item
 import org.fcitx.fcitx5.android.utils.navigateWithAnim
+import splitties.resources.drawable
+import splitties.resources.styledColor
 
 class MainFragment : PaddingPreferenceFragment() {
 
@@ -36,6 +39,19 @@ class MainFragment : PaddingPreferenceFragment() {
         requireActivity().addMenuProvider(
             AboutMenuProvider(), viewLifecycleOwner, Lifecycle.State.STARTED
         )
+    }
+
+    /**
+     * 从「智能输入」看完年度报告退回来时，首页这条的红点要跟着熄掉 ——
+     * PreferenceScreen 不会自动重建，所以在这里主动刷新一次可见性。
+     */
+    override fun onResume() {
+        super.onResume()
+        findPreference<RedDotPreference>("smart_input_entry")?.let { p ->
+            p.setDotVisible(
+                org.fcitx.fcitx5.android.ui.main.settings.smart.AnnualReport.isUnread(requireContext())
+            )
+        }
     }
 
     private inner class AboutMenuProvider : MenuProvider {
@@ -128,11 +144,24 @@ class MainFragment : PaddingPreferenceFragment() {
                     R.drawable.ic_baseline_emoji_symbols_24,
                     SettingsRoute.Symbol
                 )
-                addDestinationPreference(
-                    R.string.smart_input,
-                    R.drawable.ic_baseline_emoji_objects_24,
-                    SettingsRoute.Smart
-                )
+                // 智能输入入口：年度报告有未读时，标题后面带一个小红点。
+                addPreference(RedDotPreference(requireContext()).apply {
+                    key = "smart_input_entry"
+                    setTitle(R.string.smart_input)
+                    isSingleLineTitle = false
+                    isIconSpaceReserved = true
+                    setIcon(requireContext().drawable(R.drawable.ic_baseline_emoji_objects_24)?.mutate()?.apply {
+                        setTint(requireContext().styledColor(android.R.attr.colorControlNormal))
+                    })
+                    setOnPreferenceClickListener {
+                        navigateWithAnim(SettingsRoute.Smart)
+                        true
+                    }
+                    setDotVisible(
+                        org.fcitx.fcitx5.android.ui.main.settings.smart.AnnualReport
+                            .isUnread(requireContext())
+                    )
+                })
                 addDestinationPreference(
                     R.string.plugins,
                     R.drawable.ic_baseline_android_24,

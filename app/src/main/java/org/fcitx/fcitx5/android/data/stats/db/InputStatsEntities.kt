@@ -93,6 +93,47 @@ data class PinyinCorrect(
 }
 
 /**
+ * 按年 × 词的累计次数（年度报告用）。
+ *
+ * 【为什么不等同于 [FreqWord]】`FreqWord.count` 是终身累计，`updatedAt` 只是最近一次
+ * 出现时间——拿它排 2026 年的词榜，会把早年高频、今年只偶尔用的词混进来。
+ * 年度报告需要「这一年的次数」，所以按 (word, year) 单独计数。
+ */
+@Entity(tableName = WordYearStats.TABLE_NAME, primaryKeys = ["word", "year"])
+data class WordYearStats(
+    val word: String,
+    val year: Int,
+    val count: Long = 1,
+    val updatedAt: Long = 0
+) {
+    companion object {
+        const val TABLE_NAME = "word_year_stats"
+    }
+}
+
+/**
+ * 按年 × 小时的上屏字数与次数（年度报告的「使用时段」用）。
+ *
+ * 【为什么要新表】`InputDailyStats.updatedAt` 只是「该日最后一次写入的时间」，
+ * 还原不了真实上屏时刻。要回答「几点最常打字」，只能从今天起按小时落计数。
+ */
+@Entity(tableName = InputHourStats.TABLE_NAME, primaryKeys = ["year", "hour"])
+data class InputHourStats(
+    val year: Int,
+    /** 0..23，本地时区的小时 */
+    val hour: Int,
+    /** 这一小时内在该年累计的上屏字符数 */
+    val chars: Long = 0,
+    /** 这一小时内在该年累计的上屏次数 */
+    val commits: Long = 0,
+    val updatedAt: Long = 0
+) {
+    companion object {
+        const val TABLE_NAME = "input_hour_stats"
+    }
+}
+
+/**
  * 输入会话：一段时间内的连续输入聚合（可作「会话数」统计）。
  * 目前仅记录自然日维度即可，此表预留会话切分能力。
  */

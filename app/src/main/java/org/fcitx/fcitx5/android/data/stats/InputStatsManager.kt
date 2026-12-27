@@ -20,12 +20,16 @@ import kotlinx.coroutines.channels.Channel
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.stats.db.FreqWord
 import org.fcitx.fcitx5.android.data.stats.db.InputDailyStats
+import org.fcitx.fcitx5.android.data.stats.db.InputHourStats
+import org.fcitx.fcitx5.android.data.stats.db.InputSession
 import org.fcitx.fcitx5.android.data.stats.db.InputStatsDao
 import org.fcitx.fcitx5.android.data.stats.db.InputStatsDatabase
 import org.fcitx.fcitx5.android.data.stats.db.PinyinCorrect
 import org.fcitx.fcitx5.android.data.stats.db.WordAssoc
+import org.fcitx.fcitx5.android.data.stats.db.WordYearStats
 import timber.log.Timber
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
 /**
@@ -90,7 +94,7 @@ object InputStatsManager {
         // stay on disk and must not cause native learning files to be emptied.
         val candidate = Room.databaseBuilder(context, InputStatsDatabase::class.java, InputStatsDatabase.DB_NAME)
             .openHelperFactory(InputStatsDatabase.PRESERVING_CORRUPTION_FACTORY)
-            .addMigrations(InputStatsDatabase.MIGRATION_1_2, InputStatsDatabase.MIGRATION_2_3)
+            .addMigrations(InputStatsDatabase.MIGRATION_1_2, InputStatsDatabase.MIGRATION_2_3, InputStatsDatabase.MIGRATION_3_4)
             .build()
         try {
             // Room opens lazily; force migration and schema validation first.
@@ -185,6 +189,9 @@ object InputStatsManager {
         val now = System.currentTimeMillis()
         val date = today()
         val (chinese, english, digits, punct, total) = analyze(text)
+        // 年度报告要的两个维度：按年计词、按年计小时（老数据不会丢，新数据从现在开始补）
+        val year = LocalDate.now().year
+        val hour = LocalDateTime.now().hour
         try {
             updateLastEndWordForSuggest(text)
             db.withTransaction {
@@ -192,10 +199,65 @@ object InputStatsManager {
                 if (existed == 0) dao.insertDaily(InputDailyStats(date, chinese, english, digits,
                     punct, total, commitCount = 1, updatedAt = now))
                 recordWords(text, code)
+                recordYearWordStats(text, year, now)
+                recordHourStats(year, hour, total, now)
+                recordSession(now, total)
             }
-            syncNativeFiles(rimeUserDir())
+            syncNativeFiles()
         } catch (error: Exception) { Timber.w(error, "InputStatsManager.record failed") }
     }
+
+    /** 年度词榜：把本次上屏里的每个连续汉字片段在 (word, year) 上 +1。 */
+    private suspend fun recordYearWordStats(text: String, year: Int, now: Long) {
+        val runs = Regex("[\\u4e00-\\u9fff]+").findAll(text).map { it.value }.toList()
+        if (runs.isEmpty()) return
+        for (word in runs) {
+            val bumped = dao.bumpWordYear(word, year, now)
+            if (bumped == 0) dao.insertWordYear(WordYearStats(word = word, year = year, count = 1, updatedAt = now))
+        }
+    }
+
+    /** 年度使用时段：按 (年, 小时) 累计上屏字数与次数。 */
+    private suspend fun recordHourStats(year: Int, hour: Int, chars: Long, now: Long) {
+        val bumped = dao.bumpHour(year, hour, chars, now)
+        if (bumped == 0) dao.insertHour(InputHourStats(year = year, hour = hour, chars = chars, commits = 1, updatedAt = now))
+    }
+
+    /**
+     * 会话切分：与上一次上屏间隔 ≤ [SESSION_TIMEOUT_MS] 视为同一段输入，否则新开一段。
+     * 每次更新整行（该表很小，写覆盖比增量更新可靠——中断也不会留半行）。
+     */
+    private suspend fun recordSession(now: Long, chars: Long) {
+        val same = lastSessionId > 0 && now - lastSessionEnd <= SESSION_TIMEOUT_MS
+        if (same) {
+            lastSessionEnd = now
+            lastSessionCommits += 1
+            lastSessionChars += chars
+        } else {
+            lastSessionId = 0
+            lastSessionEnd = now
+            lastSessionCommits = 1
+            lastSessionChars = chars
+        }
+        val id = dao.upsertSession(
+            InputSession(
+                id = lastSessionId,
+                startTime = if (same) lastSessionStart else now,
+                endTime = now,
+                commitCount = lastSessionCommits,
+                charCount = lastSessionChars,
+            )
+        )
+        if (id > 0) lastSessionId = id
+        if (!same) lastSessionStart = now
+    }
+
+    // 会话聚合的内存游标（进程内，重启后从新会话开始；表本身持久化）
+    private var lastSessionId: Long = 0
+    private var lastSessionStart: Long = 0
+    private var lastSessionEnd: Long = 0
+    private var lastSessionCommits: Long = 0
+    private var lastSessionChars: Long = 0
     /**
      * 上一次上屏文本的最后一个词（跨上屏关联的起点）。
      * 用于把「上一次上屏尾词 → 本次上屏首词」的转移也记录下来，
@@ -364,6 +426,32 @@ object InputStatsManager {
 
     suspend fun monthStats(): List<InputDailyStats> = if (initialized) dao.getDailyFrom(monthStart()) else emptyList()
 
+    /* ===== 年度报告数据 ===== */
+
+    /** 最早一天（yyyy-MM-dd）；没有数据返回 null。用来给年度报告的起点一个真实依据。 */
+    suspend fun firstDailyDate(): String? = if (initialized) dao.minDailyDate() else null
+
+    /** 某一年（自然年）的逐日统计，日期升序。 */
+    suspend fun yearStats(year: Int): List<InputDailyStats> =
+        if (initialized) dao.getDailyRange("$year-01-01", "$year-12-31") else emptyList()
+
+    /** 某一年里出现最多的词（按当年次数降序）。 */
+    suspend fun topWordsOfYear(year: Int, limit: Int = 20): List<WordYearStats> =
+        if (initialized) dao.topWordsOfYear(year, limit) else emptyList()
+
+    /** 某一年按小时分布（0..23）。 */
+    suspend fun hoursOfYear(year: Int): List<InputHourStats> =
+        if (initialized) dao.hoursOfYear(year) else emptyList()
+
+    /** 某一年内的输入会话（按 startTime 落区间）。 */
+    suspend fun sessionsOfYear(year: Int): List<InputSession> {
+        if (!initialized) return emptyList()
+        // 用本地时区的年初/年末毫秒
+        val from = LocalDate.of(year, 1, 1).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val to = LocalDate.of(year + 1, 1, 1).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        return dao.sessionsBetween(from, to)
+    }
+
     suspend fun topWords(limit: Int = 20): List<FreqWord> = if (initialized) dao.topWords(limit) else emptyList()
 
     /** 按最近活跃时间筛选常用词；计数仍是数据库中的累计值，不冒充区间计数。 */
@@ -472,6 +560,8 @@ object InputStatsManager {
         dao.deleteAllWords()
         dao.deleteAllSessions()
         dao.deleteAllAssoc()
+        dao.deleteAllWordYear()
+        dao.deleteAllHour()
         if (::outcomePrefs.isInitialized) outcomePrefs.edit().clear().apply()
         lastEndWord = null
         lastEndAt = 0L
@@ -486,6 +576,8 @@ object InputStatsManager {
         dao.deleteAllWords()
         dao.deleteAllSessions()
         dao.deleteAllAssoc()
+        dao.deleteAllWordYear()
+        dao.deleteAllHour()
         dao.deleteAllPinyinCorrect()
         if (::outcomePrefs.isInitialized) outcomePrefs.edit().clear().apply()
         lastEndWord = null

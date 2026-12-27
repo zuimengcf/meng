@@ -37,6 +37,7 @@ import org.fcitx.fcitx5.android.ui.main.settings.behavior.SymbolSettingsFragment
 import org.fcitx.fcitx5.android.ui.main.settings.global.GlobalConfigFragment
 import org.fcitx.fcitx5.android.ui.main.settings.im.InputMethodConfigFragment
 import org.fcitx.fcitx5.android.ui.main.settings.im.InputMethodListFragment
+import org.fcitx.fcitx5.android.ui.main.settings.smart.AnnualReportFragment
 import org.fcitx.fcitx5.android.ui.main.settings.smart.InputStatsFragment
 import org.fcitx.fcitx5.android.ui.main.settings.smart.ManualCorrectionRulesFragment
 import org.fcitx.fcitx5.android.ui.main.settings.smart.SmartSettingsFragment
@@ -95,6 +96,8 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object InputStats : SettingsRoute()
+    @Serializable
+    data object AnnualReport : SettingsRoute()
     @Serializable
     data object ManualCorrectionRules : SettingsRoute()
     @Serializable
@@ -263,6 +266,9 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<InputStatsFragment, InputStats> {
                 label = ctx.getString(R.string.smart_stats)
+            }
+            fragment<AnnualReportFragment, AnnualReport> {
+                label = "年度报告"
             }
             fragment<ManualCorrectionRulesFragment, ManualCorrectionRules> {
                 label = ctx.getString(R.string.manual_correction_rules)

@@ -5,8 +5,6 @@
 package org.fcitx.fcitx5.android.plugin
 
 import android.content.Context
-import kotlinx.serialization.json.Json
-import org.fcitx.fcitx5.android.data.theme.CustomThemeSerializer
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeFilesManager
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
@@ -111,10 +109,11 @@ object MengThemePack {
         val bytes = pure.toByteArray()
         // 同名主题是否已存在：importTheme 对**内置主题名**会直接抛「名称冲突」，
         // 对自定义主题则是覆盖。这里先探一次，好把「新装/更新」如实回报给 UI。
-        val existingBefore = readThemeName(bytes)?.let { ThemeManager.getTheme(it) as? Theme.Custom }
-
-        val (_, theme, _) = ThemeFilesManager
-            .importTheme(ByteArrayInputStream(bytes))
+        // 【改名模式下该探针不再可靠】renameOnClash=true 时撞名会改成「名称（2）」，
+        // 实际装进去的是新名，与包内原名不同——所以 firstInstall 直接用
+        // importTheme 返回的 newCreated（真实落盘状态），不再依赖 existingBefore。
+        val (created, theme, _) = ThemeFilesManager
+            .importTheme(ByteArrayInputStream(bytes), renameOnClash = true)
             .getOrThrow()
         ThemeManager.saveTheme(theme)
         ThemeManager.refreshThemes()
@@ -129,7 +128,7 @@ object MengThemePack {
             themeName = theme.name,
             displayName = meta.name,
             versionText = meta.versionText.ifEmpty { null },
-            firstInstall = existingBefore == null,
+            firstInstall = created,
         )
     }.getOrElse { e ->
         // 中文错误直出，不吞成 "null"：主题导入最常见的失败是「json 里名字和
@@ -137,24 +136,8 @@ object MengThemePack {
         Result(false, error = e.message ?: "主题包解析失败")
     }
 
-    /** 只读出主题 json 里的 name 字段（不落盘，用来判「同名已装」） */
-    private fun readThemeName(bytes: ByteArray): String? = runCatching {
-        java.util.zip.ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
-            while (true) {
-                val e = zin.nextEntry ?: break
-                if (e.isDirectory || !e.name.endsWith(".json", ignoreCase = true)) continue
-                // 与 importTheme 同一套解码器（含版本迁移），不自己读 JSONObject：
-                // 主题 json 的字段名会随版本改名，用 CustomThemeSerializer 解码才
-                // 与真正安装时看到的 name 一致。手写 optString("name") 在旧格式上
-                // 会读到 null，于是「已装」被判成「新装」，UI 上的 A→B 就成了假话。
-                val text = zin.readBytes().toString(Charsets.UTF_8)
-                return@runCatching Json
-                    .decodeFromString(CustomThemeSerializer.WithMigrationStatus, text)
-                    .first.name
-            }
-            null
-        }
-    }.getOrNull()
+    // readThemeName 已移除：renameOnClash=true 时撞名会改成「名称（2）」，
+    // 「同名已装」探针不再可靠，firstInstall 直接用 importTheme 返回的 created。
 
     /**
      * 卸载主题包（等价于删掉那个自定义主题）。

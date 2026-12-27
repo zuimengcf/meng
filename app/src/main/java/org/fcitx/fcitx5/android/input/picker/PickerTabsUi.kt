@@ -5,11 +5,15 @@
 package org.fcitx.fcitx5.android.input.picker
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import androidx.annotation.DrawableRes
 import androidx.core.view.isVisible
+import org.fcitx.fcitx5.android.data.theme.IconGradients
+import org.fcitx.fcitx5.android.data.theme.ThemeAutoColor
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.data.theme.advanced
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
 import org.fcitx.fcitx5.android.utils.alpha
 import org.fcitx.fcitx5.android.utils.pressHighlightDrawable
@@ -69,22 +73,60 @@ class PickerTabsUi(override val ctx: Context, val theme: Theme) : Ui {
 
         fun setLabel(str: String) {
             label.text = str
+            labelColorOverride?.let { label.setTextColor(it) }
             icon.isVisible = false
             label.isVisible = true
         }
 
         fun setIcon(@DrawableRes src: Int) {
-            icon.imageDrawable = ctx.drawable(src)!!.apply {
-                setTint(theme.keyTextColor.alpha(0.5f))
-            }
+            // 用 ImageView 的 imageTintList 上色（Drawable.setTint 对共享 ConstantState 的
+            // 矢量图常常不生效，图标会一直保持矢量里写死的 #ffffff）
+            icon.imageDrawable = ctx.drawable(src)
+            icon.imageTintList = ColorStateList.valueOf(theme.keyTextColor.alpha(0.5f))
             label.isVisible = false
             icon.isVisible = true
         }
 
         fun setActive(active: Boolean) {
-            val color = theme.keyTextColor.alpha(if (active) 1f else 0.5f)
-            label.setTextColor(color)
-            icon.imageDrawable?.setTint(color)
+            val base = labelColorOverride ?: theme.keyTextColor
+            val color = base.alpha(if (active) 1f else 0.5f)
+            if (labelColorOverride != null) {
+                // 文字类标签（颜文字 "(^_^)" 等）与图标同一口径：满亮度、不压暗，激活只放大 1.12
+                label.setTextColor(base)
+                val s = if (active) 1.12f else 1f
+                label.scaleX = s
+                label.scaleY = s
+            } else {
+                label.setTextColor(color)
+            }
+            if (gradientStyle != null) {
+                // 渐变图标不做 alpha 压暗（资源包 MengIcon 是满亮度 + 激活放大 1.12），否则整体发灰
+                icon.alpha = 1f
+                icon.scaleX = if (active) 1.12f else 1f
+                icon.scaleY = if (active) 1.12f else 1f
+            } else {
+                icon.imageTintList = ColorStateList.valueOf(color)
+            }
+        }
+
+        var gradientStyle: String? = null
+
+        /** 文字类标签的染色：家族渐变主题用色阶中段色，底色对比不够就退回文字色。 */
+        var labelColorOverride: Int? = null
+
+        /** 家族渐变图标（advanced.iconStyle = qinghua/flame/... 时）：顶栏图标用同色阶渐变。 */
+        fun applyGradientIcon(@DrawableRes src: Int, style: String, active: Boolean) {
+            val size = (ctx.resources.displayMetrics.density * 22).toInt()
+            val d = IconGradients.gradientDrawable(ctx, src, style, size) ?: return
+            icon.imageDrawable = d
+            icon.imageTintList = null
+            // 渐变图标满亮度显示（不用 alpha 压暗，否则整枚发灰）
+            icon.alpha = 1f
+            val s = if (active) 1.12f else 1f
+            icon.scaleX = s
+            icon.scaleY = s
+            label.isVisible = false
+            icon.isVisible = true
         }
     }
 
@@ -98,12 +140,29 @@ class PickerTabsUi(override val ctx: Context, val theme: Theme) : Ui {
     fun setTabs(categories: List<PickerData.Category>) {
         tabs.forEach { root.removeView(it.root) }
         selected = -1
+        val gradStyle = theme.advanced?.iconStyle?.takeIf { IconGradients.hasGradient(it) }
         tabs = Array(categories.size) {
             val category = categories[it]
             TabUi().apply {
                 position = it
-                if (category.icon != 0) setIcon(category.icon)
-                else setLabel(category.label)
+                if (category.icon != 0) {
+                    val g = gradStyle != null &&
+                        IconGradients.gradientDrawable(ctx, category.icon, gradStyle, (ctx.resources.displayMetrics.density * 22).toInt()) != null
+                    if (g) {
+                        gradientStyle = gradStyle
+                        applyGradientIcon(category.icon, gradStyle!!, false)
+                    } else {
+                        setIcon(category.icon)
+                    }
+                } else {
+                    // 文字类标签也染家族色阶中段色（对比度不足 3.0 就别染，仍用文字色）
+                    IconGradients.midColor(theme.advanced?.iconStyle)?.let { mid ->
+                        if (ThemeAutoColor.contrastRatio(mid, theme.barColor) >= 3.0f) {
+                            labelColorOverride = mid
+                        }
+                    }
+                    setLabel(category.label)
+                }
                 setActive(false)
             }
         }

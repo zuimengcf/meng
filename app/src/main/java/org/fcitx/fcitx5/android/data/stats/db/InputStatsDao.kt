@@ -47,6 +47,43 @@ interface InputStatsDao {
     @Query("SELECT * FROM ${InputDailyStats.TABLE_NAME}")
     suspend fun getAllDaily(): List<InputDailyStats>
 
+    /** 最早一天（年度报告「未知 → 2026.12.28」这类起点的真实依据）；没有数据返回 null。 */
+    @Query("SELECT MIN(date) FROM ${InputDailyStats.TABLE_NAME}")
+    suspend fun minDailyDate(): String?
+
+    /* ===== 年度 × 词 ===== */
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertWordYear(row: WordYearStats)
+
+    @Query("""
+        UPDATE ${WordYearStats.TABLE_NAME}
+        SET count = count + 1, updatedAt = :updatedAt
+        WHERE word = :word AND year = :year
+    """)
+    suspend fun bumpWordYear(word: String, year: Int, updatedAt: Long): Int
+
+    @Query("SELECT * FROM ${WordYearStats.TABLE_NAME} WHERE year = :year ORDER BY count DESC, updatedAt DESC LIMIT :limit")
+    suspend fun topWordsOfYear(year: Int, limit: Int): List<WordYearStats>
+
+    @Query("SELECT COUNT(*) FROM ${WordYearStats.TABLE_NAME} WHERE year = :year")
+    suspend fun wordCountOfYear(year: Int): Long
+
+    /* ===== 年度 × 小时 ===== */
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertHour(row: InputHourStats)
+
+    @Query("""
+        UPDATE ${InputHourStats.TABLE_NAME}
+        SET chars = chars + :chars, commits = commits + 1, updatedAt = :updatedAt
+        WHERE year = :year AND hour = :hour
+    """)
+    suspend fun bumpHour(year: Int, hour: Int, chars: Long, updatedAt: Long): Int
+
+    @Query("SELECT * FROM ${InputHourStats.TABLE_NAME} WHERE year = :year ORDER BY hour ASC")
+    suspend fun hoursOfYear(year: Int): List<InputHourStats>
+
     /* ===== 高频词汇 ===== */
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -82,11 +119,16 @@ interface InputStatsDao {
 
     /* ===== 会话（预留） ===== */
 
+    /** 写入会话聚合行；返回自增 id（0 = 新行还没落库）。 */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSession(session: InputSession)
+    suspend fun upsertSession(session: InputSession): Long
 
     @Query("SELECT COUNT(*) FROM ${InputSession.TABLE_NAME}")
     suspend fun sessionCount(): Long
+
+    /** 某段区间内的会话（年度报告用：按 startTime 落在区间内统计）。 */
+    @Query("SELECT * FROM ${InputSession.TABLE_NAME} WHERE startTime >= :from AND startTime < :to ORDER BY startTime ASC")
+    suspend fun sessionsBetween(from: Long, to: Long): List<InputSession>
 
     @Query("SELECT COALESCE(SUM(charCount), 0) FROM ${InputSession.TABLE_NAME}")
     suspend fun totalSessionChars(): Long
@@ -101,6 +143,12 @@ interface InputStatsDao {
 
     @Query("DELETE FROM ${InputSession.TABLE_NAME}")
     suspend fun deleteAllSessions()
+
+    @Query("DELETE FROM ${WordYearStats.TABLE_NAME}")
+    suspend fun deleteAllWordYear()
+
+    @Query("DELETE FROM ${InputHourStats.TABLE_NAME}")
+    suspend fun deleteAllHour()
 
     /* ===== 连续性词汇关联（联想预测根本数据） ===== */
 

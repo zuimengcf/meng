@@ -166,6 +166,17 @@
             android:theme="@style/Theme.DialogTheme"
             android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
         <!-- TODO 插件精确表单窗口：独立 Activity，可正常弹出输入法输入 -->
+        <!-- 插件登录窗口（设置页 webviewLogin）：独立 Activity 才有正常输入连线，
+             WebView 里的账号密码框才敲得出字（Dialog 会被系统忽略 showSoftInput） -->
+        <activity
+            android:name=".ui.main.WebviewLoginActivity"
+            android:autoRemoveFromRecents="true"
+            android:label="登录"
+            android:launchMode="singleInstance"
+            android:taskAffinity=".ui.main.WebviewLoginActivity"
+            android:theme="@style/Theme.DialogTheme"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
+
         <activity
             android:name=".ui.main.TodoFormActivity"
             android:autoRemoveFromRecents="true"

@@ -6,6 +6,7 @@ package org.fcitx.fcitx5.android.plugin
 
 import org.fcitx.fcitx5.android.plugin.native.NativePanelHook
 import org.fcitx.fcitx5.android.plugin.native.NativeProbeHook
+import org.fcitx.fcitx5.android.plugin.native.NativeProgressHook
 
 /**
  * 宿主内部的能力分派表：把「这个 Plugin 实例能做哪些事」集中成一次判定。
@@ -77,6 +78,9 @@ object PluginCaps {
      * 它是作者明确写了 Kotlin 的那条路。
      */
     fun panelRenderer(plugin: Plugin): PanelRenderer? = when (plugin) {
+        // 带进度回调的原生插件必须先判：它也能当 NativePanelHook 用，
+        // 但那样就把 onNetStart 通道丢了（面板二十秒空白）。
+        is NativeProgressHook -> PanelRenderer { q, c, onStart -> plugin.panelModel(q, c, onStart) }
         is NativePanelHook -> PanelRenderer { q, c, _ -> plugin.panelModel(q, c) }
         is ScriptPlugin -> PanelRenderer { q, c, onNetStart -> plugin.panelModel(q, c, onNetStart) }
         else -> null

@@ -79,6 +79,7 @@ object NativePlugins {
         RepeaterPlugin.DEF,
         AutoPairPlugin.DEF,
         TtsVoicePlugin.DEF,
+        org.fcitx.fcitx5.android.plugin.native.ai.AiAssistantDef,
     )
 
     /** manifest 解析结果缓存：解析一次，之后每次装载复用同一份 */

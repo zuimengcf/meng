@@ -43,48 +43,39 @@ object OfficialFingerprints {
      * 旧版本行留着没有意义：装旧包的人本来就该看到「第三方」。
      */
     private val Fingerprints: Map<String, String> = mapOf(
-        // ai-assistant v2.0（图标 smart_toy）
-        "ai-assistant:2000000" to "fb582b601f393320c15a1f5020dee74844040900997f98dcb1d34be2ca444365",
-        // api-console v4.0（图标 terminal）
-        "api-console:4000000" to "eaf15a5e083f72e1d9fa9747a7b9f5213abd4c8e3dae8d70776bc29b080a09d7",
-        // art-symbols v3.0（图标 style）
-        "art-symbols:3000000" to "1ed098361234a989615690672543df98cf63d8245a01bf9efc0b07bc74f7edba",
-        // barcode v2.0（图标 qr_code）
-        "barcode:2000000" to "dfd715ee3f3250ce67da4d46aaad9cef6a284706d2cf0b9cc221f363b2b8c3cc",
-        // dreamworks v2.0（图标 auto_fix_high）
-        "dreamworks:2000000" to "756bfee20a4ca4a13e66183d66220bee35a77766080163c790905fb85684f64e",
-        // dreamworks v2.8.7：剪贴板自动解析 + 72h 解析历史 + 严格纯链接
-        "dreamworks:2008007" to "2c0fb06abfc0acecb404133872d25e6f9ad249847846e5b1feba71e26dd77feb",
-        // dreamworks v2.8.8：X 卡片多图「完整显示」按图比例撑高图片区
-        "dreamworks:2008008" to "cde0ace891655bf9b20f1a2b194e074398d9555e716837a14cebd176d3551ad3",
-        // dreamworks v2.8.9：多图/竖图高度预算防 OOM + 假名检测送翻 + 手动解析入历史并按 72h 缓存复用
-        "dreamworks:2008009" to "3ede55d721d4ff646cc4289db45bac94c75785e4180204ed9750529ecd7c1479",
-        // dreamworks v2.8.10：多图还原 mosaic 合成图背后的 4 张原图 + 小型大写字母折回后送翻 + 设置项立刻生效
-        "dreamworks:2008010" to "1c7a17cf4cf7839cb66c9e2894b1a4f9870cf7437df600e4837446e25a2dd952",
-        // juxueli v2.0（图标 gif）
-        "juxueli:2000000" to "c31c6f1ff75af8ff57418b25dea99d6958e01ca1c9f82e996b9d03bb12b2e5ef",
-        // link-tools v2.0（图标 insert_link）
-        "link-tools:2000000" to "adcfdc223c9382dc32373f7a458a6c3edade166314a2a63c12b8390f181175cd",
-        // music-keyboard v3.0（图标 piano）
-        "music-keyboard:3000000" to "764c30f73b6d1d8bbd70b36426f5a5f711ea8deeb7680ced541fd775b2948858",
-        // smart-dict v2.0（图标 library_books）
-        "smart-dict:2000000" to "fa8cdd8b4f5e66a81856e0e5569fa48dabf99c15417e617d3f3e36c94e2e2ea1",
-        // smart-phrases v2.0（图标 text_snippet）
-        "smart-phrases:2000000" to "01a921d89dacaa739c970a800488d3de8f0de4be5c11977b8100b1e3d3e5984d",
-        // stickers-tieba v2.0（图标 add_reaction）
-        "stickers-tieba:2000000" to "8f8d488b004ffee4bec661b1f36db2072c7f6194943a3293dcd259949db0da16",
-        // telebox v3.0
-        "telebox:3000000" to "c822dfc534549f605572f4d57ecd3fffe6da30eae068d7c5d890b22c15b57f5c",
-        // text-to-file v2.0（图标 description）
-        "text-to-file:2000000" to "505c21be2b722a918be5975565bc431f2f75b870c40cb7d8573090b47a892904",
-        // text-tools v2.0（图标 text_format）
-        "text-tools:2000000" to "51cf11d4b7fa4738d5565414e00bae7cefc726b143577fe571b39819b22c6ce2",
-        // todo v2.0（图标 checklist）
-        "todo:2000000" to "a69a239143fb294f5c7e8d47b99253e267c21f3894932ef09bed8e4a581b360a",
-        // translate v3.0（图标 translate）
-        "translate:3000000" to "3d0ca91ad0d064f9e4298b90cb8de4a94977fcee27223011f59cacb3f183b40f",
-        // wanxiang-assistant v2.0（图标 widgets）
-        "wanxiang-assistant:2000000" to "0fe6ffdbe80a28a97e987e50367bcb6a622680531e787da596fbbcd5bd0368e5",
+        // —— 16 个插件的当前发布版本（一次性统一升版后的指纹）——
+        // api-console v4.9（图标 terminal）
+        "api-console:4009000" to "96c1561e1e58d06e12b6005a0dd556175df901c847ac0a9016cfa4ca7849ed00",
+        // art-symbols v3.3（图标 style）
+        "art-symbols:3003000" to "4a2e554bfc09e19ef9847ded19bd019d7709cb33267e610a6251cac580317ffd",
+        // barcode v2.4（图标 qr_code）
+        "barcode:2004000" to "398e860f435d12db0d4ed67f4761466c3118f4641e7555ebbd736d5b595d9f47",
+        // dreamworks v2.10（图标 auto_fix_high）：Pixiv R-18 引导（閲覧制限）+ 搜索按分级档与登录态切 mode
+        "dreamworks:2010000" to "91a69cebb64f1e85d0acd8655bc56397a071be452b217b68f691a7f669295b3d",
+        // juxueli v2.3（图标 gif）
+        "juxueli:2003000" to "ea291612b84065ebaa6c1c6c08883e6015126a724a4b9c54ab3b251d0771f845",
+        // link-tools v2.3（图标 insert_link）
+        "link-tools:2003000" to "b6f037e6611ddc9148f811b0d500b3363f5a5fc5913a69156a0e3a5408d4d1a9",
+        // music-keyboard v3.3（图标 piano）
+        "music-keyboard:3003000" to "4c241d6c5d5e6a3e0531f62e50d618b94f2c792dff85c40f889000af0246f404",
+        // smart-dict v2.5（图标 library_books）
+        "smart-dict:2005000" to "98442cba62e6b1cc7f176337c166e6ca381a01bee3849ca257535e83be7260ad",
+        // smart-phrases v2.4（图标 text_snippet）
+        "smart-phrases:2004000" to "80bcf1af669f6047252b3b1a0c41f4ef3eed2aa95eecfd12af6d6c43817e740a",
+        // stickers-tieba v2.2（图标 add_reaction）
+        "stickers-tieba:2002000" to "f62e692d61361e049c172c1b4e935e3e06d789c409813d6b3e6bb1cecf2b6b97",
+        // telebox v3.8
+        "telebox:3008000" to "aeeae9a7fd1938dd7f2e77454bbb60678b75814d9e1ba5c7e8e58d162ef1be21",
+        // text-to-file v2.5（图标 description）
+        "text-to-file:2005000" to "0b1d4b3cad241eae3838ce0347089df9243d73e7368263ac4c4caabbb530e148",
+        // text-tools v2.3（图标 text_format）
+        "text-tools:2003000" to "ba99a5f9d87f246372bd6252d0da0b501a2457a2dabb2b2a32df2af090318ba8",
+        // todo v2.5（图标 checklist）
+        "todo:2005000" to "11226883cfd709db118b40e48c60fb5d92fd74dda970af68f65798e528ba492f",
+        // translate v3.5（图标 translate）
+        "translate:3005000" to "c6ab6810652dec3bf8e5d12cd8ac5673ae9c55cb0c5584f09be101301abc54d4",
+        // wanxiang-assistant v2.3（图标 widgets）
+        "wanxiang-assistant:2003000" to "e5ab0641be9cae23f588a9110b9c8c21f9c5f66cc4a48d6a7b688f9129bbf04a",
     )
     /** 包指纹是否命中官方表（id + 版本 + 指纹三方一致；每夜版一律不查表） */
     fun isOfficial(pluginId: String, version: Int, fingerprint: String): Boolean =

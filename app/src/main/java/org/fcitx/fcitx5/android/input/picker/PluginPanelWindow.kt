@@ -66,6 +66,14 @@ class PluginPanelWindow(
      * 否则插件点一下就把参数丢了——「1+1=2」点完变成空面板，是最难解释的 bug。
      */
     private val command: CommandRouter.Parsed? = null,
+    /**
+     * 首屏就绪时直接给插件的 ctxJson（只用于「一打开就跑某个动作」的场景，
+     * 例如图片剪贴板把识图交给 AI 助手：{"action":{"feature":"vision","img":"x.jpg"}}）。
+     *
+     * 与 [command] 一样，属于「这一次点按」的参数，必须由发起方钉住；
+     * 面板内再点按走 [handleAction]，由插件自己决定透传什么。
+     */
+    private val initialCtx: String? = null,
 ) : InputWindow.ExtendedInputWindow<PluginPanelWindow>() {
 
     private val theme by manager.theme()
@@ -103,6 +111,8 @@ class PluginPanelWindow(
      * 所以：新动作开始前先取消上一条；上一条被取消后不再渲染（见下方 isActive 检查）。
      */
     private var renderJob: kotlinx.coroutines.Job? = null
+    /** 最近一次点按的 action JSON：WebView 登录/验证回喂时沿用，回到原面板重试 */
+    private var lastActionJson: String = ""
     /**
      * 画布卡片位图缓存：url → Bitmap。
      *
@@ -151,7 +161,17 @@ class PluginPanelWindow(
         // 铺上键盘底色，用户看到的才是「面板正在加载」而不是「输入法坏了」，
         // 窗口切换时的视觉连续性也更好。
         val container = FrameLayout(context).apply {
-            setBackgroundColor(theme.keyboardColor)
+            // 【不要在容器上再画一遍主题背景图】
+            // InputView 的 customBackground（ImageView，CENTER_CROP）已经把主题背景
+            // 从顶栏一路铺到面板底部，是整个输入法唯一的那一份背景。
+            // 这里若再设 background = theme.backgroundDrawable()，就是同一张图被
+            // 画第二次，且 Drawable 背景按容器矩形拉伸、与那层 CENTER_CROP 的裁切
+            // 不一致——用户看到的就是「顶栏一个背景、插件区又冒出一个背景」。
+            //
+            // 所以容器只负责「压暗」这一层：压暗开关关（默认）→ 完全透明，让
+            // InputView 那层背景原样透出来，与顶栏天然连续；开关开 → 半透明压暗，
+            // 盖在同一个背景之上，仍然是一张图。
+            setBackgroundColor(panelTranslucent())
         }
         // 首屏不铺任何占位。
         //
@@ -217,7 +237,11 @@ class PluginPanelWindow(
                 // 「以它为底、缺什么补什么」，所以 "{}" 与 null 对它等价；但原生插件
                 // （NativePanelHook）拿到的是原始字符串，null 与 "{}" 在那边可能是两种语义。
                 // 命令入口是本次新增的能力，只在新路径上附加，不去动老路径的入参形态。
-                val ctxJson = command?.let { commandCtx(org.json.JSONObject()).toString() }
+                val ctxJson = when {
+                    command != null -> commandCtx(org.json.JSONObject()).toString()
+                    !initialCtx.isNullOrEmpty() -> initialCtx
+                    else -> null
+                }
                 PluginHost.panelModelOf(pluginId, effQuery, ctxJson, onNetStart = { hint ->
                     // 插件要发请求了：此后十几秒不会有任何内容可渲染，把等待动画挂上。
                     // 文案来自插件自己（net 指令的 "waiting" 字段）；没写就用中性提示。
@@ -252,6 +276,8 @@ class PluginPanelWindow(
         val waiting = TextView(context).apply {
             setTag(tag)
             setTextColor(theme.keyTextColor)
+            // 【完善化】等待态铺满容器 + 统一压暗：与正文一致，不露出容器亮背景
+            setBackgroundColor(0)
             gravity = android.view.Gravity.CENTER
         }
         val startedAt = System.currentTimeMillis()
@@ -273,7 +299,13 @@ class PluginPanelWindow(
         }
         waiting.text = title
         container.removeAllViews()
-        container.addView(waiting)
+        container.addView(
+            waiting,
+            android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
         waiting.postDelayed(ticker, 1000)
     }
 
@@ -356,6 +388,7 @@ class PluginPanelWindow(
      * 参数完全由插件脚本生成，宿主只透传不解析业务字段。
      */
     private fun handleAction(container: FrameLayout, jsonParams: String, sessionCookie: String? = null) {
+        lastActionJson = jsonParams
         container.removeAllViews()
         // 点按后先不挂占位：多数动作是本地重渲染（切页、翻分组），几十毫秒就出新内容。
         // 真正要等网络的时候，插件会在发出请求的那一刻回调 onNetStart，
@@ -460,6 +493,8 @@ class PluginPanelWindow(
                 TextView(context).apply {
                     text = "面板渲染失败"
                     setTextColor(theme.keyTextColor)
+                    // 【完善化】失败态也铺满容器 + 统一压暗
+                    setBackgroundColor(0)
                     gravity = android.view.Gravity.CENTER
                 }
             } else {
@@ -543,6 +578,29 @@ class PluginPanelWindow(
                         // 【为什么是「切」而不是「叠」】收纳的作用是「一层入口」，
                         // 用户点进去就是要用那个插件；再叠一层窗口，返回时还要退两次。
                         // 这里直接替换当前面板窗口，返回即回到键盘，路径最短。
+                        // 带初始动作的插件跳转：前缀 + {"plugin":"ai-assistant","ctx":{...}}
+                        // 与 OPEN_PLUGIN 的区别只是多带一份首屏 ctx（一打开就跑某个功能，
+                        // 例如图片剪贴板把「识图」交给 AI 助手）。
+                        if (raw.startsWith(OPEN_PLUGIN_CTX_PREFIX)) {
+                            val o = runCatching {
+                                org.json.JSONObject(raw.removePrefix(OPEN_PLUGIN_CTX_PREFIX))
+                            }.getOrNull()
+                            val target = o?.optString("plugin", "").orEmpty()
+                            val ctx = o?.optJSONObject("ctx")?.toString()
+                            val canOpen = target.isNotEmpty() && PluginHost.snapshot().any {
+                                it.manifest.id == target && it.manifest.action == "panel"
+                            }
+                            if (canOpen) {
+                                windowManager.attachWindow(
+                                    PluginPanelWindow(target, initialCtx = ctx)
+                                )
+                            } else {
+                                Toast.makeText(
+                                    context, "这个插件没有面板入口", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            return@PluginPanelRenderer
+                        }
                         if (raw.startsWith(OPEN_PLUGIN_PREFIX)) {
                             val target = raw.removePrefix(OPEN_PLUGIN_PREFIX)
                             // 目标必须是「存在的面板型插件」：收纳箱可能缓存了旧 id，
@@ -663,14 +721,10 @@ class PluginPanelWindow(
                             }
                             // 重渲染（走 ACTION 无操作路径让插件读新 Cookie 后自行决定下一步）：
                             // cookie 通过 ctx.cookie 透传，插件据此判定已过验证并自动重抓。
-                            handleAction(
-                                container,
-                                org.json.JSONObject()
-                                    .put("cmd", "web")
-                                    .put("fetch", 1)
-                                    .toString(),
-                                cookie.ifEmpty { null }
-                            )
+                            // 非 web 命令（如 Pixiv 登录）沿用登录前的动作，回到原面板重试。
+                            val redo = if (lastActionJson.isNotEmpty()) lastActionJson
+                                else org.json.JSONObject().put("cmd", "web").put("fetch", 1).toString()
+                            handleAction(container, redo, cookie.ifEmpty { null })
                             return@PluginPanelRenderer
                         }
                         // TODO 表单通道（v1.6）：FORM 前缀 + JSON {"kind":"reminder"|"daily"}。
@@ -1148,11 +1202,18 @@ class PluginPanelWindow(
                     ?: TextView(context).apply {
                         text = "面板内容无效"
                         setTextColor(theme.keyTextColor)
+                        setBackgroundColor(0)
                         gravity = android.view.Gravity.CENTER
                     }
             }
             container.removeAllViews()
-            container.addView(rendered)
+            container.addView(
+                rendered,
+                android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
         }
     }
 
@@ -1724,11 +1785,19 @@ class PluginPanelWindow(
         }
         // 重渲染首屏：无 action 路径 = 功能入口屏，此时读到的 settings 已是新值
         container.removeAllViews()
-        container.addView(TextView(context).apply {
-            text = "加载中…"
-            setTextColor(theme.keyTextColor)
-            gravity = android.view.Gravity.CENTER
-        })
+        container.addView(
+            TextView(context).apply {
+                text = "加载中…"
+                setTextColor(theme.keyTextColor)
+                // 【完善化】提示态铺满容器 + 统一压暗
+                setBackgroundColor(0)
+                gravity = android.view.Gravity.CENTER
+            },
+            android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
         loadPanelAsync(container)
     }
 
@@ -1759,11 +1828,19 @@ class PluginPanelWindow(
         scope.launch {
             kotlinx.coroutines.delay(80)
             container.removeAllViews()
-            container.addView(TextView(context).apply {
-                text = "加载中…"
-                setTextColor(theme.keyTextColor)
-                gravity = android.view.Gravity.CENTER
-            })
+            container.addView(
+                TextView(context).apply {
+                    text = "加载中…"
+                    setTextColor(theme.keyTextColor)
+                    // 【完善化】提示态铺满容器 + 统一压暗
+                    setBackgroundColor(0)
+                    gravity = android.view.Gravity.CENTER
+                },
+                android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
             loadPanelAsync(container)
         }
     }
@@ -1821,11 +1898,19 @@ class PluginPanelWindow(
         }.getOrDefault("")
         // 转换含 192KB 文件读取 + 全文解析，别放主线程
         container.removeAllViews()
-        container.addView(TextView(context).apply {
-            text = "导入中…"
-            setTextColor(theme.keyTextColor)
-            gravity = android.view.Gravity.CENTER
-        })
+        container.addView(
+            TextView(context).apply {
+                text = "导入中…"
+                setTextColor(theme.keyTextColor)
+                // 【完善化】提示态铺满容器 + 统一压暗
+                setBackgroundColor(0)
+                gravity = android.view.Gravity.CENTER
+            },
+            android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 org.fcitx.fcitx5.android.plugin.RimeLuaDict.convert(
@@ -1917,11 +2002,19 @@ class PluginPanelWindow(
         }
         // 生成/识别都是 CPU 密集（大图建 RGB 数组、矩阵运算），别放主线程
         container.removeAllViews()
-        container.addView(TextView(context).apply {
-            text = if (op == "decode") "识别中…" else "生成中…"
-            setTextColor(theme.keyTextColor)
-            gravity = android.view.Gravity.CENTER
-        })
+        container.addView(
+            TextView(context).apply {
+                text = if (op == "decode") "识别中…" else "生成中…"
+                setTextColor(theme.keyTextColor)
+                // 【完善化】提示态铺满容器 + 统一压暗
+                setBackgroundColor(0)
+                gravity = android.view.Gravity.CENTER
+            },
+            android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
         scope.launch {
             val payload = withContext(Dispatchers.IO) {
                 when (op) {
@@ -2164,11 +2257,19 @@ class PluginPanelWindow(
         // reRender=false（autoStore 自动留存）时当前结果页继续渲染，不重开面板。
         if (reRender) {
             container.removeAllViews()
-            container.addView(TextView(context).apply {
-                text = "加载中…"
-                setTextColor(theme.keyTextColor)
-                gravity = android.view.Gravity.CENTER
-            })
+            container.addView(
+                TextView(context).apply {
+                    text = "加载中…"
+                    setTextColor(theme.keyTextColor)
+                    // 【完善化】提示态铺满容器 + 统一压暗
+                    setBackgroundColor(0)
+                    gravity = android.view.Gravity.CENTER
+                },
+                android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
             loadPanelAsync(container)
         }
     }
@@ -2387,6 +2488,10 @@ class PluginPanelWindow(
             }
         }
         val title = spec.optString("name", "").trim().ifBlank { "卡片" }
+        /* 【合成动画】下载原图 + 绘制位图要好几秒（多图卡片尤其慢：每张几百 KB～几 MB）。
+         * 以前这段时间界面上一点变化都没有，用户以为点空了/卡死。
+         * 和等网络一样挂上带秒表的等待提示——插件给不出文案，宿主这里说清在做什么。 */
+        if (container != null && !drawerKeepNext) showWaitingIn(container, "正在合成卡片…")
         Thread {
             fun fetch(url: String): Bitmap? {
                 // 【位图缓存】设置项改一下就重合成一次卡片，图还是那几张。
@@ -2458,6 +2563,17 @@ class PluginPanelWindow(
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density + 0.5f).toInt()
 
     /**
+     * 半透明同色相衬底：面板正文压在主题背景图上时，文字层用这个底色
+     * 既保留背景透出（压暗观感），又保证文字可读。
+     * 保留键盘色相的 alpha 全清掉，换成固定半透明黑（60%）。
+     */
+    private fun panelTranslucent(): Int =
+        if (org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                .advanced.pluginPanelBackgroundDim.getValue()
+        ) (theme.keyboardColor and 0x00FFFFFF) or 0x99000000.toInt()
+        else 0x00000000
+
+    /**
      * 把生成的图片画进面板供用户确认。
      *
      * 布局从下往上：取消/发出按钮固定底部，图片在上方居中并等比缩放。
@@ -2483,7 +2599,9 @@ class PluginPanelWindow(
         if (!keepDrawer) previewDrawerOpen = false
         val root = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.VERTICAL
-            setBackgroundColor(theme.keyboardColor)
+            // 【完善化】预览页也统一压暗：主题背景从容器铺进来，这里再压一层，
+            // 与正文（ScrollView/tabs outer 统一压暗）一致，不露出容器亮背景。
+            setBackgroundColor(0)
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         // 当前显示的那张（换色重画后会被替换）：「发出」发出去的是它，不是最初那张
@@ -2802,7 +2920,13 @@ class PluginPanelWindow(
         bar.addView(cancel, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(confirm, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(bar)
-        container.addView(root)
+        container.addView(
+            root,
+            android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
     }
 
     /** 预览确认后：位图落盘，然后走与原来一致的「直插优先、失败分享」链路。 */
@@ -5339,6 +5463,15 @@ companion object {
          * 与前缀链「互不为前缀」的前提一致（见上方各条注释里的说明）。
          */
         const val OPEN_PLUGIN_PREFIX = "\uE014OPENPLUGIN\uE014"
+
+        /**
+         * 点按 commit 前缀：跳转另一个插件面板并带上首屏 ctx（JSON）。
+         *
+         * JSON = {"plugin":"ai-assistant","ctx":{"action":{"feature":"vision","img":"x.jpg"}}}。
+         * 与 [OPEN_PLUGIN_PREFIX] 同样只做窗口切换，只是多带了一份「一打开就做什么」的入参。
+         * 图片剪贴板的「识图」走这条：识图属于 AI 助手的功能，不在本插件里重实现。
+         */
+        const val OPEN_PLUGIN_CTX_PREFIX = "\uE018OPENPLUGINCTX\uE018"
 
         /**
          * 点按 commit 前缀：以它开头（不带参数）= **把收纳的插件全部放回原处**。

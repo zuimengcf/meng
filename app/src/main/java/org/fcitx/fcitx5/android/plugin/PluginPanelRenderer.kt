@@ -493,7 +493,16 @@ class PluginPanelRenderer(
         // 这是宿主通用能力，任何插件超长列表都能滚。
         if (node.optString("type", "label") != "tabs") {
             ScrollView(ctx).apply {
-                setBackgroundColor(theme.keyboardColor)
+                // 【压暗只在窗口容器那一层做，这里不再重复】
+                // 之前每个格子/文字各带 panelTranslucent()，插件只画自己用得到的
+                // 区域 → 间隙/下半屏没被覆盖（「压暗漏一半」）。后来改成在这里铺一层，
+                // 但容器在 build194 又铺了一次同样的半透明色 → 开关开启时两层
+                // 0x99 叠在一起，比设计值更暗。
+                // 现在统一由 PluginPanelWindow 的容器负责：那一层铺满整个面板，
+                // 位置与 InputView 的背景图完全重合（同一张图，同一次裁切）。
+                // 内容层保持透明即可。
+                setBackgroundColor(0)
+                isFillViewport = true
                 addView(view)
             }
         } else {
@@ -555,8 +564,8 @@ class PluginPanelRenderer(
         tv.text = node.optString("text", "")
         tv.textSize = node.optDouble("size", 17.0).toFloat()
         tv.setTextColor(theme.keyTextColor)
-        // label 也铺统一浮层背景：避免与 grid/tabs 混排时颜色不一致
-        tv.setBackgroundColor(theme.keyboardColor)
+        // 【完善化】label 不再自带衬底：整棵树最外层（ScrollView/tabs outer）
+        // 已铺统一压暗，插件画到/没画到的区域一致；这里保持透明。
         tv.setPadding(dp(12), dp(8), dp(12), dp(8))
         // 【v1.4：label 也可点】原来只有 grid 的格子能触发 commit，于是「写完立刻退出」
         // 这类只有一个动作的面板只能画成 grid。可 grid 有 44dp 行高 + 边框，一句话提示
@@ -579,7 +588,7 @@ class PluginPanelRenderer(
         val cols = node.optInt("cols", 6).coerceIn(1, 12)
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(theme.keyboardColor)
+            // 结构层不铺纯色（见 ScrollView 注释）
         }
         // v1.3：cell 可声明 span（占几列，默认 1）。长说明文字用 span=cols 独占一整行，
         // 不再被挤进三列中的一格、折成一堆两三字的短行。
@@ -601,7 +610,7 @@ class PluginPanelRenderer(
         for (rowCells in rowGroups) {
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setBackgroundColor(theme.keyboardColor)
+                // 结构层不铺纯色
             }
             var filledCols = 0
             for ((span, cell) in rowCells) {
@@ -733,14 +742,13 @@ class PluginPanelRenderer(
                     }
                     val wvH = cell.optInt("webviewHeight", 260).coerceIn(120, 480)
                     val wv = android.webkit.WebView(ctx).apply {
+                        // WebView 内容页自己有白底，这里保持不透明即可（不能透明否则看不清页面）
                         setBackgroundColor(theme.keyboardColor)
                         // 面板高度有限：挑战页可滚动缩放，JS 必开（Turnstile 全靠 JS）
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.loadWithOverviewMode = true
                         settings.useWideViewPort = true
-                        // 只加 URL，不加任何插件数据——WebView 与插件沙箱完全隔离
-                        loadUrl(wvUrl)
                         webViewClient = object : android.webkit.WebViewClient() {
                             override fun shouldOverrideUrlLoading(
                                 view: android.webkit.WebView, request: android.webkit.WebResourceRequest
@@ -772,6 +780,11 @@ class PluginPanelRenderer(
                     row.addView(wv, LinearLayout.LayoutParams(0, dp(wvH)).apply {
                         weight = span.toFloat()
                     })
+                    // 代理覆盖是异步生效的：等它就绪再 loadUrl，否则首个请求会
+                    // 抢在 setProxyOverride 之前发出（等于没走代理）。
+                    // WebView 是独立网络栈，不认 java.net.Proxy——要单独套插件的
+                    // 代理设置（总开关/每插件三态），否则配了代理后登录页仍直连。
+                    WebViewProxy.apply(ctx, pluginId) { wv.loadUrl(wvUrl) }
                     continue
                 }
                 // v1.5 网络图片格子：{imageUrl:"https://..."}（可选 imageHeight）。
@@ -989,6 +1002,8 @@ class PluginPanelRenderer(
                     gravity = Gravity.CENTER
                     setPadding(dp(6), dp(4), dp(6), dp(4))
                     setTextColor(theme.keyTextColor)
+                    // 【完善化】文字格子不再自带衬底：整棵树最外层统一压暗，
+                    // 插件画到/没画到的区域一致，不再出现「压暗漏一半」。
                     // 行高保底：单行格子与旧行为一致（44dp），两行文本自动撑开
                     minHeight = cellHeightPx
                     setOnClickListener { commit(commitText) }
@@ -1017,22 +1032,26 @@ class PluginPanelRenderer(
         val sel = if (tabs.length() > 0) initial.coerceIn(0, tabs.length() - 1) else 0
         val outer = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(theme.keyboardColor)
+            // 【压暗只在窗口容器那一层做，这里不再重复】tabs 没有外层 ScrollView，
+            // 但容器那层本身铺满整个面板（同一张背景图、同一次裁切），tabs outer
+            // 保持透明即可，避免开关开启时两层 0x99 叠加变暗。
+            setBackgroundColor(0)
         }
         val tabBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(theme.keyboardColor)
+            // 【完善化】页签栏不再单独铺衬底：tabs outer 已铺统一压暗，
+            // 页签未选中态透出统一背景，选中态仍用激活色标识。
         }
         // 正文滚动容器：tabBar 固定顶部，body 超高时滚动（宿主通用能力）。
         // 嵌套（二级分类）时不包 ScrollView——由外层一级 tabs 的 bodyScroll 统一滚动，
         // 避免两级滚动容器嵌套导致滚动冲突。
         val bodyScroll = if (embedBody) null else ScrollView(ctx).apply {
             isFillViewport = false
-            setBackgroundColor(theme.keyboardColor)
+            // 结构层不铺纯色
         }
         val bodyContainer = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(theme.keyboardColor)
+            // 结构层不铺纯色
         }
         bodyScroll?.addView(bodyContainer)
         val bodies = mutableListOf<View>()
@@ -1083,7 +1102,8 @@ class PluginPanelRenderer(
                                 tv.setBackgroundColor(theme.genericActiveBackgroundColor)
                             } else {
                                 tv.setTextColor(theme.keyTextColor)
-                                tv.setBackgroundColor(theme.keyboardColor)
+                                // 【完善化】未选中页签不再带衬底：统一压暗由 tabs outer 负责
+                                tv.setBackgroundColor(0)
                             }
                         }
                     }
@@ -1097,7 +1117,8 @@ class PluginPanelRenderer(
                     setBackgroundColor(theme.genericActiveBackgroundColor)
                 } else {
                     setTextColor(theme.keyTextColor)
-                    setBackgroundColor(theme.keyboardColor)
+                    // 【完善化】未选中页签不再带衬底：统一压暗由 tabs outer 负责
+                    setBackgroundColor(0)
                 }
             }
             tabViews.add(tabTv)
@@ -1130,6 +1151,13 @@ class PluginPanelRenderer(
             else -> renderLabel(node)
         }
     }
+    /** 插件面板的半透明衬底：结构层透明、文字/页签用它兜底，让主题背景图透出压暗效果 */
+    private fun panelTranslucent(): Int =
+        if (org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                .advanced.pluginPanelBackgroundDim.getValue()
+        ) (theme.keyboardColor and 0x00FFFFFF) or 0x99000000.toInt()
+        else 0x00000000
+
     private fun dp(value: Int): Int =
         (value * ctx.resources.displayMetrics.density + 0.5f).toInt()
 

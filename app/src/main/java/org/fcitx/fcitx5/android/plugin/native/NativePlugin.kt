@@ -78,3 +78,30 @@ interface NativeProbeHook {
      */
     fun probe(): String?
 }
+
+/**
+ * 原生面板插件（带进度回调）。
+ *
+ * ## 为什么需要它
+ *
+ * 面板窗口有一条「等待动画」通道：[org.fcitx.fcitx5.android.input.picker.PluginPanelWindow]
+ * 的 onNetStart 回调 —— 插件一开始发网络请求就挂上带秒表的提示。
+ * 脚本插件在 net 指令循环里天然有这么一刻（"我要发请求了"）；
+ * 原生插件**自己发请求**，宿主看不见它什么时候开始等，于是那二十秒里面板是空白。
+ *
+ * 这个接口把同一件事给原生实现：调 onProgress(hint) 就等于「我开始了，文案是 hint」。
+ * 不实现它的原生插件（老四个）一行不用改 —— 它们都是毫秒级本地渲染，没有等待期。
+ *
+ * ## 为什么带默认实现
+ *
+ * 它继承 [NativePanelHook]，把两参的 panelModel 委托给三参版本（onProgress=null）。
+ * 这样插件类只需写三参那一个，宿主调用点也不必分辨两种形状。
+ */
+interface NativeProgressHook : NativePanelHook {
+    /**
+     * @param onProgress 宿主提供的进度回调；null = 无进度通道（调用方不关心）
+     */
+    fun panelModel(query: String?, ctxJson: String?, onProgress: ((String?) -> Unit)?): String?
+
+    override fun panelModel(query: String?, ctxJson: String?): String? = panelModel(query, ctxJson, null)
+}

@@ -62,6 +62,21 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "keyboard_height_percent_base",
             KeyboardHeightPercentBase.DisplayMetrics
         )
+        /**
+         * 插件面板正文压暗开关。
+         *
+         * 【为什么默认关】插件面板是插件自绘的一整棵 UI 树，压暗只是让
+         * 主题背景图在插件区域也保持一致的深色观感。但插件只画了自己
+         * 用得到的地方，压暗层盖上去会改变插件的观感（用户反馈
+         * 「压暗漏一半、插件没用的地方不生效」）。默认不压暗：背景图
+         * 在插件区域直接透出，插件自己的配色不受影响；需要时再打开。
+         */
+        val pluginPanelBackgroundDim = switch(
+            R.string.plugin_panel_background_dim,
+            "plugin_panel_background_dim",
+            false,
+            R.string.plugin_panel_background_dim_hint
+        )
     }
 
     inner class Keyboard : ManagedPreferenceCategory(R.string.virtual_keyboard, sharedPreferences) {
@@ -569,6 +584,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         var statsGroupExtra: ((androidx.preference.PreferenceCategory) -> Unit)? = null
         /** 「智能联想」分组内的API配置入口，由 SmartSettingsFragment 设置。 */
         var suggestionGroupExtra: ((androidx.preference.PreferenceCategory) -> Unit)? = null
+        /**
+         * 置顶区：说明文字之后、三大分组之前插入的条目（年度报告）。
+         * 由 SmartSettingsFragment 设置。
+         */
+        var topExtra: ((PreferenceScreen) -> Unit)? = null
 
         // 兼容既有引用（smart.statsEnabled / smart.pinyinCorrectEnabled / ...）
         val statsEnabled get() = stats.statsEnabled
@@ -604,6 +624,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
                 isSingleLineTitle = false
                 order = Int.MIN_VALUE
             })
+            // 置顶区（年度报告）：排在说明文字之后、三大分组之前。
+            topExtra?.invoke(screen)
             addGroup(R.string.smart_group_suggest, suggestion).let {
                 it.key = "smart_suggestion_group"
                 suggestionGroupExtra?.invoke(it)

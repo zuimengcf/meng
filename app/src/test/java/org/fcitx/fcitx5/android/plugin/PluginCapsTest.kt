@@ -54,11 +54,26 @@ class PluginCapsTest {
     }
 
     @Test
+    fun ttsVoicePanelPluginHasRenderer() {
+        // 【历史】这条曾经断言 tts-voice 是 action=settings、永不该有 renderer。
+        // 现在 TtsVoicePlugin 已经是 NativePanelHook + manifest action=panel（音色选择
+        // 面板是它自己的功能，宿主配置里只留开关），所以反过来钉住：它必须有 renderer。
+        // 真回归是「它又变回没有面板」= 点音色面板白屏。
+        val p = native("tts-voice")
+        assertNotNull(PluginCaps.panelRenderer(p))
+    }
+
+    @Test
     fun settingsOnlyPluginHasNoRenderer() {
-        // tts-voice 是 `action=settings`：它是宿主的配置面板，永远不该进面板路径。
-        // 如果它突然有了 renderer，说明有人给它加了 NativePanelHook——那不是加功能，
-        // 而是把「它本来就该是宿主配置」这个判断推翻了。
-        assertNull(PluginCaps.panelRenderer(native("tts-voice")))
+        // 「只做设置、没有面板」的插件：拿真正的 settings 型替身验，不靠某个具体插件现状。
+        // 否则每次有插件从 settings 升级成 panel，这里就假红一次。
+        val only = BarePlugin(
+            PluginManifest(
+                id = "settings-only", name = "SettingsOnly", version = 1, versionText = "1.0",
+                apiVersion = 5, hooks = emptyList(), type = "script", action = "settings",
+            )
+        )
+        assertNull(PluginCaps.panelRenderer(only))
     }
 
     @Test

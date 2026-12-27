@@ -111,6 +111,7 @@ dependencies {
     implementation(libs.androidx.room.paging)
     implementation(libs.androidx.startup)
     implementation(libs.androidx.viewpager2)
+    implementation(libs.androidx.webkit)
     implementation(libs.material)
     implementation(libs.lottie)
     implementation(libs.arrow.core)
@@ -159,24 +160,6 @@ configurations {
     }
 }
 
-// Rebuild the Rime addon from the checked-in static archives before every
-// Android build when any native input changes. The script reads SDK settings
-// from the environment or ../local.properties and --install updates jniLibs,
-// so stale librime.so files cannot silently be packaged.
-val buildSmartRime = tasks.register<Exec>("buildSmartRime") {
-    val root = rootProject.layout.projectDirectory
-    val prebuilt = root.dir("lib/fcitx5/src/main/cpp/prebuilt")
-    val rimeSources = root.dir("plugin/rime/src/main/cpp/fcitx5-rime")
-    inputs.file(root.file("tools/build-smart-rime.sh"))
-    inputs.dir(rimeSources)
-    inputs.dir(prebuilt)
-    inputs.files(
-        root.file("app/src/main/jniLibs/arm64-v8a/libFcitx5Core.so"),
-        root.file("app/src/main/jniLibs/arm64-v8a/libFcitx5Config.so"),
-        root.file("app/src/main/jniLibs/arm64-v8a/libFcitx5Utils.so"),
-        root.file("app/src/main/jniLibs/arm64-v8a/libc++_shared.so")
-    )
-    outputs.file(root.file("app/src/main/jniLibs/arm64-v8a/librime.so"))
-    commandLine(root.file("tools/build-smart-rime.sh").asFile.absolutePath, "--install")
-}
-tasks.named("preBuild").configure { dependsOn(buildSmartRime) }
+// NDK build removed: jniLibs ships a prebuilt librime.so and no local NDK
+// toolchain is available. To rebuild the addon natively, restore the
+// buildSmartRime task (see tools/build-smart-rime.sh, arm64-v8a only).

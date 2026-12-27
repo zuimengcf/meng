@@ -20,6 +20,8 @@ import org.fcitx.fcitx5.android.data.stats.InputStatsManager
 import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
 import org.fcitx.fcitx5.android.utils.addPreference
 import org.fcitx.fcitx5.android.utils.navigateWithAnim
+import org.fcitx.fcitx5.android.utils.RedDotPreference
+import org.fcitx.fcitx5.android.utils.setup
 import org.fcitx.fcitx5.android.utils.toast
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -109,6 +111,24 @@ class SmartSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().s
 
     private fun installExtras() {
         // 必须在 createUi 之前设置：createUi 在 onCreatePreferences 里先于 onPreferenceUiCreated 调用。
+        // 置顶区：年度报告，只在 12/28 – 次年 1/5 期间出现（时间窗见 AnnualReport.visibleYear）。
+        // 其余日子整条不生成，用户看不到一个点进去说「未开放」的死入口。
+        // 有未读时标题后面带一个小红点（见 RedDotPreference）。
+        smart.topExtra = { screen ->
+            val reportYear = AnnualReport.visibleYear(java.time.LocalDate.now())
+            if (reportYear != null) {
+                // 直接挂在屏幕最上面（说明文字之后、三大分组之前），中间不套分类标题。
+                screen.addPreference(RedDotPreference(requireContext()).apply {
+                    key = "annual_report_entry"
+                    setup(
+                        "$reportYear 年度输入报告",
+                        "这一年你写下的字，回头看看（1 月 5 日 24:00 后关闭）",
+                        null
+                    ) { navigateWithAnim(SettingsRoute.AnnualReport) }
+                    setDotVisible(AnnualReport.isUnread(requireContext()))
+                })
+            }
+        }
         smart.statsGroupExtra = { category ->
             category.addPreference(
                 R.string.smart_bundle_export,
@@ -221,6 +241,14 @@ class SmartSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().s
             .show()
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 从年度报告页退回来时，置顶条目的红点要跟着熄掉（屏幕不会自动重建）。
+        findPreference<androidx.preference.Preference>("annual_report_entry")?.let { p ->
+            (p as? RedDotPreference)?.setDotVisible(AnnualReport.isUnread(requireContext()))
+        }
+    }
+
     override fun onViewCreated(view: android.view.View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         // Preference changes rebind the row. Avoid RecyclerView cross-fading the entire
@@ -241,6 +269,7 @@ class SmartSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().s
         smart.pinyinCorrectEnabled.unregisterOnChangeListener(correctionEnabledListener)
         smart.statsGroupExtra = null
         smart.suggestionGroupExtra = null
+        smart.topExtra = null
         suggestionLimitPreference = null
         spaceCommitPreference = null
         super.onDestroyView()

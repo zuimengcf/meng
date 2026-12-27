@@ -38,7 +38,7 @@ class PluginSettingPrefs(
      * ③ 在 check_settings.py 的白名单里登记（否则打包校验会拦）。
      */
     private companion object {
-        val SUPPORTED_ACTIONS = setOf("ttsPreview")
+        val SUPPORTED_ACTIONS = setOf("ttsPreview", "webviewLogin")
     }
 
     /**
@@ -48,7 +48,7 @@ class PluginSettingPrefs(
      * 用户在这里调完参数，紧接着就想听效果。跳去别处试听再回来，
      * 调一次参数要来回两次，这个功能就等于没用。
      */
-    private fun runAction(action: String, ctx: android.content.Context) {
+    private fun runAction(action: String, ctx: android.content.Context, st: PluginSetting? = null) {
         // 【必须留痕】这个动作跨了三层：设置页点击 → 宿主动作分发 → TtsAudioCommit
         // 合成 → 播放器。任一层没接上，现象都是「点了没反应」或「走了别的路」，
         // 而设置页不会报错。logcat 里留下这一行，就能判断是「没点到」还是
@@ -67,10 +67,44 @@ class PluginSettingPrefs(
                 // 走同一个 object 的合成能力（合成不依赖 service，只有提交才依赖）。
                 org.fcitx.fcitx5.android.input.TtsAudioCommit.previewInBackground(text, ctx)
             }
+            // 「登录网站」：弹一个全屏对话框内嵌 WebView，用户在网页里登录，
+            // 登录产生的 Cookie 按 host 存进插件的 cookies.json——与插件面板
+            // 的 webviewUrl 格子走同一份存储，之后插件请求同 host 自动附带。
+            "webviewLogin" -> {
+                // 目标站点由 manifest 设置项的 defaultValue 声明（如 pixiv 登录页）
+                val url = st?.defaultValue?.takeIf { it.startsWith("http") }
+                    ?: "https://www.pixiv.net/login.php"
+                showWebviewLogin(url)
+            }
             else -> android.widget.Toast.makeText(
                 ctx, R.string.tts_action_unknown, android.widget.Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    /**
+     * 登录窗口（webviewLogin 动作）：Dialog 内嵌 WebView 打开登录页。
+     *
+     * 与插件面板的 webviewUrl 格子同一条 Cookie 链路：每次页面加载完把
+     * CookieManager 里的 Cookie 按 host 写进插件的 cookies.json，
+     * 此后插件经 NetForwarder 的同 host 请求自动附带登录态。
+     * 登录完成后用户点「完成」关闭即可，无需任何回喂协议——
+     * 设置页没有「重跑抓取」的语境，插件下次请求时自然读到新 Cookie。
+     */
+    private fun showWebviewLogin(url: String) {
+        val ctx = fragment.requireContext()
+        // 【必须开独立 Activity】AlertDialog 里的 WebView 没有输入连线，点网页输入框
+        // 系统会打印 "Ignoring showSoftInput() ... is not served" 并丢掉键盘请求，
+        // 账号密码一个字也打不出来。工程里所有要敲字的窗口都是独立 Activity
+        // （剪贴板搜索 / 主题试打 / 待办表单），这里走同一条路。
+        ctx.startActivity(
+            android.content.Intent(
+                ctx, org.fcitx.fcitx5.android.ui.main.WebviewLoginActivity::class.java
+            )
+                .putExtra(org.fcitx.fcitx5.android.ui.main.WebviewLoginActivity.EXTRA_PLUGIN_ID, pluginId)
+                .putExtra(org.fcitx.fcitx5.android.ui.main.WebviewLoginActivity.EXTRA_URL, url)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
     }
 
     /** 密钥类设置：摘要只露末四位（完整值绝不写进 summary） */
@@ -168,7 +202,7 @@ class PluginSettingPrefs(
                         ).show()
                         return@addPreferenceEx
                     }
-                    runAction(st.doAction, ctx)
+                    runAction(st.doAction, ctx, st)
                 }
             }
             // 多条目配置：插件声明字段，宿主出原生列表+编辑界面

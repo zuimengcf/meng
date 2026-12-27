@@ -39,8 +39,14 @@ class ClipImagePlugin(override val manifest: PluginManifest) : NativePlugin, Nat
         return when (op) {
             "menu" -> menuModel(name)
             "view" -> viewModel(name)
-            "share", "send", "pin", "unpin" -> menuModel(name) // 状态已变，回菜单重看
-            "del" -> homeModel()
+            "share", "send" -> menuModel(name)
+            // 置顶/取消置顶必须真的写进索引：此前这里只是重新渲染菜单，
+            // ClipImageStore.setPinned 从没被调过，图标永远不变 = 点了没反应。
+            "pin" -> { ClipImageStore.setPinned(name, true); menuModel(name) }
+            "unpin" -> { ClipImageStore.setPinned(name, false); menuModel(name) }
+            // 删除同理：旧代码只回 homeModel()，文件与索引条目一个都没动，
+            // 于是「删除」点下去图片还在——这就是「删不掉内容图片」的真因。
+            "del" -> { ClipImageStore.delete(name); homeModel() }
             "batch" -> { batch = true; selected.clear(); homeModel() }
             "leave" -> { batch = false; selected.clear(); homeModel() }
             "tog" -> {
@@ -131,6 +137,15 @@ class ClipImagePlugin(override val manifest: PluginManifest) : NativePlugin, Nat
             JSONObject().put("text", "发送")
                 .put("commit", PluginPanelRenderer.IMAGE_COMMIT_PREFIX + "images/" + im.name)
         )
+        // 识图：交给 AI 助手去做（宿主 OPEN_PLUGIN_CTX 通道跳到 ai-assistant 并跑 vision）。
+        // 本插件不重实现识图——模型、密钥、提示词都在 AI 助手那边，同一套配置才不会两处不一致。
+        cells.put(
+            JSONObject().put("text", "识图")
+                .put("commit", OPEN_PLUGIN_CTX_PREFIX + JSONObject()
+                    .put("plugin", AiConstPluginId)
+                    .put("ctx", JSONObject().put("action", JSONObject()
+                        .put("feature", "vision").put("img", im.name))))
+        )
         cells.put(
             JSONObject().put("text", "大图")
                 .put("commit", ACTION + JSONObject().put("op", "view").put("name", im.name))
@@ -189,6 +204,16 @@ class ClipImagePlugin(override val manifest: PluginManifest) : NativePlugin, Nat
 
         /** ACTION 前缀（与 PluginPanelWindow.ACTION_PREFIX 同值，走宿主重渲染通道） */
         private val ACTION = "\uE002ACTION\uE002"
+        /**
+         * 带首屏 ctx 的插件跳转前缀（与 PluginPanelWindow.OPEN_PLUGIN_CTX_PREFIX 逐字符同值）。
+         *
+         * 前缀 + {"plugin":"ai-assistant","ctx":{"action":{"feature":"vision","img":"x.jpg"}}}
+         * → 宿主切到 ai-assistant 面板并直接把这份 ctx 交给它（一打开就跑识图）。
+         * 识图是 AI 助手的能力（模型/密钥/提示词都在那边），本插件只负责把「哪张图」带过去。
+         */
+        private val OPEN_PLUGIN_CTX_PREFIX = "\uE018OPENPLUGINCTX\uE018"
+        /** AI 助手的插件 id（识图跳转的目标） */
+        private const val AiConstPluginId = "ai-assistant"
 
         /** 批量模式与已选集合：跨渲染保留（插件实例可能被重建，故放静态） */
         @Volatile

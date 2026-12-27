@@ -21,9 +21,11 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
         FreqWord::class,
         InputSession::class,
         WordAssoc::class,
-        PinyinCorrect::class
+        PinyinCorrect::class,
+        WordYearStats::class,
+        InputHourStats::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class InputStatsDatabase : RoomDatabase() {
@@ -33,7 +35,7 @@ abstract class InputStatsDatabase : RoomDatabase() {
         const val DB_NAME = "meng_stats"
 
         /** 当前数据库 schema 版本（与 [Database] 注解的 version 保持一致）。 */
-        const val CURRENT_VERSION = 3
+        const val CURRENT_VERSION = 4
 
         /** Keep corrupt stats files for recovery; never use the platform delete-on-corruption callback. */
         val PRESERVING_CORRUPTION_FACTORY: SupportSQLiteOpenHelper.Factory =
@@ -59,6 +61,30 @@ abstract class InputStatsDatabase : RoomDatabase() {
                         `key` TEXT NOT NULL, `wrong` TEXT NOT NULL, `correct` TEXT NOT NULL,
                         `type` INTEGER NOT NULL, `count` INTEGER NOT NULL,
                         `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`key`)
+                    )
+                """.trimIndent())
+            }
+        }
+
+        /**
+         * v4：年度报告用的两张新表。
+         * 纯追加（不改旧表、不动旧数据），所以升级后历史日统计/词表照旧可用。
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("""
+                    CREATE TABLE IF NOT EXISTS word_year_stats (
+                        `word` TEXT NOT NULL, `year` INTEGER NOT NULL,
+                        `count` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`word`, `year`)
+                    )
+                """.trimIndent())
+                database.execSQL("""
+                    CREATE TABLE IF NOT EXISTS input_hour_stats (
+                        `year` INTEGER NOT NULL, `hour` INTEGER NOT NULL,
+                        `chars` INTEGER NOT NULL, `commits` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`year`, `hour`)
                     )
                 """.trimIndent())
             }
