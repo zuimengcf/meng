@@ -30,7 +30,7 @@ import org.fcitx.fcitx5.android.utils.toast
  * - 导出：备份全部剪切板条目、分组、同步身份、历史与图片到 ZIP；
  * - 导入：按稳定身份和版本合并 ZIP，兼容旧数据库备份；
  * - 分组：入口统一在全屏剪切板，包含筛选和管理。
- * 同步入口已移至「管理剪切板」页内的房间同步（顶部按钮 + 右下 FAB），本页不再放置外部同步入口。
+ * 同步入口已移至「管理剪切板」页内的对等同步（顶部按钮 + 右下 FAB），本页不再放置外部同步入口。
  */
 class ClipboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().clipboard) {
 
@@ -91,6 +91,20 @@ class ClipboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance
             ctx.startActivity(
                 android.content.Intent(ctx, org.fcitx.fcitx5.android.autofill.PasswordVaultActivity::class.java)
             )
+        }
+
+        // P2-3：变动通知设置——跳系统应用通知页（里面管「剪切板局域网同步」和
+        // 「剪切板条目变动」两个渠道的开关），顺带在 Android 13+ 申请 POST_NOTIFICATIONS。
+        screen.addPreference(title = "变动通知设置", summary = "同步状态与条目变动通知的开关（含通知权限）") {
+            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 10001)
+            }
+            val intent = android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+            ctx.startActivity(intent)
         }
 
         screen.addPreference(R.string.clipboard_export) {

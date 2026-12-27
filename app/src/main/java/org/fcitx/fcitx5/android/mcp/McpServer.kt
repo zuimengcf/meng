@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardPeerSync
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncSettings
 import org.fcitx.fcitx5.android.data.smart.SmartInputControl
 import org.fcitx.fcitx5.android.data.stats.InputStatsManager
@@ -202,9 +203,13 @@ object McpServer {
                 "assocCount" to associationCount
             }
         }
-        register("room_status", "读取安全房间状态；仅返回模式、地址和端口，不返回密码或密文。", schema(), emptyMap()) { _ ->
-            val s = runCatching { ClipboardSyncSettings.readSession() }.getOrNull()
-            McpJsonRpc.buildJson { "mcpEnabled" to enabled; "active" to (s != null); if (s != null) { "mode" to s.mode; "host" to s.host; "port" to s.port } }
+        register("peer_sync_status", "读取对等同步状态：是否运行、已配对设备数与发现设备数。", schema(), emptyMap()) { _ ->
+            McpJsonRpc.buildJson {
+                "mcpEnabled" to enabled
+                "active" to ClipboardPeerSync.running
+                "pairedCount" to ClipboardPeerSync.trustedPeers().size
+                "discoveredCount" to ClipboardPeerSync.devices().size
+            }
         }
         register("smart_input_status", "读取现有智能输入 API 配置。", schema(), emptyMap()) { _ -> mapJson(SmartInputControl.getConfig()) }
         register("smart_input_configure", "按现有 SmartInputContract 校验并更新智能输入配置。", schema(Prop("patch", "object", "SmartInputApi 支持的配置字段")), mapOf("patch" to "object")) { args ->

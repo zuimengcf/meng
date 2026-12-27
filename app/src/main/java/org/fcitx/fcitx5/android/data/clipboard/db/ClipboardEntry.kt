@@ -91,3 +91,36 @@ data class ClipboardEntry(
         }
     }
 }
+
+/**
+ * 增量扫描的轻量投影（不映射到 [ClipboardEntry] 表）：一行 = 一个变更标记。
+ *
+ * 为什么不用整行内容做 token：一条剪贴板文本可能几百 KB，全表读出来再算哈希，
+ * 「增量扫描」就成了每 5 秒一次的全表扫描。这里只取各列的标量值 + 字符串列的 `LENGTH()`——
+ * LENGTH() 在 SQLite 走记录头元数据，O(1)，**不读正文**。
+ *
+ * 覆盖范围：所有同步 unit 的「廉价判别量」（标量直接比较，字符串比长度）。
+ * 已知残余盲区：**同长度换正文且不动 updatedAt** 的直接 SQL 改写——当前不存在这种路径
+ * （所有内容修改都经 `ClipboardManager` / `ClipboardPeerCollection`，必动 updatedAt；
+ * `ClipboardSizeLimits.repairOversizedRows` 截断会改长度）。
+ */
+data class ClipboardSyncTokenRow(
+    val syncId: String,
+    val deleted: Boolean,
+    val pinned: Boolean,
+    val sensitive: Boolean,
+    val sortOrder: Long,
+    val updatedAt: Long,
+    val lastModifiedBy: String,
+    val groupSyncId: String,
+    val textLength: Int,
+    /** null = imagePath IS NULL（纯文本条目），与空串区分 */
+    val imagePathLength: Int?,
+    val typeLength: Int,
+) {
+    fun token(): String = listOf(
+        updatedAt, lastModifiedBy, if (deleted) 1 else 0, if (pinned) 1 else 0,
+        if (sensitive) 1 else 0, sortOrder, groupSyncId, textLength,
+        imagePathLength ?: -1, typeLength,
+    ).joinToString(":")
+}

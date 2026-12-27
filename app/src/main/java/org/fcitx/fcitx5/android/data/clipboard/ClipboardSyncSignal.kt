@@ -25,11 +25,6 @@ object ClipboardSyncSignal {
 
     fun changed() {
         bump(); changes.trySend(Unit)
-        // 本机是主机时：任何 durable 变更（含合并对端推送）都 NOTIFY 在线客户端
-        // 立即来拉取，而不是等托底。组播+广播+已知 IP 单播三路兜底（带尾沿补发）。
-        if (ClipboardSyncServer.isRunning) {
-            ClipboardSyncServer.notifyOnlineClients()
-        }
     }
 
     /** 只唤醒本机同步循环（收到主机 NOTIFY / 长轮询发现主机有变化），不把本机数据标脏。 */

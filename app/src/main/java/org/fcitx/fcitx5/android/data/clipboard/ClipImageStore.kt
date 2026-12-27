@@ -60,8 +60,20 @@ object ClipImageStore {
 
     // ---- 索引读写 ----
 
+    /** 界面用：只列图片文件还在的条目，置顶在前 */
     @Synchronized
-    fun list(ctx: Context = appContext): List<Image> {
+    fun list(ctx: Context = appContext): List<Image> =
+        sort(readMeta(ctx).filter { fileOf(it.name, ctx).isFile })
+
+    /**
+     * 读索引里的全部条目，**不检查图片文件是否在**。
+     *
+     * 【为什么单独有这个】同步时条目与图片文件是两条路到的（元数据走集合、字节走文件夹）。
+     * 若拿 [list] 的结果去写回索引，文件还没到的那几条会被当成「文件没了」从索引里抹掉，
+     * 等文件到了也不会再出现——一次正常的同步就把对端的图删成了孤儿。
+     */
+    @Synchronized
+    fun readMeta(ctx: Context = appContext): List<Image> {
         val out = ArrayList<Image>()
         val f = indexFile(ctx)
         if (!f.isFile) return out
@@ -71,7 +83,6 @@ object ClipImageStore {
                 val o = arr.optJSONObject(i) ?: continue
                 val name = o.optString("name", "")
                 if (name.isEmpty()) continue
-                if (!fileOf(name, ctx).isFile) continue // 文件没了就不列
                 out += Image(
                     name = name,
                     ts = o.optLong("ts", 0L),
@@ -82,7 +93,24 @@ object ClipImageStore {
                 )
             }
         }
-        return sort(out)
+        return out
+    }
+
+    /** 同步用：按 name 写入（存在则替换，不存在则追加），其余条目原样保留。 */
+    @Synchronized
+    fun putMeta(im: Image, ctx: Context = appContext) {
+        val all = readMeta(ctx).toMutableList()
+        val i = all.indexOfFirst { it.name == im.name }
+        if (i >= 0) all[i] = im else all += im
+        write(ctx, all)
+    }
+
+    /** 同步用：删掉一条索引（图片文件由文件夹集合那边同步删除）。 */
+    @Synchronized
+    fun removeMeta(name: String, ctx: Context = appContext) {
+        val all = readMeta(ctx)
+        val kept = all.filterNot { it.name == name }
+        if (kept.size != all.size) write(ctx, kept)
     }
 
     /** 置顶在前，其余按时间倒序 */

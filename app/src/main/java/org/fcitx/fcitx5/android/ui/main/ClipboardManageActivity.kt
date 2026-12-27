@@ -12,16 +12,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.text.InputType
-import android.text.method.PasswordTransformationMethod
 import android.widget.TextView
 import android.widget.ScrollView
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.chip.Chip
-import com.google.android.material.textfield.TextInputLayout
-import com.google.android.material.textfield.TextInputEditText
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardGroupDialog
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardRoomForm
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -40,20 +35,15 @@ import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncState
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardFullTransferPreview
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncSnapshotSummary
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncClient
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncDiscovery
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardPeerSync
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncForegroundService
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncServer
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncSettings
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncNotifications
+import org.fcitx.fcitx5.android.data.clipboard.PluginDataSync
 import org.fcitx.fcitx5.android.data.clipboard.RimeLexiconSync
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.databinding.ActivityClipboardManageBinding
 import org.fcitx.fcitx5.android.utils.AppUtil
-import org.fcitx.fcitx5.android.utils.clipboardManager
 import org.fcitx.fcitx5.android.utils.toast
 import splitties.dimensions.dp
 import splitties.views.topPadding
@@ -86,6 +76,7 @@ class ClipboardManageActivity : AppCompatActivity() {
         override fun run() {
             refreshSyncUI()
             refreshEntriesIfChanged()
+            maybeShowIncomingPairing()
             syncUiHandler.postDelayed(this, 1000L)
         }
     }
@@ -104,18 +95,9 @@ class ClipboardManageActivity : AppCompatActivity() {
 
     private lateinit var adapter: ClipboardManageAdapter
     private lateinit var itemTouchHelper: ItemTouchHelper
-
-    /** 客户端加入的房间地址（非空=已加入，可退出） */
-    private var joinedAddress: String = ""
-    private var joinedPassword: String = ""
-
     /** 列表排序模式：0=最新在上（时间倒序） 1=置顶优先 2=自定义拖拽顺序 */
     private var sortMode = 0
 
-    /** 房间默认端口（冷门，避免与常见服务撞车）。 */
-    private companion object {
-        const val DEFAULT_SYNC_PORT = ClipboardRoomForm.DEFAULT_PORT
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -219,9 +201,10 @@ class ClipboardManageActivity : AppCompatActivity() {
         // 顶部同步按钮：点击弹出同步操作菜单
         binding.clipboardManageSync.setOnClickListener { showSyncMenu() }
 
-        // 右下角悬浮按钮：弹出操作菜单（同步一次 / 排序方式 / 跳到底部）
+        // 右下角悬浮按钮 = 直接同步一次（用户预期就是「点一下同步」）。
+        // 对等同步还没开时才弹菜单，那里才有「开启对等同步 / 配对设备」的入口。
         binding.clipboardManageFab.setOnClickListener {
-            if (ClipboardSyncClient.joinedRoom.isNotEmpty()) doSyncOnce() else showSyncMenu()
+            if (ClipboardPeerSync.running) syncAllPeers() else showSyncMenu()
         }
         binding.clipboardRoomCard.setOnClickListener { showSyncMenu() }
         binding.clipboardManageGroups.visibility = View.GONE
@@ -234,61 +217,44 @@ class ClipboardManageActivity : AppCompatActivity() {
         }
     }
 
-    private fun roomMode() = when {
-        ClipboardSyncServer.isRunning -> "host"
-        ClipboardSyncClient.joinedRoom.isNotEmpty() -> "client"
-        else -> "idle"
-    }
+    private fun peerMode(): String = if (ClipboardPeerSync.running) "peer" else "idle"
 
-    private fun roomAddress(): String = if (ClipboardSyncServer.isRunning)
-        "http://${ClipboardSyncServer.localAddress}:${ClipboardSyncServer.port}" else ClipboardSyncClient.joinedRoom
+    private fun peerStatus(): String = if (ClipboardPeerSync.running) {
+        val paired = ClipboardPeerSync.trustedPeers().size
+        val found = ClipboardPeerSync.devices().size
+        "对等同步已开启 · 已配对 $paired 台 · 发现 $found 台"
+    } else "未开启对等同步"
 
-    private fun roomStatus(): String = when (roomMode()) {
-        "host" -> "本机房间已开启 · ${ClipboardSyncServer.onlineClientCount} 台设备在线"
-        "client" -> if (ClipboardSyncClient.isConnected)
-            "已连接房间 · ${ClipboardSyncClient.connectedDeviceCount} 台其他设备在线" else "连接失败 · 主机不可达或已离线 · 自动重试中"
-        else -> "未连接同步房间"
-    }
-
-    private fun roomDetail(): String = when (roomMode()) {
-        "host" -> roomAddress() + if (ClipboardSyncServer.localAddress == "127.0.0.1")
-            "\n未检测到局域网地址，请连接 Wi-Fi 后重新创建。" else "\n在线设备自动同步；修改端口或密码需先关闭房间。"
-        "client" -> roomAddress() + run {
-            val error = ClipboardSyncClient.lastSyncError
-            val notice = ClipboardSyncClient.lastSyncNotice
-            when {
-                error != null -> "\n同步提示：${error.take(160)}\n请检查同一网络、房间密码及两端版本。"
-                notice != null -> "\n同步提示：${notice.take(160)}"
-                else -> "\n文字、图片和分组会自动同步，断线后自动重连。"
-            }
-        }
-        else -> "同一局域网内创建或加入房间，自动同步文字、图片和分组。"
-    }
+    private fun peerDetail(): String = if (ClipboardPeerSync.running) {
+        val me = ClipboardPeerSync.node?.deviceId?.take(12) ?: ""
+        "本机 ID：$me\n" +
+            "与同一局域网内的设备配对后自动双向同步；\n" +
+            "配对靠 6 位校验码，两端一致即完成。"
+    } else "同一局域网内开启对等同步，和任意设备配对后双向同步文字与图片。"
 
     private fun refreshSyncUI() {
         updateAdvancedTitle()
-        binding.clipboardManageSync.text = "房间同步"
-        binding.clipboardRoomStatus.text = if (syncing) "正在同步…" else roomStatus()
-        binding.clipboardRoomDetail.text = roomDetail()
-        binding.clipboardManageFab.contentDescription = if (ClipboardSyncClient.joinedRoom.isNotEmpty()) "立即同步" else "房间同步操作"
+        binding.clipboardManageSync.text = "对等同步"
+        binding.clipboardRoomStatus.text = if (syncing) "正在同步…" else peerStatus()
+        binding.clipboardRoomDetail.text = peerDetail()
+        binding.clipboardManageFab.contentDescription = if (syncing) "同步进行中" else "立即同步"
         binding.clipboardManageFab.isEnabled = !syncing
         if (roomDialog?.isShowing == true) {
-            if (roomDialogMode != roomMode()) { roomDialog?.dismiss(); showSyncMenu() }
-            else roomDialogStatus?.text = roomStatus() + "\n\n" + roomDetail()
+            roomDialogStatus?.text = peerStatus() + "\n\n" + peerDetail()
         }
     }
 
-    /** Room controls use explicit callbacks rather than matching translated menu text. */
+    /** 对等同步控制：设备发现 + 配对 + 立即同步。 */
     private fun showSyncMenu() {
         if (roomDialog?.isShowing == true) return
         val content = formContent()
         val status = TextView(this).apply {
-            text = roomStatus() + "\n\n" + roomDetail()
+            text = peerStatus() + "\n\n" + peerDetail()
             setTextIsSelectable(true)
             setPadding(0, dp(8), 0, dp(12))
         }
         content.addView(status)
-        val dialog = AlertDialog.Builder(this).setTitle("房间同步")
+        val dialog = AlertDialog.Builder(this).setTitle("对等同步")
             .setView(scrollContent(content)).setNegativeButton("收起", null).create()
         fun action(label: String, callback: () -> Unit) {
             content.addView(com.google.android.material.button.MaterialButton(this).apply {
@@ -296,60 +262,198 @@ class ClipboardManageActivity : AppCompatActivity() {
                 setOnClickListener { dialog.dismiss(); callback() }
             })
         }
-        when (roomMode()) {
-            "host" -> {
-                action(if (ClipboardSyncServer.onlineClientCount == 0) "立即同步（无在线设备）" else "立即同步") {
-                    ClipboardSyncServer.requestKickAll()
-                    toast(if (ClipboardSyncServer.onlineClientCount == 0) "当前没有在线客户端，对方在线时请再点一次"
-                        else "已请求 ${ClipboardSyncServer.onlineClientCount} 台设备立即同步，约 1 秒内开始")
-                }
-                action("复制房间地址") { setSyncClipboard(roomAddress()); toast("已复制房间地址，密码请单独告知对方") }
-                action("关闭本机房间") { confirmLeaveRoom(true) }
+        val lexOn = RimeLexiconSync.enabled
+        action(if (lexOn) "用户词库同步：已开启 · ${lexiconStatus()}" else "用户词库同步：已关闭") { toggleLexiconSync() }
+        if (lexOn && ClipboardPeerSync.running) action("立即同步词库") { doLexiconSync() }
+        action("词库自动同步间隔：${lexiconAutoIntervalLabel()}") { pickLexiconAutoInterval() }
+        action("插件数据同步（${PluginDataSync.enabledPlugins(this).size} 个已开启）") { showPluginDataSyncDialog() }
+        if (ClipboardPeerSync.running) {
+            action(if (syncing) "同步进行中" else "立即同步全部已配对设备") { syncAllPeers() }
+            val pending = pendingPairingCount()
+            action(if (pending > 0) "配对请求（$pending 个待确认）" else "配对 / 管理设备") { showPeerList() }
+            action("关闭对等同步") {
+                ClipboardPeerSync.stop()
+                ClipboardSyncForegroundService.requestStop(this@ClipboardManageActivity)
+                refreshSyncUI()
             }
-            "client" -> {
-                action(if (syncing) "同步进行中" else "立即同步") { doSyncOnce() }
-                action("全量上传 · 覆盖主机") { previewFullTransfer(upload = true) }
-                action("全量下载 · 覆盖本机") { previewFullTransfer(upload = false) }
-                action("复制房间地址") { setSyncClipboard(roomAddress()); toast("已复制房间地址") }
-                action("退出当前房间") { confirmLeaveRoom(false) }
+        } else {
+            action("开启对等同步") {
+                ClipboardPeerSync.onDevices = { runOnUiThread { refreshSyncUI() } }
+                ClipboardPeerSync.start(this@ClipboardManageActivity)
+                ClipboardSyncForegroundService.start(this@ClipboardManageActivity)
+                refreshSyncUI()
             }
-            else -> {
-                action("创建房间 · 本机作为主机") { promptOpenRoom() }
-                action("加入房间 · 连接其他设备") { promptJoinRoom() }
-            }
-        }
-        if (roomMode() == "host" || roomMode() == "client") {
-            val lexOn = RimeLexiconSync.enabled
-            action(if (lexOn) "用户词库同步：已开启 · ${lexiconStatus()}" else "用户词库同步：已关闭") { toggleLexiconSync() }
-            if (roomMode() == "client" && lexOn) action("立即同步词库") { doLexiconSync() }
-            // 本机设置：只约束本机作为客户端发起自动词库同步的频率，不参与主机协商；开关关闭时也可预先设置
-            action("词库自动同步间隔：${lexiconAutoIntervalLabel()}") { pickLexiconAutoInterval() }
         }
         action("同步历史与恢复") { showSyncHistory() }
         action("最近同步结果") { showLatestSyncResult() }
         action("剪切板操作日志") { showOperationLog() }
-        action("变动通知设置") {
-            if (android.os.Build.VERSION.SDK_INT >= 33 && androidx.core.content.ContextCompat.checkSelfPermission(this,
-                    android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                androidx.core.app.ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 421)
-            } else if (android.os.Build.VERSION.SDK_INT >= 26) {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
-            } else {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    android.net.Uri.parse("package:$packageName")))
-            }
-        }
         content.addView(TextView(this).apply {
-            text = "仅向可信设备提供地址和密码。加入后会双向合并剪切板及分组，删除和修改也会传播。退出不会删除本地内容。"
+            text = "同一局域网内的设备：一方点「配对」→ 两端 6 位码一致即互相信任 → 之后双向同步文字与删除。无主从、无房间。"
             setPadding(0, dp(12), 0, dp(8))
             textSize = 13f
         })
         roomDialog = dialog
         roomDialogStatus = status
-        roomDialogMode = roomMode()
         dialog.setOnDismissListener { if (roomDialog === dialog) { roomDialog = null; roomDialogStatus = null } }
         dialog.show()
+    }
+
+    /** 已发现的设备列表：可配对 / 取消配对 / 单独同步。 */
+    private fun showPeerList() {
+        val found = ClipboardPeerSync.devices()
+        val paired = ClipboardPeerSync.trustedPeers()
+        val pairedIds = paired.map { it.deviceId }.toSet()
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        for (d in found) {
+            val tag = if (d.deviceId in pairedIds) "已配对" else "未配对"
+            val label = "${d.alias.ifBlank { d.deviceId.take(8) }} · $tag · ${d.host}:${d.port}"
+            items += label to {
+                if (d.deviceId in pairedIds) {
+                    AlertDialog.Builder(this).setTitle(d.alias)
+                        .setMessage("设备 ID：${d.deviceId}\n指纹：${d.fingerprint.take(32)}…")
+                        .setPositiveButton("立即同步") { _, _ -> syncWithPeer(d.deviceId, d.baseUrl) }
+                        .setNeutralButton("取消配对") { _, _ -> ClipboardPeerSync.unpair(d.deviceId); refreshSyncUI() }
+                        .setNegativeButton("关闭", null).show()
+                } else {
+                    requestPairing(d.baseUrl)
+                }
+            }
+        }
+        if (items.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("设备")
+                .setMessage("未发现局域网内设备。请确认两台设备连接同一 Wi-Fi，且都已开启对等同步。")
+                .setPositiveButton("关闭", null).show()
+            return
+        }
+        val labels = items.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("设备（${items.size}）")
+            .setItems(labels) { _, i -> items[i].second() }
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("手动输入 IP") { _, _ -> promptManualPair() }
+            .show()
+    }
+    /** P2-5：组播被路由器隔离时的兜底——手填「IP:端口」直接向该地址发起配对。 */
+    private fun promptManualPair() {
+        val input = android.widget.EditText(this).apply {
+            hint = "例如 192.168.1.23 （端口默认 ${ClipboardPeerSync.DEFAULT_PORT}）"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this).setTitle("手动配对")
+            .setMessage("对端设备需已开启对等同步。输入对端 IP（组播被路由器隔离时用）。")
+            .setView(input)
+            .setPositiveButton("配对") { _, _ ->
+                val raw = input.text.toString().trim()
+                val (host, port) = if (raw.contains(':')) {
+                    raw.substringBeforeLast(':') to raw.substringAfterLast(':').toIntOrNull()
+                } else raw to null
+                if (host.isEmpty()) { toast("请输入 IP 地址"); return@setPositiveButton }
+                requestPairing("http://$host:${port ?: ClipboardPeerSync.DEFAULT_PORT}")
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    // ---------------- 配对：发起 / 被发起 ----------------
+
+    /**
+     * 向对端发起配对。
+     *
+     * 【必须在 IO 线程】localsync 走的是裸 Socket，Android 在主线程里会直接抛
+     * NetworkOnMainThreadException；以前这里同步调用 startPairing，异常被 runCatching 吞掉
+     * 后返回 null，用户看到的就是「配对发起失败」。
+     */
+    private fun requestPairing(baseUrl: String) {
+        toast("正在配对…")
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { ClipboardPeerSync.startPairing(baseUrl) }
+            val p = r
+            if (p == null) {
+                toast("配对发起失败（对端不可达或版本不一致）")
+                return@launch
+            }
+            AlertDialog.Builder(this@ClipboardManageActivity).setTitle("配对校验码")
+                .setMessage("请确认对端显示的 6 位码与此一致：\n\n${p.code}\n\n" +
+                    "对端：${p.peerName} (${p.fingerprint.take(16)}…)\n\n" +
+                    "对了之后，请在对端也点一次「一致，信任」——两端都确认才能同步。")
+                .setPositiveButton("一致，信任") { _, _ ->
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            ClipboardPeerSync.confirmPairing(p.peerId, acceptKeyChange = false) != null
+                        }
+                        toast(if (ok) "本机已信任对端；请在对端也确认" else "确认失败（身份密钥已变化）")
+                        refreshSyncUI()
+                    }
+                }
+                .setNegativeButton("取消", null).show()
+        }
+    }
+
+    /** 正在显示的配对请求框对应的 peerId（防止 1 秒轮询反复弹同一个框）。 */
+    private var pairingDialogPeerId: String? = null
+
+    /** 对端发起的配对请求确认框（本机是「被配对」的一侧）。 */
+    private fun showIncomingPairing(p: io.localsync.crypto.PendingPairing) {
+        if (isFinishing || isDestroyed) return
+        pairingDialogPeerId = p.peerId
+        val changed = p.keyChanged
+        val dialog = AlertDialog.Builder(this).setTitle("有设备请求配对")
+            .setMessage("${p.peerName.ifBlank { p.peerId.take(8) }} 请求与这台设备配对。\n\n" +
+                "请确认对方屏幕上显示的 6 位码与此一致：\n\n${p.code}\n\n" +
+                "指纹：${p.fingerprint.take(16)}…" +
+                (if (changed) "\n\n⚠ 这台设备的身份密钥和上次不同。" else ""))
+            .setPositiveButton("一致，信任") { _, _ ->
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        ClipboardPeerSync.confirmPairing(p.peerId, acceptKeyChange = changed) != null
+                    }
+                    toast(if (ok) "已配对" else "确认失败，请重试")
+                    refreshSyncUI()
+                }
+            }
+            .setNegativeButton("拒绝") { _, _ -> ClipboardPeerSync.rejectPairing(p.peerId) }
+            .setCancelable(false)
+            .create()
+        dialog.setOnDismissListener {
+            if (pairingDialogPeerId == p.peerId) pairingDialogPeerId = null
+        }
+        dialog.show()
+    }
+
+    /** 页面存活期间每秒钟看一眼有没有新的配对请求。 */
+    private fun maybeShowIncomingPairing() {
+        if (isFinishing || isDestroyed || pairingDialogPeerId != null) return
+        val p = ClipboardPeerSync.pendingIncoming().firstOrNull() ?: return
+        showIncomingPairing(p)
+    }
+
+    /** 待确认的配对请求数量（显示在菜单里，让用户知道有人在等）。 */
+    private fun pendingPairingCount(): Int = ClipboardPeerSync.pendingIncoming().size
+
+    private fun syncAllPeers() {
+        if (syncing) { toast("同步正在进行，请稍候"); return }
+        syncing = true
+        refreshSyncUI()
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { ClipboardPeerSync.syncAll() }
+            val ok = r.count { it.second.isSuccess }
+            when {
+                r.isEmpty() -> toast("还没有已配对的设备，先在菜单里配对")
+                else -> toast("同步完成：$ok/${r.size} 台设备")
+            }
+            syncing = false
+            refreshSyncUI()
+        }
+    }
+
+    private fun syncWithPeer(peerId: String, baseUrl: String) {
+        if (syncing) { toast("同步正在进行，请稍候"); return }
+        syncing = true
+        refreshSyncUI()
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { ClipboardPeerSync.syncWith(peerId, baseUrl) }
+            toast(if (r.isSuccess) "同步完成" else "同步失败：${r.exceptionOrNull()?.message?.take(60)}")
+            syncing = false
+            refreshSyncUI()
+        }
     }
 
     private fun lexiconStatus(): String {
@@ -378,11 +482,10 @@ class ClipboardManageActivity : AppCompatActivity() {
         // 说明：部分 ROM（EMUI 等）AlertDialog 同时用 setMessage + setItems 时列表不渲染，
         // 改为自定义 View：说明 TextView + ListView，保证档位列表可见可点。
         val pad = (resources.displayMetrics.density * 16).toInt()
-        val box = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
-        box.addView(android.widget.TextView(this).apply {
-            text = "两次自动词库同步的最小间隔（本机设置，不与主机协商）。" +
-                "词库检查跟随剪切板同步周期，实际频率不会高于剪切板同步频率。" +
-                "手动「立即同步词库」不受此限制。当前：${lexiconAutoIntervalLabel()}"
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(TextView(this).apply {
+            text = "两次自动词库同步的最小间隔（本机设置，不与对端协商）。" +
+                "实际频率不会高于对端同步频率；手动「立即同步词库」不受此限制。当前：${lexiconAutoIntervalLabel()}"
             setPadding(pad, pad / 2, pad, pad / 2)
         })
         val list = android.widget.ListView(this)
@@ -406,7 +509,7 @@ class ClipboardManageActivity : AppCompatActivity() {
     }
 
     private fun promptCustomInterval() {
-        val input = android.widget.EditText(this).apply {
+        val input = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             hint = "${RimeLexiconSync.MIN_AUTO_INTERVAL_MIN}-${RimeLexiconSync.MAX_AUTO_INTERVAL_MIN} 分钟"
             setText(RimeLexiconSync.autoIntervalMin().toString())
@@ -426,103 +529,93 @@ class ClipboardManageActivity : AppCompatActivity() {
             .setNegativeButton(android.R.string.cancel, null).show()
     }
 
+    /** 词库开关：切换后把新的过滤规则推给节点（关闭 = 整棵 sync/ 目录不共享也不落地）。 */
     private fun toggleLexiconSync() {
         if (RimeLexiconSync.enabled) {
             RimeLexiconSync.enabled = false
+            ClipboardPeerSync.applyLexiconFilters()
             toast("已关闭用户词库同步（已同步的词保留在本机）")
             return
         }
         AlertDialog.Builder(this).setTitle("开启用户词库同步？")
-            .setMessage("会在房间内交换 Rime 用户词库快照，由 Rime 自动合并词频，不会互相覆盖。主机和客户端都需要开启。" +
+            .setMessage("会把 Rime 的 sync/ 目录（只限 *.userdb.txt 与 custom_phrase.dict.yaml）随对等同步搬运，" +
+                "由 Rime 自己合并词频，不会互相覆盖。两端都需要开启。" +
                 "合并只在键盘收起时进行。建议先在两台设备上点一次「立即同步词库」核对结果，再长期使用。")
             .setPositiveButton("开启") { _, _ ->
                 RimeLexiconSync.enabled = true
                 RimeLexiconSync.resetAutoAttempt()
-                toast(if (roomMode() == "client") "已开启，可点「立即同步词库」" else "已开启，客户端下次同步时会交换词库")
+                ClipboardPeerSync.applyLexiconFilters()
+                toast("已开启，可点「立即同步词库」")
             }
             .setNegativeButton(android.R.string.cancel, null).show()
     }
 
+    /**
+     * 插件数据同步设置：列出已安装插件（原生 + 外部），逐个开关。
+     *
+     * 同步的是插件目录里的「用户数据」（图片剪贴板的 index + images、脚本插件的 store.json …），
+     * 不是插件本体（manifest.json / plugin.js / 词典等由 .meng 包装的东西）。
+     */
+    private fun showPluginDataSyncDialog() {
+        val plugins = withContextPluginList()
+        if (plugins.isEmpty()) { toast("还没有安装任何插件"); return }
+        val enabled = PluginDataSync.enabledPlugins(this)
+        val labels = plugins.map { (id, name) ->
+            (if (id in enabled) "✅ " else "☐ ") + name
+        }.toTypedArray()
+        val checked = plugins.map { it.first in enabled }.toBooleanArray()
+        AlertDialog.Builder(this)
+            .setTitle("插件数据同步")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                val (id, name) = plugins[which]
+                PluginDataSync.setEnabled(id, isChecked, this)
+                ClipboardPeerSync.applyPluginDataSync(id, isChecked, this)
+                toast(if (isChecked) "已开启「$name」的数据同步" else "已关闭「$name」的数据同步")
+            }
+            .setPositiveButton("完成") { _, _ ->
+                // 关闭的插件退回 OFF 过滤，开启的补齐规则（toggle 里已即时生效，这里兜一次）
+                ClipboardPeerSync.node?.let { PluginDataSync.applyFilters(it, this) }
+                if (roomDialog?.isShowing == true) { roomDialog?.dismiss(); showSyncMenu() }
+            }
+            .setMessage("只同步插件自己的用户数据（图片、索引、store.json 等），不同步插件本体。\n" +
+                "关闭后该插件的目录不再与本机之外交换内容。")
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 已装插件列表（id 到显示名）。读取失败时返回空表。 */
+    private fun withContextPluginList(): List<Pair<String, String>> = runCatching {
+        org.fcitx.fcitx5.android.plugin.PluginHost.snapshot().map { it.manifest.id to it.manifest.name }
+    }.getOrDefault(emptyList())
+
+    /** 手动同步词库：先让 Rime 导出本机快照，再与已配对设备同步，最后等对端快照回来后再合并。 */
     private fun doLexiconSync() {
+        if (!ClipboardPeerSync.running) { toast("请先开启对等同步"); return }
+        val peers = ClipboardPeerSync.trustedPeers()
+        if (peers.isEmpty()) { toast("还没有已配对的设备"); return }
         toast("正在同步词库…")
         scope.launch {
-            val r = runCatching { withContext(Dispatchers.IO) { ClipboardSyncClient.lexiconSyncOnce() } }
-            r.onSuccess {
-                toast(when {
-                    it.downloaded == 0 && it.uploaded == 0 -> "词库已是最新"
-                    it.downloaded > 0 && !it.merged -> "已收到 ${it.downloaded} 份、上传 ${it.uploaded} 份，键盘收起后自动合并"
-                    else -> "词库同步完成：收到 ${it.downloaded} 份、上传 ${it.uploaded} 份"
-                })
-            }.onFailure { toast("词库同步失败：${it.message ?: it.javaClass.simpleName}") }
-        }
-    }
-
-    private fun summaryLine(label: String, summary: ClipboardSyncSnapshotSummary): String =
-        "$label：${summary.entries} 条有效内容（图片 ${summary.images}），${summary.deletedEntries} 条删除标记，${summary.groups} 个分组"
-
-    private fun previewFullTransfer(upload: Boolean) {
-        if (syncing) { toast("同步正在进行，请稍候"); return }
-        val address = ClipboardSyncClient.joinedRoom.ifBlank { joinedAddress }
-        val password = ClipboardSyncClient.joinedRoomPassword.ifBlank { joinedPassword }
-        if (address.isBlank() || password.isBlank()) { toast("请先加入同步房间"); return }
-        syncing = true
-        refreshSyncUI()
-        binding.clipboardSyncProgress.visibility = View.VISIBLE
-        binding.clipboardSyncProgress.progress = 15
-        scope.launch {
-            val preview = runCatching {
-                withContext(Dispatchers.IO) { ClipboardSyncClient.previewFullTransfer(address, password) }
-            }
-            binding.clipboardSyncProgress.visibility = View.GONE
-            syncing = false
-            refreshSyncUI()
-            val value = preview.getOrElse { toast("无法预览：${it.message ?: "连接失败"}"); return@launch }
-            val source = if (upload) value.local else value.remote
-            val target = if (upload) value.remote else value.local
-            val sourceName = if (upload) "本机" else "房间主机"
-            val targetName = if (upload) "房间主机" else "本机"
-            val title = if (upload) "上传并覆盖主机" else "下载并覆盖本机"
-            val message = buildString {
-                append(summaryLine(sourceName, source)).append('\n')
-                append(summaryLine(targetName, target)).append("\n\n")
-                append("这会让").append(targetName).append("按").append(sourceName).append("的完整内容替换。目标端独有的条目按同步删除规则处理；可能送达或已共享的内容保留 7 天可恢复，并保留防复活删除标记。")
-                append("\n\n只有确认后才会开始。如果预览后任一端有变化，覆盖会自动取消，需重新预览。")
-            }
-            AlertDialog.Builder(this@ClipboardManageActivity).setTitle(title)
-                .setMessage(message).setNegativeButton("取消", null)
-                .setPositiveButton("确认覆盖") { _, _ -> runFullTransfer(upload, value, address, password) }
-                .show()
-        }
-    }
-
-    private fun runFullTransfer(upload: Boolean, preview: ClipboardFullTransferPreview, address: String, password: String) {
-        if (syncing) { toast("同步正在进行，请稍候"); return }
-        syncing = true
-        refreshSyncUI()
-        binding.clipboardSyncProgress.visibility = View.VISIBLE
-        binding.clipboardSyncProgress.progress = 30
-        scope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    if (upload) ClipboardSyncClient.uploadFullSnapshot(preview, address, password)
-                    else ClipboardSyncClient.downloadFullSnapshot(preview, address, password)
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    RimeLexiconSync.prepare()?.let { return@runCatching "prep: $it" }
+                    if (!RimeLexiconSync.mergeAndExport()) return@runCatching "键盘显示中，词库合并已推迟到键盘收起后"
+                    val synced = ClipboardPeerSync.syncAll()
+                    val ok = synced.count { it.second.isSuccess }
+                    if (ok == 0) "对端同步失败：${synced.firstOrNull()?.second?.exceptionOrNull()?.message?.take(40) ?: "无响应"}"
+                    else "词库同步完成（$ok/${synced.size} 台设备）"
                 }
             }
-            binding.clipboardSyncProgress.progress = 100
-            binding.clipboardSyncProgress.visibility = View.GONE
-            syncing = false
+            r.onSuccess { toast(it) }.onFailure { toast("词库同步失败：${it.message ?: it.javaClass.simpleName}") }
             refreshSyncUI()
-            result.onSuccess { stats ->
-                loadEntries()
-                AlertDialog.Builder(this@ClipboardManageActivity)
-                    .setTitle(if (upload) "已全量上传并覆盖主机" else "已全量下载并覆盖本机")
-                    .setMessage("覆盖完成。目标端现在有 ${stats.totalAfter} 条有效内容；两端之后继续正常双向同步。")
-                    .setPositiveButton("知道了", null).show()
-            }.onFailure { error ->
-                toast("全量覆盖未完成：${error.message ?: "同步失败"}。请刷新查看两端当前内容。")
-            }
         }
     }
+
+
+
+
+
+
+
 
     private fun showOperationLog() {
         scope.launch {
@@ -531,8 +624,8 @@ class ClipboardManageActivity : AppCompatActivity() {
             }
             val format = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault())
             val message = buildString {
-                append("仅记录动作、时间和数量，不记录正文、图片、分组名或房间凭据。日志保留 30 天，最多 1000 条。\n\n")
-                append("删除内容默认可恢复 7 天；到期清除正文与图片，仅留同步删除标记。应用运行时每小时检查，关闭后下次启动补清理。\n\n")
+                append("仅记录动作、时间和数量，不记录正文、图片或分组名。日志保留 30 天，最多 1000 条。\n\n")
+                append("删除内容默认可恢复 7 天；到期清除正文与图片，仅留同步删除标记。\n\n")
                 if (rows.isEmpty()) append("暂无操作记录（升级前操作不追溯）")
                 rows.forEach { row ->
                     append(format.format(java.util.Date(row.timestamp))).append("  ")
@@ -552,27 +645,15 @@ class ClipboardManageActivity : AppCompatActivity() {
                     AlertDialog.Builder(this@ClipboardManageActivity).setTitle("清空操作日志？")
                         .setMessage("仅清空此设备的操作记录，不删除剪切板内容，不影响同步。")
                         .setNegativeButton("取消", null).setPositiveButton("清空") { _, _ ->
-                            scope.launch { withContext(Dispatchers.IO) {
-                                org.fcitx.fcitx5.android.data.clipboard.ClipboardAuditLog.clear()
-                            }; toast("操作日志已清空") }
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    org.fcitx.fcitx5.android.data.clipboard.ClipboardAuditLog.clear()
+                                }
+                                toast("操作日志已清空")
+                            }
                         }.show()
                 }.show()
         }
-    }
-
-    private fun confirmLeaveRoom(host: Boolean) {
-        AlertDialog.Builder(this).setTitle(if (host) "关闭本机房间？" else "退出当前房间？")
-            .setMessage(if (host) "其他设备会断开连接。本机剪切板和分组都会保留。" else "将停止自动同步，本机剪切板和分组都会保留。")
-            .setPositiveButton(if (host) "关闭房间" else "退出房间") { _, _ ->
-                if (host) stopRoom() else {
-                    joinedAddress = ""; joinedPassword = ""
-                    ClipboardSyncClient.leaveRoom()
-                    runCatching { ClipboardSyncSettings.clearMode() }
-                    ClipboardSyncForegroundService.requestStop(this)
-                    toast("已退出房间")
-                    refreshSyncUI()
-                }
-            }.setNegativeButton(android.R.string.cancel, null).show()
     }
 
     private fun showLatestSyncResult() {
@@ -942,9 +1023,6 @@ class ClipboardManageActivity : AppCompatActivity() {
     }
 
 
-    private fun setSyncClipboard(text: String) {
-        clipboardManager.setPrimaryClip(ClipData.newPlainText("clipboard sync addr", text))
-    }
 
     private fun formContent() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -953,282 +1031,12 @@ class ClipboardManageActivity : AppCompatActivity() {
 
     private fun scrollContent(content: LinearLayout) = ScrollView(this).apply { addView(content) }
 
-    private fun field(content: LinearLayout, label: String, value: String = "", password: Boolean = false,
-                      number: Boolean = false, helper: String? = null): Pair<TextInputLayout, TextInputEditText> {
-        val box = TextInputLayout(this).apply {
-            hint = label
-            helperText = helper
-            if (password) endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
-        }
-        val input = TextInputEditText(box.context).apply {
-            inputType = when {
-                password -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                number -> InputType.TYPE_CLASS_NUMBER
-                else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            }
-            setSingleLine(true)
-            if (password) transformationMethod = PasswordTransformationMethod.getInstance()
-            setText(value)
-            if (password) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        }
-        box.addView(input)
-        content.addView(box, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-        input.addTextChangedListener { box.error = null }
-        return box to input
-    }
 
-    private fun formInfo(content: LinearLayout, message: String): TextView = TextView(this).apply {
-        text = message
-        setPadding(0, dp(8), 0, dp(12))
-        content.addView(this)
-    }
 
-    private fun promptOpenRoom() {
-        if (roomMode() != "idle") { showSyncMenu(); return }
-        val content = formContent()
-        val info = formInfo(content, "本机作为主机。其他设备连接同一 Wi-Fi 或局域网后，使用房间地址和密码加入；双方内容将自动合并。")
-        val (portBox, portInput) = field(content, "监听端口", pagePrefs.getInt("hostPort", DEFAULT_SYNC_PORT).toString(),
-            number = true, helper = "范围 1024–65535，默认 $DEFAULT_SYNC_PORT")
-        val (pwdBox, pwdInput) = field(content, "房间密码", ClipboardSyncSettings.getDefaultPassword().orEmpty(),
-            password = true, helper = "至少 8 个字符；使用系统密钥加密保存，下次创建可复用")
-        val dialog = AlertDialog.Builder(this).setTitle("创建同步房间").setView(scrollContent(content))
-            .setPositiveButton("创建房间", null).setNegativeButton(android.R.string.cancel, null).create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val portResult = runCatching { ClipboardRoomForm.port(portInput.text.toString()) }
-                val pwdResult = runCatching { ClipboardRoomForm.password(pwdInput.text.toString()) }
-                portBox.error = portResult.exceptionOrNull()?.message
-                pwdBox.error = pwdResult.exceptionOrNull()?.message
-                if (portResult.isFailure || pwdResult.isFailure) return@setOnClickListener
-                if (roomMode() != "idle") { info.text = "已有运行中的房间，请先退出或关闭。"; return@setOnClickListener }
-                val port = portResult.getOrThrow(); val pwd = pwdResult.getOrThrow()
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
-                dialog.setCancelable(false)
-                info.text = "正在创建房间…"
-                scope.launch {
-                    val result = runCatching {
-                        // Finish startup or rollback even if the activity rotates during bind().
-                        withContext(kotlinx.coroutines.NonCancellable) {
-                        ClipboardSyncSettings.saveDefaultPassword(pwd)
-                        val actualPort = ClipboardSyncServer.start(port, pwd) { /* UI observes database while resumed. */ }
-                        check(actualPort > 0) { "无法监听端口 $port，请更换端口或检查网络。" }
-                        try {
-                            ClipboardSyncSettings.saveHost(actualPort, pwd)
-                            ClipboardSyncForegroundService.startHost(this@ClipboardManageActivity, actualPort, pwd)
-                        } catch (e: Exception) {
-                            ClipboardSyncServer.stop()
-                            runCatching { ClipboardSyncSettings.clearMode() }
-                            throw e
-                        }
-                        pagePrefs.edit().putInt("hostPort", actualPort).apply()
-                        }
-                    }
-                    if (isDestroyed || isFinishing) return@launch
-                    if (result.isSuccess) {
-                        dialog.dismiss(); toast("房间已创建，点击房间同步可复制地址")
-                    } else {
-                        info.text = "创建失败：${result.exceptionOrNull()?.message ?: "请重试"}"
-                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
-                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
-                        dialog.setCancelable(true)
-                    }
-                    refreshSyncUI()
-                }
-            }
-        }
-        dialog.show()
-    }
 
-    private fun promptJoinRoom() {
-        if (roomMode() != "idle") { showSyncMenu(); return }
-        val content = formContent()
-        val info = formInfo(content, "填写主机显示的房间地址和密码。加入后会双向同步文字、图片、分组及删除操作，请只加入可信房间。")
-        val (addrBox, addrInput) = field(content, "房间地址", pagePrefs.getString("lastRoom", "").orEmpty(),
-            helper = "例如 192.168.1.10:$DEFAULT_SYNC_PORT；省略端口时使用 $DEFAULT_SYNC_PORT")
-        val (pwdBox, pwdInput) = field(content, "房间密码", password = true,
-            helper = "输入主机设置的密码，至少 8 个字符")
-        var lastAutoPassword = ""
-        fun fillRemembered() {
-            val normalized = runCatching { ClipboardRoomForm.address(addrInput.text.toString()) }.getOrNull()
-            val remembered = normalized?.let { ClipboardSyncSettings.rememberedPassword(it) }.orEmpty()
-            val current = pwdInput.text.toString()
-            // Never carry an automatically filled password into another room.
-            if (current.isEmpty() || current == lastAutoPassword) { pwdInput.setText(remembered); lastAutoPassword = remembered }
-        }
-        addrInput.addTextChangedListener { fillRemembered() }
-        fillRemembered()
-        content.addView(com.google.android.material.button.MaterialButton(this).apply {
-            text = "发现局域网房间"
-            setOnClickListener { autoDiscoverHost(addrInput) }
-        })
-        val dialog = AlertDialog.Builder(this).setTitle("加入同步房间").setView(scrollContent(content))
-            .setPositiveButton("加入并自动同步", null).setNegativeButton(android.R.string.cancel, null).create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val addr = runCatching { ClipboardRoomForm.address(addrInput.text.toString()) }
-                val pwd = runCatching { ClipboardRoomForm.password(pwdInput.text.toString()) }
-                addrBox.error = addr.exceptionOrNull()?.message
-                pwdBox.error = pwd.exceptionOrNull()?.message
-                if (addr.isFailure || pwd.isFailure) return@setOnClickListener
-                if (roomMode() != "idle") { info.text = "已有运行中的房间，请先退出或关闭。"; return@setOnClickListener }
-                val address = addr.getOrThrow(); val password = pwd.getOrThrow()
-                val result = runCatching {
-                    ClipboardSyncSettings.saveClient(address, java.net.URI(address).port, password)
-                    joinAsClient(address, password)
-                }
-                if (result.isSuccess) {
-                    pagePrefs.edit().putString("lastRoom", address).apply()
-                    dialog.dismiss()
-                } else {
-                    ClipboardSyncClient.leaveRoom(); joinedAddress = ""; joinedPassword = ""
-                    runCatching { ClipboardSyncSettings.clearMode() }
-                    info.text = "加入失败：${result.exceptionOrNull()?.message ?: "请重试"}"
-                    refreshSyncUI()
-                }
-            }
-        }
-        dialog.show()
-    }
 
-    /** 上下文弹窗选择器：展示自动发现的地址，用户点选后填入地址输入框。 */
-    private fun autoDiscoverHost(addrInput: EditText) {
-        val ctx = this
-        ctx.toast(R.string.clipboard_sync_discovering)
-        scope.launch {
-            val candidates = withContext(Dispatchers.IO) {
-                ClipboardSyncDiscovery.discover()
-            }
-            if (!addrInput.isAttachedToWindow) return@launch
-            if (candidates.isEmpty()) {
-                ctx.toast(R.string.clipboard_sync_no_host_found)
-                return@launch
-            }
-            // 带端口排序，优先默认端口
-            val sorted = candidates.sortedWith(
-                compareByDescending<String> { it.endsWith(":$DEFAULT_SYNC_PORT") }
-                    .thenBy { it }
-            )
-            AlertDialog.Builder(ctx)
-                .setTitle("发现的房间 · 请核对主机地址")
-                .setItems(sorted.toTypedArray()) { _, which ->
-                    if (addrInput.isAttachedToWindow) addrInput.setText(sorted[which])
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
-    }
 
-    /** 以客户端身份加入房间并同步一次。 */
-    private fun joinAsClient(addr: String, pwd: String) {
-        if (ClipboardSyncServer.isRunning) { toast("请先停止当前房间"); return }
-        joinedAddress = addr
-        joinedPassword = pwd
-        // 记录到全局（跨 Activity/前台服务共享）
-        ClipboardSyncClient.joinRoom(addr, pwd)
-        // 拉起前台服务（客户端模式）：加入后常驻，通知栏提供入口与「退出房间」动作
-        ClipboardSyncForegroundService.startClient(this, addr, pwd)
-        toast("正在连接房间…")
-        refreshSyncUI()
-        // The background client performs the initial merge; avoid a duplicate foreground exchange.
-    }
 
-    /** 以客户端身份同步一次。@param addrOverride 可选，显式指定目标地址（主机自连时用），默认用已加入的房间。 */
-    private fun doSyncOnce(addrOverride: String = "", pwdOverride: String = "") {
-        if (syncing) { toast("同步正在进行，请稍候"); return }
-        // 优先用显式传入地址；否则用全局已加入房间（跨前台服务恢复也读得到）
-        val addr = addrOverride.ifBlank { ClipboardSyncClient.joinedRoom.ifBlank { joinedAddress } }
-        if (addr.isEmpty()) { showSyncMenu(); return }
-        syncing = true
-        refreshSyncUI()
-        val pwd = pwdOverride.ifBlank { ClipboardSyncClient.joinedRoomPassword.ifBlank { joinedPassword } }
-        val progress = binding.clipboardSyncProgress
-        progress.visibility = View.VISIBLE
-        progress.progress = 0
-        progress.max = 100
-        scope.launch {
-            val phaseText = arrayOf("准备中…")
-            val n = runCatching {
-                withContext(Dispatchers.IO + kotlinx.coroutines.CoroutineName("clipboard-sync")) {
-                    ClipboardSyncClient.syncOnce(addr, pwd) { phase, sent, received, applied ->
-                        phaseText[0] = phase
-                        runOnUiThread {
-                            // 进度条按阶段推进，标题栏显示真实条数
-                            val pct = when {
-                                phase.startsWith("准备") -> 5
-                                phase.startsWith("上报") -> 20
-                                phase.startsWith("等待") -> 40
-                                phase.startsWith("解析") -> 60
-                                phase.startsWith("收到") -> 80
-                                phase.startsWith("完成") -> 100
-                                else -> 50
-                            }
-                            progress.progress = pct
-                            binding.clipboardRoomStatus.text = "同步中：$phase"
-                        }
-                    }
-                }
-            }.getOrElse { e ->
-                phaseText[0] = "异常：${e.message?.take(60) ?: e.javaClass.simpleName}"
-                progress.progress = 100
-                runOnUiThread { binding.clipboardRoomStatus.text = "同步失败" }
-                -1
-            }
-            // 收尾：最后停留一瞬间再隐藏，避免闪烁
-            kotlinx.coroutines.delay(300)
-            progress.visibility = View.GONE
-            if (n >= 0) {
-                val summary = ClipboardSyncClient.lastSyncSummary
-                if (summary != null) {
-                    fun details(title: String, rows: List<org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncChange>): String =
-                        buildString {
-                            append(title).append("（").append(rows.size).append("）")
-                            rows.forEach { row ->
-                                append("\n• ").append(row.preview).append("  [").append(row.syncId).append("]")
-                            }
-                        }
-                    val message = buildString {
-                        append("新增 ").append(summary.added).append("，编辑 ")
-                            .append(summary.updated).append("，删除 ").append(summary.deleted)
-                        append("\n已有匹配：").append(summary.mergedExisting)
-                            .append("\n现有可见：").append(summary.totalAfter)
-                        append("\n\n").append(details("新增", summary.addedDetails))
-                        append("\n\n").append(details("编辑", summary.updatedDetails))
-                        append("\n\n").append(details("删除", summary.deletedDetails))
-                    }
-                    val scroll = ScrollView(this@ClipboardManageActivity).apply {
-                        isFillViewport = true
-                        addView(TextView(this@ClipboardManageActivity).apply {
-                            text = message
-                            setTextIsSelectable(true)
-                            setPadding(dp(8), dp(4), dp(8), dp(4))
-                        })
-                    }
-                    AlertDialog.Builder(this@ClipboardManageActivity)
-                        .setTitle("同步完成")
-                        .setView(scroll)
-                        .setPositiveButton("确定", null)
-                        .show()
-                } else {
-                    toast("同步完成：${phaseText[0]}")
-                }
-                loadEntries()
-            } else {
-                toast("同步异常：${phaseText[0]}")
-            }
-            syncing = false
-            refreshSyncUI()
-        }
-    }
-
-    /** 关闭房间主机，并通知前台服务自停（移除常驻通知）。 */
-    private fun stopRoom() {
-        ClipboardSyncServer.stop()
-        runCatching { ClipboardSyncSettings.clearMode() }
-        ClipboardSyncForegroundService.requestStop(this)
-        toast(R.string.clipboard_sync_stop_success)
-        refreshSyncUI()
-    }
 
     override fun onPause() {
         syncUiHandler.removeCallbacks(syncUiRefresh)
@@ -1237,25 +1045,10 @@ class ClipboardManageActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 从全局恢复本地状态（进程重启后 joinedAddress 清空但全局可能还在）
-        if (joinedAddress.isEmpty() && ClipboardSyncClient.joinedRoom.isNotEmpty()) {
-            joinedAddress = ClipboardSyncClient.joinedRoom
-            joinedPassword = ClipboardSyncClient.joinedRoomPassword
-        }
         loadEntries()
         refreshSyncUI()
         syncUiHandler.removeCallbacks(syncUiRefresh)
         syncUiHandler.post(syncUiRefresh)
-        // 进程重启后恢复前台服务常驻通知：主机在跑补拉主机模式；已加入房间补拉客户端模式
-        if (ClipboardSyncServer.isRunning) {
-            ClipboardSyncForegroundService.startHost(
-                this, ClipboardSyncServer.port, ClipboardSyncServer.passwordHint
-            )
-        } else if (ClipboardSyncClient.joinedRoom.isNotEmpty()) {
-            ClipboardSyncForegroundService.startClient(
-                this, ClipboardSyncClient.joinedRoom, ClipboardSyncClient.joinedRoomPassword
-            )
-        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

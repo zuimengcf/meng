@@ -30,3 +30,4 @@ rootProject.name = "meng"
 include(":lib:common")
 include(":codegen")
 include(":app")
+include(":localsync")

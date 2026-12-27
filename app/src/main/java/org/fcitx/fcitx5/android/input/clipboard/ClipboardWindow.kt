@@ -34,11 +34,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardRoomForm
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncClient
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncDiscovery
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncServer
-import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncSettings
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardPeerSync
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
@@ -110,187 +106,28 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
     private var handshaking = false
     private var handshakeJob: Job? = null
 
-    private companion object {
-        const val HANDSHAKE_TIMEOUT_MS = 3_000
-        const val DISCOVERY_BUDGET_MS = 1_500
-        const val HOST_WINDOW_MS = 60_000L
-        const val HOST_DRAIN_MS = 120_000L
-        const val HOST_QUIET_MS = 3_000L
-    }
-
+    /** 顶栏同步按钮：对等同步开启时与全部已配对设备同步一次。 */
     private fun quickSyncHandshake() {
-        if (ClipboardSyncClient.joinedRoom.isNotEmpty()) {
-            ClipboardSyncClient.kick("剪切板顶栏手动同步")
-            context.toast("正在同步…")
+        if (!ClipboardPeerSync.running) {
+            context.toast("请先在剪切板管理页开启对等同步并配对设备")
             return
         }
         if (handshaking) {
-            handshakeJob?.cancel()
-            handshakeJob = null
-            setSyncButtonBusy(false)
-            context.toast("已取消")
+            context.toast("正在同步…")
             return
         }
-        val stored = ClipboardSyncSettings.getDefaultPassword()
-        var generatedPwd = false
-        val roomPwd: String = if (!stored.isNullOrBlank()) {
-            stored
-        } else {
-            val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
-            val rnd = java.security.SecureRandom()
-            val fresh = buildString { repeat(16) { append(alphabet[rnd.nextInt(alphabet.length)]) } }
-            runCatching { ClipboardSyncSettings.saveDefaultPassword(fresh) }.onFailure {
-                context.toast("无法保存同步密码：${it.message}")
-                return
-            }
-            generatedPwd = true
-            context.toast("已生成同步密码 $fresh，另一台设备需填写同一密码")
-            fresh
-        }
-        val candidates = handshakeCandidates(roomPwd)
         setSyncButtonBusy(true)
-        context.toast("正在开门并搜索局域网…")
+        context.toast("正在同步…")
         handshakeJob = service.lifecycleScope.launch(Dispatchers.IO) {
-            var tried = 0
-            val gotHit = java.util.concurrent.atomic.AtomicBoolean(false)
-            val myIp = ClipboardSyncServer.localAddress
-            val alreadyHosting = ClipboardSyncServer.isRunning
-            val openedAt = android.os.SystemClock.elapsedRealtime()
-            val hostedOk = runCatching {
-                ClipboardSyncServer.start(ClipboardRoomForm.DEFAULT_PORT, roomPwd) { count ->
-                    if (count > 0) gotHit.set(true)
-                }
-            }.getOrDefault(0) > 0
-            fun peerArrived(): Boolean = gotHit.get() ||
-                ClipboardSyncServer.lastAcceptAt >= openedAt
-            val startedByMe = hostedOk && !alreadyHosting
-            val selfAddr = if (alreadyHosting && ClipboardSyncServer.port > 0)
-                "http://${ClipboardSyncServer.localAddress}:${ClipboardSyncServer.port}" else ""
-            val peerCandidates = if (selfAddr.isEmpty()) candidates
-                else candidates.filterNot { it.first.trimEnd('/') == selfAddr.trimEnd('/') }
-            suspend fun closeMine() {
-                if (!startedByMe) return
-                withTimeoutOrNull(HOST_DRAIN_MS) {
-                    while (isActive) {
-                        val idle = android.os.SystemClock.elapsedRealtime() - ClipboardSyncServer.lastAcceptAt
-                        val busy = ClipboardSyncServer.activeConnectionCount > 0 ||
-                            (ClipboardSyncServer.lastAcceptAt > 0L && idle < HOST_QUIET_MS)
-                        if (!busy) break
-                        delay(250)
-                    }
-                }
-                runCatching { ClipboardSyncServer.stop() }
-            }
-            suspend fun tryAll(list: List<Pair<String, String>>): Pair<String, String>? {
-                for ((addr, pass) in list) {
-                    if (!isActive) return null
-                    tried++
-                    val ok = runCatching {
-                        withTimeout(HANDSHAKE_TIMEOUT_MS.toLong()) {
-                            ClipboardSyncClient.isHostReachable(addr, pass)
-                        }
-                    }.getOrDefault(false)
-                    if (ok) return addr to pass
-                }
-                return null
-            }
-            fun normalizeAddr(a: String): String =
-                if (a.startsWith("http://") || a.startsWith("https://")) a else "http://$a"
-            fun hostOf(addr: String): String =
-                runCatching { java.net.URI(normalizeAddr(addr)).host ?: "" }.getOrDefault("")
-            fun shouldDialAsClient(peerHost: String): Boolean {
-                val a = runCatching { java.net.InetAddress.getByName(peerHost) }.getOrNull() ?: return true
-                val b = runCatching { java.net.InetAddress.getByName(myIp) }.getOrNull() ?: return true
-                val ca = a.address; val cb = b.address
-                val cmp = if (ca.size != cb.size) ca.size - cb.size else {
-                    var r = 0
-                    for (i in ca.indices) {
-                        val d = (ca[i].toInt() and 0xFF) - (cb[i].toInt() and 0xFF)
-                        if (d != 0) { r = d; break }
-                    }
-                    r
-                }
-                return cmp > 0
-            }
-            var hit: Pair<String, String>? = null
-            if (!startedByMe) {
-                hit = tryAll(peerCandidates.filter { shouldDialAsClient(hostOf(it.first)) })
-                if (hit == null && isActive && !gotHit.get()) {
-                    val found = runCatching {
-                        withTimeout(DISCOVERY_BUDGET_MS.toLong() + HANDSHAKE_TIMEOUT_MS) {
-                            ClipboardSyncDiscovery.discover(DISCOVERY_BUDGET_MS)
-                        }
-                    }.getOrDefault(emptyList())
-                    val strict = startedByMe
-                    hit = tryAll(
-                        found.map { "http://$it" to roomPwd }
-                            .filter { !strict || shouldDialAsClient(hostOf(it.first)) }
-                    )
-                }
-            } else {
-                val found = runCatching {
-                    withTimeout(DISCOVERY_BUDGET_MS.toLong() + HANDSHAKE_TIMEOUT_MS) {
-                        ClipboardSyncDiscovery.discover(DISCOVERY_BUDGET_MS)
-                    }
-                }.getOrDefault(emptyList())
-                val others = found.map { "http://$it" to roomPwd }
-                    .filterNot { hostOf(it.first) == myIp }
-                if (others.isNotEmpty()) hit = tryAll(others)
-            }
-            if (hit == null && !peerArrived() && startedByMe) {
-                withTimeoutOrNull(HOST_WINDOW_MS) {
-                    while (isActive && !peerArrived()) delay(250)
-                }
-            }
-            closeMine()
+            val r = runCatching { ClipboardPeerSync.syncAll() }.getOrDefault(emptyList())
+            val ok = r.count { it.second.isSuccess }
             withContext(Dispatchers.Main) {
                 handshakeJob = null
                 setSyncButtonBusy(false)
-                when {
-                    hit != null -> {
-                        val (addr, pass) = hit
-                        runCatching { ClipboardSyncClient.syncOnceByAddress(addr, pass) }
-                        ClipboardSyncSettings.saveClient(addr, java.net.URI(addr).port.coerceAtLeast(0), pass)
-                        context.toast("已同步")
-                        submitCurrentPager()
-                    }
-                    peerArrived() -> {
-                        context.toast("已同步")
-                        submitCurrentPager()
-                    }
-                    else -> {
-                        val secs = HOST_WINDOW_MS / 1000
-                        val tip = if (generatedPwd) "\n同步密码：$roomPwd" else ""
-                        context.toast(
-                            when {
-                                !hostedOk -> "无法在本机开房，也没找到对方房间，请检查 Wi-Fi$tip"
-                                tried == 0 -> "已临时开放 ${secs} 秒，但没找到对方设备，请检查 Wi-Fi$tip"
-                                else -> "已临时开放 ${secs} 秒，试过 $tried 个地址没连上，请核对密码$tip"
-                            }
-                        )
-                        submitCurrentPager()
-                    }
-                }
+                context.toast(if (r.isEmpty()) "没有发现已配对的设备" else "已同步 $ok/${r.size} 台设备")
+                submitCurrentPager()
             }
         }
-    }
-
-    private fun handshakeCandidates(pwd: String): List<Pair<String, String>> {
-        val out = LinkedHashSet<Pair<String, String>>()
-        if (ClipboardSyncServer.isRunning && ClipboardSyncServer.port > 0) {
-            val self = "http://${ClipboardSyncServer.localAddress}:${ClipboardSyncServer.port}"
-            val hostPwd = ClipboardSyncSettings.readSession()
-                ?.takeIf { it.mode == "host" }?.password
-            hostPwd?.let { out += self to it }
-            out += self to pwd
-        }
-        val session = ClipboardSyncSettings.readSession()
-        if (session != null && session.host.isNotBlank() && session.mode == "client") {
-            ClipboardSyncSettings.rememberedPassword(session.host)?.let { out += session.host to it }
-            out += session.host to (session.password.takeIf { it.isNotBlank() } ?: pwd)
-            out += session.host to pwd
-        }
-        return out.toList()
     }
 
     private fun setSyncButtonBusy(busy: Boolean) {
@@ -589,7 +426,8 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
     }
 
     private fun updateSearchButtonState() {
-        ui.searchToggleButton.setImageResource(
+        // ToolButton 换图标走 setIcon（内部是 imageResource 赋值，不会掉 tint）
+        ui.searchToggleButton.setIcon(
             if (currentQuery.isNotEmpty()) R.drawable.ic_baseline_close_24
             else R.drawable.ic_baseline_search_24
         )

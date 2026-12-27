@@ -17,17 +17,12 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** 加密保存同步配置；每个 prefs key 都作为 GCM AAD，防止密文被替换到另一配置项。 */
+/** 加密保存 MCP 令牌等敏感配置；每个 prefs key 都作为 GCM AAD，防止密文被替换到另一配置项。 */
 object ClipboardSyncSettings {
     private const val PREFS = "clipboard_sync_secure"
     private const val KEY_ALIAS = "clipboard-sync-password-v1"
-    private const val SESSION = "session"
-    private const val DEFAULT_PASSWORD = "default_password"
-    private const val HOST_PASSWORD_PREFIX = "host_password:"
     private const val MCP_TOKEN = "mcp_token"
-    private const val SEPARATOR = "\u001f"
     private val keyLock = Any()
-    data class Session(val mode: String, val host: String, val port: Int, val password: String)
     private fun prefs(context: Context = appContext) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private fun key(): SecretKey = synchronized(keyLock) {
@@ -103,32 +98,7 @@ object ClipboardSyncSettings {
         writer.toString()
     }
 
-    fun saveDefaultPassword(password: String) {
-        check(password.length >= 8) { "同步密码至少需要 8 个字符" }
-        check(putEncrypted(DEFAULT_PASSWORD, password)) { "无法保存同步密码" }
-    }
-    fun getDefaultPassword(): String? = readEncrypted(DEFAULT_PASSWORD)
-
-    fun saveHost(port: Int, password: String) {
-        check(password.length >= 8) { "同步密码至少需要 8 个字符" }
-        check(putEncrypted(SESSION, listOf("host", "", port.toString(), password).joinToString(SEPARATOR))) { "无法保存同步会话" }
-    }
-    fun saveClient(host: String, port: Int, password: String) {
-        check(host.isNotBlank()) { "同步房间地址不能为空" }
-        check(password.length >= 8) { "同步密码至少需要 8 个字符" }
-        val hostKey = HOST_PASSWORD_PREFIX + host.trimEnd('/')
-        val editor = prefs().edit().putString(SESSION, encrypt(listOf("client", host, port.toString(), password).joinToString(SEPARATOR), SESSION))
-            .putString(hostKey, encrypt(password, hostKey))
-        check(editor.commit()) { "无法保存同步会话" }
-    }
-    fun rememberedPassword(host: String): String? = readEncrypted(HOST_PASSWORD_PREFIX + host.trimEnd('/'))
-    fun readSession(): Session? = readEncrypted(SESSION)?.split(SEPARATOR, limit = 4)?.let { parts ->
-        if (parts.size == 4) Session(parts[0], parts[1], parts[2].toIntOrNull() ?: 0, parts[3]) else null
-    }
-    /** 退出只清理当前运行模式，保留默认密码和按主机记忆密码。 */
-    fun clearMode() { check(prefs().edit().remove(SESSION).commit()) { "无法清理同步会话" } }
-
-    /** MCP control is disabled unless a separate token is explicitly configured. */
+/** MCP control is disabled unless a separate token is explicitly configured. */
     fun saveMcpToken(token: String) {
         require(token.length >= 16) { "MCP 令牌至少需要 16 个字符" }
         check(putEncrypted(MCP_TOKEN, token)) { "无法保存 MCP 令牌" }

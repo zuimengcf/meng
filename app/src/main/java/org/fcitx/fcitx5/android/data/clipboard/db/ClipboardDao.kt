@@ -18,6 +18,16 @@ interface ClipboardDao {
     @Query("UPDATE clipboard SET hasBeenSynced=1, syncExposurePending=0 WHERE syncId=:syncId")
     suspend fun markDelivered(syncId: String)
 
+    /**
+     * 对等同步专用：一次与对端成功交换后，把本机全部带 syncId 的条目记为「已共享」。
+     *
+     * 旧房间模式靠对端回执逐条置位（[markDelivered]）；对等同步没有回执，
+     * 而 [hasBeenSynced] 又是删除墓碑的判据（[ClipboardDeletionPolicy.needsTombstone]）——
+     * 不置位就会把「删过的条目」当未共享的本地行硬删掉，删除永远传不出去。
+     */
+    @Query("UPDATE clipboard SET hasBeenSynced=1, syncExposurePending=0 WHERE syncId<>''")
+    suspend fun markAllShared()
+
     @Insert
     suspend fun insert(clipboardEntry: ClipboardEntry): Long
 
@@ -55,6 +65,19 @@ interface ClipboardDao {
     /** 记录某条数据最后被哪台设备修改（多设备同步区分用）。 */
     @Query("UPDATE ${ClipboardEntry.TABLE_NAME} SET lastModifiedBy=:deviceId WHERE id=:id")
     suspend fun setLastModifiedBy(id: Int, deviceId: String)
+
+    /**
+     * 增量扫描用的轻量投影（[ClipboardSyncTokenRow]）：**不读 text 全文**（一条可能几百 KB），
+     * `LENGTH()` 在 SQLite 走记录头元数据，代价 O(1)。全表只取 token 所需的几列，
+     * 引擎只对 token 变了的 key 调 [getBySyncId] 读完整行。
+     */
+    @Query("SELECT syncId, deleted, pinned, sensitive, sortOrder, updatedAt, lastModifiedBy, groupSyncId, LENGTH(text) AS textLength, CASE WHEN imagePath IS NULL THEN NULL ELSE LENGTH(imagePath) END AS imagePathLength, LENGTH(type) AS typeLength FROM ${ClipboardEntry.TABLE_NAME} WHERE syncId<>''")
+    suspend fun getSyncTokens(): List<ClipboardSyncTokenRow>
+    /** 一次性给空白 syncId 的旧数据补主键（返回补了多少行）。 */
+    @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME} WHERE syncId=''")
+    suspend fun getLegacyNoSyncId(): List<ClipboardEntry>
+    @Query("UPDATE ${ClipboardEntry.TABLE_NAME} SET syncId=:syncId, updatedAt=:updatedAt, hasBeenSynced=1 WHERE id=:id AND syncId=''")
+    suspend fun backfillSyncId(id: Int, syncId: String, updatedAt: Long): Int
 
     /** 读取本机所有非删除条目（含 deleted=0/1，供同步导出完整列表）。 */
     @Query("SELECT * FROM ${ClipboardEntry.TABLE_NAME}")

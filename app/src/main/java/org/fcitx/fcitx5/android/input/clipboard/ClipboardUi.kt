@@ -6,7 +6,6 @@ package org.fcitx.fcitx5.android.input.clipboard
 
 import android.content.Context
 import android.view.View
-import android.widget.ImageView
 import android.widget.ViewAnimator
 import androidx.transition.Fade
 import androidx.transition.TransitionManager
@@ -26,7 +25,6 @@ import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
 import splitties.views.dsl.core.view
 import splitties.views.dsl.recyclerview.recyclerView
-import splitties.views.setPaddingDp
 import timber.log.Timber
 
 class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
@@ -43,20 +41,23 @@ class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
     /**
      * 搜索开关按钮（放大镜）。点击启动独立搜索输入窗口（[ClipboardSearchActivity]）。
      * 剪切板窗口是输入法内嵌 View，无法直接弹出软键盘，故用独立 Activity 承载输入。
+     *
+     * 【必须用 ToolButton 而不是裸 ImageView】顶栏的图片入口与删除全部都是
+     * ToolButton：图标由 theme.altKeyTextColor 统一着色（跟随主题，深浅色都看得
+     * 见）、有圆形按压高亮、内层 padding 10dp 与其它按钮同尺寸。原先这里是裸
+     * ImageView——没有 tint（直接吃 drawable 里写死的 #ffffff，浅色主题下几乎看
+     * 不见）、没有按压反馈、padding 又是 6dp——四个图标并排时这两个明显比邻居
+     * 大一号、颜色也对不上。换成 ToolButton 后四个按钮同一套样式。
      */
-    val searchToggleButton = ImageView(ctx).apply {
-        setImageResource(R.drawable.ic_baseline_search_24)
+    val searchToggleButton = ToolButton(ctx, R.drawable.ic_baseline_search_24, theme).apply {
         contentDescription = ctx.getString(R.string.clipboard_search)
-        setPaddingDp(6, 6, 6, 6)
     }
 
     /**
-     * 同步按钮（双箭头）。
+     * 同步按钮（双箭头）。同 [searchToggleButton]：走 ToolButton 统一图标着色与按压态。
      */
-    val syncToggleButton = ImageView(ctx).apply {
-        setImageResource(R.drawable.ic_baseline_sync_24)
+    val syncToggleButton = ToolButton(ctx, R.drawable.ic_baseline_sync_24, theme).apply {
         contentDescription = ctx.getString(R.string.clipboard_sync)
-        setPaddingDp(6, 6, 6, 6)
     }
 
     val enableUi = ClipboardInstructionUi.Enable(ctx, theme)
@@ -87,12 +88,10 @@ class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
     val extension = horizontalLayout {
         gravity = android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
         add(imageToggleButton, lParams(dp(40), dp(40)))
-        add(syncToggleButton, lParams(dp(40), matchParent) {
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        })
-        add(searchToggleButton, lParams(dp(40), matchParent) {
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        })
+        // 与 imageToggleButton / deleteAllButton 同一套 lParams（40×40 方形）：
+        // 原来是 matchParent 高，四个按钮高度规格不一，肉眼看着这两个更高一截。
+        add(syncToggleButton, lParams(dp(40), dp(40)))
+        add(searchToggleButton, lParams(dp(40), dp(40)))
         add(deleteAllButton, lParams(dp(40), dp(40)))
     }
 

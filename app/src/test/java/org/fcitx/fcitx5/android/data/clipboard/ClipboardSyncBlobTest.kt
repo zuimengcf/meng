@@ -5,7 +5,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -14,15 +13,25 @@ import java.io.File
 import java.nio.file.Files
 import java.util.Base64
 
-/** blob/1 能力协商与内容寻址图片：协议兼容性与哈希校验（纯 JVM）。 */
+/**
+ * 内容寻址图片（blob）：哈希校验、旧格式字节不变、快照引用集。
+ *
+ * 【重新写过一次】旧版还测了 blob/1 的能力协商与 ClipboardSyncDelta 清单对比，
+ * 但那些类已经随「剪贴板同步引擎」一起删了（ClipboardSyncCapabilities /
+ * ClipboardSyncWireRequest / ClipboardSyncDelta 不在源码里）。留着只会编译不过，
+ * 于是只保留对**现存代码**的断言——全部围绕 ClipboardImageBlobs 与
+ * 那条「imageSha256 为 null 时永不编码」的向后兼容红线。
+ */
 class ClipboardSyncBlobTest {
-    private val wire = Json { ignoreUnknownKeys = true }
     private val inventoryJson = Json { encodeDefaults = true }
     private val png = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3)
     private val pngSha = ClipboardImageBlobs.sha256Hex(png)
 
-    private fun entry(sha: String? = null) = SyncEntry(syncId = "a", text = "图片", pinned = false, timestamp = 1,
-        type = "image/png", sensitive = false, deleted = false, updatedAt = 2, deviceId = "d", imageSha256 = sha)
+    private fun entry(sha: String? = null) = SyncEntry(
+        syncId = "a", text = "图片", pinned = false, timestamp = 1,
+        type = "image/png", sensitive = false, deleted = false,
+        updatedAt = 2, deviceId = "d", imageSha256 = sha,
+    )
 
     @Test fun nullHashIsNeverEncodedSoLegacyInventoriesMatch() {
         val s = inventoryJson.encodeToString(entry())
@@ -31,27 +40,13 @@ class ClipboardSyncBlobTest {
         assertFalse(inventoryJson.encodeToString(op).contains("imageSha256"))
     }
 
-    @Test fun emptyCapabilitiesKeepRequestsByteIdentical() {
-        val r = ClipboardSyncWireRequest("heartbeat", "c", "h")
-        val s = wire.encodeToString(r)
-        assertFalse(s.contains("capabilities")); assertFalse(s.contains("blobHash"))
-    }
-
-    @Test fun oldDecoderIgnoresNewFields() {
-        val s = wire.encodeToString(ClipboardSyncWireResponse(true, "r", "heartbeat", capabilities = listOf("blob/1"), blobData = "AA=="))
-        val parsed = wire.decodeFromString<Map<String, kotlinx.serialization.json.JsonElement>>(s)
-        assertTrue("capabilities" in parsed)
-        // Re-decode as the response type with an unknown extra key, like an old client would see.
-        val withExtra = s.dropLast(1) + ",\"futureField\":1}"
-        assertEquals(listOf("blob/1"), wire.decodeFromString<ClipboardSyncWireResponse>(withExtra).capabilities)
-    }
-
-    @Test fun negotiationNeedsBothSides() {
-        assertFalse(ClipboardSyncCapabilities.blobMode(null))
-        assertFalse(ClipboardSyncCapabilities.blobMode(emptyList()))
-        assertFalse(ClipboardSyncCapabilities.blobMode(listOf("blob/2", "x")))
-        assertTrue(ClipboardSyncCapabilities.blobMode(listOf("x", "blob/1")))
-        assertEquals(setOf("blob/1"), ClipboardSyncCapabilities.negotiated(listOf("blob/1", "unknown/9")))
+    @Test fun hashIs64LowerHex() {
+        assertEquals(64, pngSha.length)
+        assertTrue(ClipboardImageBlobs.isSha256(pngSha))
+        assertFalse(ClipboardImageBlobs.isSha256(pngSha.uppercase()))
+        assertFalse(ClipboardImageBlobs.isSha256(pngSha.dropLast(1)))
+        assertFalse(ClipboardImageBlobs.isSha256(null))
+        assertFalse(ClipboardImageBlobs.isSha256("z".repeat(64)))
     }
 
     @Test fun storeVerifiesHashAndFindsByName() {
@@ -60,9 +55,13 @@ class ClipboardSyncBlobTest {
         assertEquals("$pngSha.png", f.name)
         assertEquals(f.absolutePath, ClipboardImageBlobs.find(dir, pngSha)?.absolutePath)
         assertNull(ClipboardImageBlobs.find(dir, "0".repeat(64)))
-        try { ClipboardImageBlobs.store(dir, "0".repeat(64), png, "image/png"); fail("hash mismatch accepted") }
-        catch (e: IllegalArgumentException) { }
-        assertEquals(1, dir.listFiles()!!.size) // no temp file left behind
+        try {
+            ClipboardImageBlobs.store(dir, "0".repeat(64), png, "image/png")
+            fail("hash mismatch accepted")
+        } catch (e: IllegalArgumentException) {
+            // 预期：内容与哈希不符必须直接拒
+        }
+        assertEquals(1, dir.listFiles()!!.size) // 没留临时文件
     }
 
     @Test fun tamperedFileIsNotReturned() {
@@ -74,26 +73,34 @@ class ClipboardSyncBlobTest {
     @Test fun inlineHashMatchesFileHash() {
         val b64 = Base64.getEncoder().encodeToString(png)
         assertEquals(pngSha, ClipboardImageBlobs.sha256OfBase64(b64, "history/x"))
-        assertEquals(pngSha, ClipboardImageBlobs.sha256OfBase64(b64, "history/x")) // cached path
+        assertEquals(pngSha, ClipboardImageBlobs.sha256OfBase64(b64, "history/x")) // 走缓存那条
         assertNull(ClipboardImageBlobs.sha256OfBase64("!!not base64!!"))
         val dir = Files.createTempDirectory("blobs").toFile()
         assertEquals(pngSha, ClipboardImageBlobs.sha256OfFile(File(dir, "x.png").apply { writeBytes(png) }))
     }
 
     @Test fun referencedHashesSkipDeletedAndBadHashes() {
-        val p = ClipboardSyncPacket(deviceId = "h", entries = listOf(entry(pngSha), entry("bad").copy(syncId = "b"),
-            entry(pngSha.reversed()).copy(syncId = "c", deleted = true)),
-            history = listOf(SyncRevision("history/1", "a", 1, "history/1", "HISTORY_ENTRY",
-                ClipboardOplog.EntryOp("", false, 1, "image/png", false, false, imageSha256 = pngSha.reversed()))))
+        val p = ClipboardSyncPacket(
+            deviceId = "h",
+            entries = listOf(
+                entry(pngSha),
+                entry("bad").copy(syncId = "b"),
+                entry(pngSha.reversed()).copy(syncId = "c", deleted = true),
+            ),
+            history = listOf(
+                SyncRevision("history/1", "a", 1, "history/1", "HISTORY_ENTRY",
+                    ClipboardOplog.EntryOp("", false, 1, "image/png", false, false,
+                        imageSha256 = pngSha.reversed()))
+            ),
+        )
         assertEquals(setOf(pngSha, pngSha.reversed()), ClipboardImageBlobs.referencedHashes(p))
     }
 
-    @Test fun blobInventoriesAgreeAcrossDevicesAndDifferFromLegacy() {
-        val a = ClipboardSyncPacket(deviceId = "x", entries = listOf(entry(pngSha)))
-        val b = ClipboardSyncPacket(deviceId = "y", entries = listOf(entry(pngSha)))
-        assertEquals(ClipboardSyncDelta.inventory(a), ClipboardSyncDelta.inventory(b))
-        assertTrue(ClipboardSyncDelta.isEmpty(ClipboardSyncDelta.difference(a, ClipboardSyncDelta.inventory(b))))
-        val legacy = ClipboardSyncPacket(deviceId = "y", entries = listOf(entry().copy(imageData = "AAAA")))
-        assertNotNull(ClipboardSyncDelta.difference(a, ClipboardSyncDelta.inventory(legacy)).entries.singleOrNull())
+    @Test fun extensionFollowsMime() {
+        assertEquals("png", ClipboardImageBlobs.extensionFor("image/png"))
+        assertEquals("jpg", ClipboardImageBlobs.extensionFor("image/jpeg"))
+        assertEquals("webp", ClipboardImageBlobs.extensionFor("image/webp"))
+        assertEquals("gif", ClipboardImageBlobs.extensionFor("image/gif"))
+        assertEquals("png", ClipboardImageBlobs.extensionFor("unknown/thing"))
     }
 }

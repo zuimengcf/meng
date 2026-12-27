@@ -86,6 +86,7 @@ dependencies {
     // are pure native (C++) modules that only produce .so. Their prebuilt .so
     // are shipped via src/main/jniLibs, so they are intentionally NOT linked here.
     implementation(project(":lib:common"))
+    implementation(project(":localsync"))
     implementation(libs.kotlinx.coroutines)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity)

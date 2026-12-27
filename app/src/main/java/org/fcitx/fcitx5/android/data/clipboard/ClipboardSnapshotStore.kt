@@ -209,23 +209,6 @@ object ClipboardSnapshotStore {
         mergeUnlocked(packet)
     }
 
-    suspend fun mergeWithStats(packet: ClipboardSyncPacket): Pair<Int, ClipboardSyncStats> = ClipboardManager.withSyncLock {
-        val before = metadataSnapshotUnlocked()
-        val applied = mergeUnlocked(packet)
-        applied to ClipboardSyncSummary.summarize(before, packet, metadataSnapshotUnlocked())
-    }
-
-    /**
-     * engine/1：把 localsync 引擎已经裁决好的记录写进 Room。不再按 updatedAt 比较（引擎的 HLC 已决定胜者），
-     * 但沿用旧路径的一切副作用：图片落盘、分组解析、历史归档、墓碑屏障、送达标记、心跳摘要失效。
-     * 调用方必须已持有 [ClipboardManager.withSyncLock]。
-     */
-    internal suspend fun applyEngineUnlocked(packet: ClipboardSyncPacket): Pair<Int, ClipboardSyncStats> {
-        val before = metadataSnapshotUnlocked()
-        val applied = mergeUnlocked(packet, authoritative = true)
-        return applied to ClipboardSyncSummary.summarize(before, packet, metadataSnapshotUnlocked())
-    }
-
     /** engine/1 扫描用：条目的元数据形式（不含图片字节，图片以 [sha] 表示）。 */
     internal fun engineEntry(e: ClipboardEntry, group: ClipboardGroup?, sha: String?): SyncEntry =
         toSync(e, group, includeImage = false).copy(imageSha256 = sha)

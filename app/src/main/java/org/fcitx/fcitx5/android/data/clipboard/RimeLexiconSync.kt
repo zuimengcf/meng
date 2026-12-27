@@ -5,9 +5,9 @@ package org.fcitx.fcitx5.android.data.clipboard
 
 import android.content.Context
 import android.os.SystemClock
+import io.localsync.files.FolderSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -17,50 +17,73 @@ import org.fcitx.fcitx5.android.daemon.FcitxDaemon
 import org.fcitx.fcitx5.android.utils.appContext
 import timber.log.Timber
 import java.io.File
-import java.io.RandomAccessFile
-import java.security.MessageDigest
 
 /**
- * Rime 用户词库同步（lexicon/1）。
+ * Rime 用户词库同步。
  *
  * Rime 原生的同步模型是「共享目录」：每台设备把自己的 userdb 导出到 sync/<自己的 installation_id>/，
  * 调 sync_user_data 时把 sync/ 下所有其他设备的快照合并进本机 userdb（按词频和时间戳，不会互相覆盖），再导出自己的快照。
- * 这里只做一件事：让房间里每台设备的 sync/ 目录内容一致（主机做中转），合并完全交给 Rime。
+ *
+ * 这里只做两件事：
+ * 1. 搬运：把 [syncDir] 挂成 localsync 的文件夹集合（[FOLDER_ID]），让各设备的 sync/ 内容一致——没有主从、没有房间；
+ * 2. 合并：收到对端快照后，在键盘没有显示时请 Rime 自己做一次 sync（[mergeAndExport]）。
  *
  * 安全约束：
- * - 只搬运 *.userdb.txt；Rime 同时备份到 sync/<id>/ 的 yaml/txt 配置不传。
- * - 永远不写本机自己的 sync/<本机 id>/（那是本机 Rime 的导出，被覆盖会丢词）。
- * - 主机上一个 installation_id 只能属于一台设备（deviceId），防止某台设备冒名覆盖别人的快照。
- * - 收到的文件先写临时文件、校验 SHA-256 与文件头，再原子改名。
+ * - 只搬运 `*.userdb.txt` 与 `custom_phrase.dict.yaml`；Rime 顺手备份到 sync/<id>/ 的其他 yaml/txt 配置不传。
+ * - localsync 的冲突副本（`*.sync-conflict-*`）是本地保护，不入同步，也不会被当快照。
  * - 合并只在键盘没有显示时触发：fcitx5-rime 的 sync 会结束所有输入会话，正在输入时触发会吞掉未上屏的内容。
  */
 object RimeLexiconSync {
     const val MAX_FILE_BYTES = 64L * 1024 * 1024
-    const val MAX_FILES = 200
-    const val CHUNK = 1024 * 1024
+    /** 词库同步文件夹 id（集合名 [FOLDER_COLLECTION]），所有设备一致。 */
+    const val FOLDER_ID = "rime-lexicon"
+    const val FOLDER_COLLECTION = "folder:rime-lexicon"
     private const val PREFS = "rime_lexicon_sync"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_LAST_SYNC = "last_sync_at"
     private const val KEY_LAST_ERROR = "last_error"
-    private const val KEY_LAST_EXPORT = "last_export_at"
-    private const val KEY_OWNER_PREFIX = "owner:"
     private const val KEY_LAST_AUTO_ATTEMPT = "last_auto_attempt_at"
     private const val KEY_AUTO_INTERVAL = "auto_interval_min"
-    /** 客户端两次自动词库同步的最小间隔（分钟）；手动「立即同步词库」不受限。用户可在设置里改。 */
+    /** 两次自动词库同步的最小间隔（分钟）；手动「立即同步词库」不受限。用户可在设置里改。 */
     const val DEFAULT_AUTO_INTERVAL_MIN = 60
     const val MIN_AUTO_INTERVAL_MIN = 5
     const val MAX_AUTO_INTERVAL_MIN = 720
-    /** 主机自己的快照超过这个时间没导出，就在有客户端来拉清单时顺手导出一次。 */
-    private const val HOST_EXPORT_STALE_MS = 15 * 60_000L
     private const val EXPORT_WAIT_MS = 90_000L
     private val SAFE_ID = Regex("[A-Za-z0-9_.-]{1,64}")
     private val SAFE_NAME = Regex("[A-Za-z0-9_.+-]{1,96}\\.userdb\\.txt")
     private const val HEADER = "# Rime user dictionary"
     /** 跨设备同步的配置词典：Rime 通用「自定义短语」源文件（非 userdb，静态词典）。
-     * 万象/官方方案的 custom_phrase 都从这里编译；随词库快照一起经 lexicon 通道传递。 */
+     * 万象/官方方案的 custom_phrase 都从这里编译。 */
     private const val CUSTOM_PHRASE_CONFIG = "custom_phrase.dict.yaml"
 
-    /** 自动词库同步间隔（毫秒）：默认 60 分钟（与剪贴板长轮询周期一致），用户可自定义。 */
+    /**
+     * 文件夹集合的过滤规则（.localsyncignore 语法，**按顺序最后一条命中的生效**）。
+     *
+     * 【为什么用黑名单而不是「先 `*` 再 `!` 放行」】`walk()` 里目录一旦被忽略就整棵不递归，
+     * 而 `sync/<installation_id>/` 是子目录：`*` 会把这些目录先吃掉，写成白名单时
+     * 里面的快照永远扫不到（同步静默地什么都不做）。
+     * 所以这里逐类排除，目录本身不命中任何规则就会被正常遍历：
+     *   - `*.yaml` / `*.yml` / `*.txt`：Rime 顺手备份到快照目录的配置不传；
+     *   - `!*.userdb.txt` / `!custom_phrase.dict.yaml`：这两类是真要传的数据，否掉上一行；
+     *   - `*.sync-conflict-*`：localsync 的冲突副本是本地保护，既不外传也不给 Rime 当快照；
+     *   - `.temp` / `.lexicon-incoming`：同步自身产生的临时目录。
+     */
+    private val FOLDER_FILTERS = listOf(
+        "*.yaml", "*.yml", "*.txt",
+        "!*.userdb.txt",
+        "!$CUSTOM_PHRASE_CONFIG",
+        "*.sync-conflict-*",
+        ".temp", ".lexicon-incoming",
+        // 换 appId 后内核的元数据目录从 `.localsync` 变成 `.ls-mengime`：
+        // 新目录是内置忽略的，旧的 `.localsync` 却不再命中内置规则，
+        // 于是里面残留的 pending 暂存/扫描缓存会被当普通文件传出去。这里显式排掉。
+        ".localsync"
+    )
+
+    /** 开关关闭时用：整棵目录不共享也不落地。 */
+    private val FOLDER_FILTERS_OFF = listOf("*")
+
+    /** 自动词库同步间隔（毫秒）：默认 60 分钟，用户可自定义。 */
     val AUTO_INTERVAL_MS: Long get() = autoIntervalMin() * 60_000L
 
     /** 自动词库同步间隔（分钟），夹在 [MIN_AUTO_INTERVAL_MIN]..[MAX_AUTO_INTERVAL_MIN]。 */
@@ -76,13 +99,11 @@ object RimeLexiconSync {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val fileLock = Mutex()
-    private val shaCache = HashMap<String, Triple<Long, Long, String>>()
 
     /** 键盘是否正在显示（由 FcitxInputMethodService 维护）。 */
     @Volatile var inputViewActive = false
     /** 收到了新快照但还没能合并（当时正在输入）：键盘收起时补做。 */
     @Volatile private var mergePending = false
-    @Volatile private var hostMergeJob: Job? = null
 
     private fun prefs(context: Context = appContext) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -140,7 +161,33 @@ object RimeLexiconSync {
     /** 点开头是 Rime 自己的隐藏临时目录（如 .temp），不能当设备 id，也不能被下载落盘。 */
     fun isSafeId(id: String) = SAFE_ID.matches(id) && !id.startsWith(".")
     fun isSafeName(name: String) = SAFE_NAME.matches(name) || name == CUSTOM_PHRASE_CONFIG
-    private fun isCustomPhraseConfig(name: String) = name == CUSTOM_PHRASE_CONFIG
+
+    // ---------------- 与 localsync 文件夹集合对接 ----------------
+
+    /** 当前生效的过滤规则：开关关闭时整棵目录不共享。 */
+    fun folderFilters(): List<String> = if (enabled) FOLDER_FILTERS else FOLDER_FILTERS_OFF
+
+    /** 词库同步文件夹的规格：把 [syncDir] 整棵目录挂成同步文件夹（localsync 侧按 key 逐文件搬运）。 */
+    fun folderSpec(): FolderSpec = FolderSpec(
+        id = FOLDER_ID,
+        root = syncDir(),
+        filters = folderFilters(),
+        maxFileSize = MAX_FILE_BYTES
+    )
+
+    /**
+     * 对端快照已落到本机 sync 目录（localsync 回调）。
+     *
+     * 【这里只记一笔，不立即合并】词库同步的频率由 [autoIntervalMin]（默认 60 分钟）决定，
+     * 合并时机统一由宿主同步循环的「每小时一次」推动（`ClipboardPeerSync.autoLexiconCycle`）。
+     * 以前这里收到快照就 10 秒后调 mergeAndExport，而导出又会产生新快照 → 对端收到再合并导出 →
+     * 本机又收到…… 两台设备互相触发，把「一小时一次」变成十几秒一次的自激循环。
+     */
+    fun onFolderChanged(keys: Set<String>) {
+        if (!enabled) return
+        if (keys.none { it.endsWith(".userdb.txt") || it.endsWith(CUSTOM_PHRASE_CONFIG) }) return
+        Timber.i("lexicon: %d remote snapshot(s) arrived, will merge on next scheduled cycle", keys.size)
+    }
 
     /**
      * 同步前的自检：installation.yaml 缺失则触发一次部署让 Rime 生成；
@@ -162,7 +209,10 @@ object RimeLexiconSync {
             val stamp = System.currentTimeMillis()
             dir.listFiles().orEmpty().filter { it.isDirectory && it.name != me && !it.name.startsWith(".") }.forEach { sub ->
                 sub.listFiles().orEmpty().filter { it.isFile && it.name.endsWith(".userdb.txt") }.forEach { f ->
-                    if (!hasRimeHeader(f) || !isSafeId(sub.name) || !isSafeName(f.name)) {
+                    // localsync 的冲突副本（conflictName 把 .sync-conflict-<hash8> 插在最后一个点前，
+                    // 副本仍以 .userdb.txt 结尾）已被文件夹过滤规则排除在同步之外，但也绝不能让
+                    // Rime 把它当快照遍历——会被报 failed synchronizing 并中断整个同步。
+                    if (f.name.contains(".sync-conflict-") || !hasRimeHeader(f) || !isSafeId(sub.name) || !isSafeName(f.name)) {
                         val q = File(File(File(rimeDir(), "sync_quarantine"), stamp.toString()), sub.name)
                         q.mkdirs()
                         val moved = f.renameTo(File(q, f.name))
@@ -170,7 +220,6 @@ object RimeLexiconSync {
                     }
                 }
             }
-            File(dir, ".lexicon-incoming").deleteRecursively()
         }
         return null
     }
@@ -198,141 +247,6 @@ object RimeLexiconSync {
         }
     }.getOrDefault(false)
 
-    private fun configAcceptable(name: String, f: File): Boolean =
-        if (isCustomPhraseConfig(name)) hasRimeDictHeader(f) else hasRimeHeader(f)
-
-    fun sha256(f: File): String = synchronized(shaCache) {
-        val key = f.absolutePath
-        shaCache[key]?.let { (len, mtime, sha) -> if (len == f.length() && mtime == f.lastModified()) return sha }
-        val md = MessageDigest.getInstance("SHA-256")
-        f.inputStream().buffered().use { input ->
-            val buf = ByteArray(64 * 1024)
-            while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
-        }
-        val sha = md.digest().joinToString("") { "%02x".format(it) }
-        shaCache[key] = Triple(f.length(), f.lastModified(), sha)
-        sha
-    }
-
-    /** sync/ 下所有设备的词库快照（含本机），只列合法路径。 */
-    fun listLocal(): List<LexiconFileInfo> {
-        val dir = syncDir()
-        val out = mutableListOf<LexiconFileInfo>()
-        dir.listFiles().orEmpty().filter { it.isDirectory && isSafeId(it.name) }.sortedBy { it.name }.forEach { sub ->
-            sub.listFiles().orEmpty()
-                .filter { it.isFile && isSafeName(it.name) && it.length() in 1..MAX_FILE_BYTES }
-                .sortedBy { it.name }
-                .forEach { f -> if (out.size < MAX_FILES) out += LexiconFileInfo(sub.name, f.name, f.length(), sha256(f)) }
-        }
-        return out
-    }
-
-    fun fileFor(owner: String, name: String): File {
-        require(isSafeId(owner) && isSafeName(name)) { "非法的词库快照路径" }
-        return File(File(syncDir(), owner), name)
-    }
-
-    fun parsePath(path: String?): Pair<String, String> {
-        val p = path.orEmpty()
-        val owner = p.substringBefore('/', ""); val name = p.substringAfter('/', "")
-        require(isSafeId(owner) && isSafeName(name) && !name.contains('/')) { "非法的词库快照路径" }
-        return owner to name
-    }
-
-    fun readChunk(f: File, offset: Long): ByteArray = RandomAccessFile(f, "r").use { raf ->
-        require(offset in 0..raf.length()) { "分块偏移越界" }
-        val n = minOf(CHUNK.toLong(), raf.length() - offset).toInt()
-        ByteArray(n).also { raf.seek(offset); raf.readFully(it) }
-    }
-
-    /**
-     * 写入一个收到的分块；最后一块写完后校验整份 SHA-256 与 Rime 文件头，再原子替换 sync/<owner>/<name>。
-     * 返回 true 表示整份文件已落地。[owner] 必须不是本机 id（调用方已检查）。
-     */
-    suspend fun acceptChunk(owner: String, name: String, offset: Long, total: Long, sha: String, data: ByteArray, tag: String): Boolean =
-        fileLock.withLock {
-            require(owner != installationId()) { "不能覆盖本机自己的词库快照" }
-            require(total in 1..MAX_FILE_BYTES) { "词库快照大小异常" }
-            require(sha.matches(Regex("[0-9a-f]{64}"))) { "词库快照校验值格式错误" }
-            val incoming = File(syncDir(), ".lexicon-incoming").apply { mkdirs() }
-            val part = File(incoming, "${tag.filter { it.isLetterOrDigit() }.take(40)}-$owner-$name-${sha.take(16)}.part")
-            if (offset == 0L) part.delete()
-            require(part.length() == offset) { "分块顺序错乱（期望偏移 ${part.length()}），将从头重传" }
-            require(offset + data.size <= total) { "分块超出声明大小" }
-            java.io.FileOutputStream(part, true).use { it.write(data); it.fd.sync() }
-            if (part.length() < total) return@withLock false
-            val actual = sha256(part)
-            if (actual != sha) { part.delete(); throw IllegalArgumentException("词库快照校验失败（SHA-256 不一致）") }
-            if (!configAcceptable(name, part)) { part.delete(); throw IllegalArgumentException("不是有效的 Rime 词典/快照文件") }
-            val target = fileFor(owner, name)
-            target.parentFile?.mkdirs()
-            if (!part.renameTo(target)) {
-                target.delete()
-                if (!part.renameTo(target)) { part.delete(); throw IllegalStateException("无法写入词库快照") }
-            }
-            true
-        }
-
-    // ---------------- 主机侧 ----------------
-
-    /** 主机上 installation_id 与客户端 deviceId 一一绑定：首次上传即绑定，之后别的设备不能用同一个 id。 */
-    fun claimOwner(installId: String, clientId: String): Boolean {
-        val key = KEY_OWNER_PREFIX + installId
-        val bound = prefs().getString(key, null)
-        if (bound == null) { prefs().edit().putString(key, clientId).apply(); return true }
-        return bound == clientId
-    }
-
-    /** 主机处理 lexicon_* 请求。lexicon_list / lexicon_get 只读不进同步锁；lexicon_put 由调用方在同步锁内调用。 */
-    suspend fun handle(req: ClipboardSyncWireRequest, requestId: String): ClipboardSyncWireResponse {
-        fun fail(msg: String) = ClipboardSyncWireResponse(false, requestId, req.kind, error = msg)
-        if (ClipboardSyncCapabilities.LEXICON_V1 !in ClipboardSyncCapabilities.negotiated(req.capabilities)) return fail("主机未协商 lexicon/1")
-        if (!enabled) return fail("主机未开启用户词库同步")
-        val me = installationId() ?: run { prepare(); return fail("主机 Rime 尚未初始化，请稍后重试") }
-        return when (req.kind) {
-            "lexicon_list" -> {
-                maybeExportOnHost()
-                ClipboardSyncWireResponse(true, requestId, req.kind, lexiconFiles = listLocal(), lexiconOwner = me)
-            }
-            "lexicon_get" -> {
-                val (owner, name) = parsePath(req.lexiconPath)
-                val f = fileFor(owner, name)
-                if (!f.isFile) return fail("主机上没有这份词库快照")
-                val chunk = readChunk(f, req.blobOffset)
-                ClipboardSyncWireResponse(true, requestId, req.kind, statusHash = sha256(f), blobTotal = f.length(),
-                    blobData = java.util.Base64.getEncoder().encodeToString(chunk))
-            }
-            "lexicon_put" -> {
-                val (owner, name) = parsePath(req.lexiconPath)
-                if (owner != req.lexiconOwner) return fail("只能上传本机自己的词库快照")
-                if (owner == me) return fail("installation_id 与主机相同，请在其中一台设备上删除 installation.yaml 后重新部署")
-                if (!claimOwner(owner, req.clientId)) return fail("该 Rime 设备 id 已绑定到另一台设备，已拒绝")
-                val data = java.util.Base64.getDecoder().decode(req.blobData.orEmpty())
-                val done = acceptChunk(owner, name, req.blobOffset, req.blobTotal, req.blobHash.orEmpty(), data, req.clientId)
-                if (done) scheduleHostMerge()
-                ClipboardSyncWireResponse(true, requestId, req.kind)
-            }
-            else -> fail("未知的词库请求")
-        }
-    }
-
-    private fun maybeExportOnHost() {
-        val last = prefs().getLong(KEY_LAST_EXPORT, 0L)
-        if (System.currentTimeMillis() - last < HOST_EXPORT_STALE_MS || inputViewActive) return
-        prefs().edit().putLong(KEY_LAST_EXPORT, System.currentTimeMillis()).apply()
-        scope.launch { runCatching { mergeAndExport() } }
-    }
-
-    /** 主机收到新快照：10 秒内的多份合并成一次，键盘空闲时再交给 Rime。 */
-    private fun scheduleHostMerge() {
-        if (hostMergeJob?.isActive == true) return
-        hostMergeJob = scope.launch {
-            delay(10_000)
-            if (inputViewActive) { mergePending = true; return@launch }
-            runCatching { mergeAndExport() }.onFailure { Timber.w(it, "lexicon host merge failed") }
-        }
-    }
-
     // ---------------- 与 Rime 交互 ----------------
 
     private suspend fun runRime(path: String): Boolean {
@@ -347,27 +261,37 @@ object RimeLexiconSync {
      */
     suspend fun mergeAndExport(): Boolean {
         if (inputViewActive) { mergePending = true; return false }
-        val me = installationId() ?: return false
+        val me = installationId()
+        if (me == null) {
+            prepare()
+            recordResult("Rime 尚未初始化，请稍后重试")
+            return false
+        }
         val mine = File(syncDir(), me)
         val before = newestMtime(mine)
         // 上次 sync 残留的 .temp.userdb 会被 librime 当真实词库遍历并报错，sync 前先清掉
         cleanupRimeTemp()
         // 先用流式拷贝把配置备份写到位：内容一致时 librime 判 up-to-date 跳过 copy_file（绕开 0B 问题）
-        me.let { preBackupConfigFiles(rimeDir(), File(syncDir(), it)) }
-        if (!runRime("sync")) { mergePending = true; return false }
+        preBackupConfigFiles(rimeDir(), mine)
+        if (!runRime("sync")) {
+            mergePending = true
+            recordResult("无法调用 Rime 同步")
+            return false
+        }
         mergePending = false
         // custom_phrase 是静态词典（enable_user_dict=false），Rime sync 只合并 userdb 不会动它：
         // 把其他设备 sync/<id>/ 传来的 custom_phrase.dict.yaml 合并进本机 rime 根目录，变化时重新编译。
         val customChanged = mergeCustomPhraseConfig()
         if (customChanged) runRime("deploy")
-        prefs().edit().putLong(KEY_LAST_EXPORT, System.currentTimeMillis()).apply()
         val deadline = SystemClock.elapsedRealtime() + EXPORT_WAIT_MS
+        var exported = false
         while (SystemClock.elapsedRealtime() < deadline) {
             delay(1_000)
             // 导出完成后再多等 2 秒，等 Rime 写完同一批里的其他词典
-            if (newestMtime(mine) > before) { delay(2_000); return true }
+            if (newestMtime(mine) > before) { delay(2_000); exported = true; break }
         }
-        Timber.w("lexicon: rime sync did not update %s within %d ms", mine, EXPORT_WAIT_MS)
+        if (!exported) Timber.w("lexicon: rime sync did not update %s within %d ms", mine, EXPORT_WAIT_MS)
+        recordResult(if (exported) null else "Rime 未在 ${EXPORT_WAIT_MS / 1000} 秒内导出新快照")
         return true
     }
 
@@ -432,8 +356,9 @@ object RimeLexiconSync {
             .forEach { sub ->
                 val src = File(sub, CUSTOM_PHRASE_CONFIG)
                 if (!src.isFile || !hasRimeDictHeader(src)) return@forEach
-                val sBody = src.readLines().drop(
-                    src.readLines().indexOfFirst { it.trim() == "---" }.let { if (it < 0) 0 else it + 1 })
+                val srcLines = src.readLines()
+                val sBody = srcLines.drop(
+                    srcLines.indexOfFirst { it.trim() == "---" }.let { if (it < 0) 0 else it + 1 })
                 sBody.forEach { l ->
                     if (!isEntry(l)) return@forEach
                     val t = l.trim()

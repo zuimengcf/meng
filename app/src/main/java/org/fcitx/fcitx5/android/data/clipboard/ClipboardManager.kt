@@ -188,6 +188,10 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
     private suspend fun updateItemCount() {
         itemCount = clbDao.itemCount()
     }
+    /** 供对等同步适配器写回后刷新条目计数（不产生 Room 失效）。 */
+    internal suspend fun refreshItemCountInternal() {
+        updateItemCount()
+    }
 
     internal suspend fun clearLastEntryAndRefreshCount() {
         lastEntry = null
@@ -284,6 +288,10 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             // 幂等：没有旧图片行时什么也不做。
             runCatching { ClipImageStore.migrateLegacyFromClipboard() }
             runCatching { ClipImageStore.migrateIfNeeded() }
+            // 【对等同步·旧数据回填】syncId 为空的行（升级前的历史数据 / 取消分组、导入留下的）
+            // 不回填就永远进不了同步（PeerCollection 以 syncId 为主键，空 key 直接跳过）。
+            // 幂等：没有空 syncId 行时什么也不做。
+            runCatching { backfillLegacySyncIds() }
         }
         launch {
             while (isActive) {
@@ -531,6 +539,42 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         text = e.text, pinned = e.pinned, timestamp = e.timestamp, type = e.type,
         sensitive = e.sensitive, deleted = deleted, groupName = groupNameById(e.groupId),
         imagePath = e.imagePath, groupSyncId = e.groupSyncId, sortOrder = e.sortOrder)
+
+    /**
+     * 旧数据回填：给 syncId 为空的行补跨设备主键并追加一条基线操作，让它们进入同步。
+     *
+     * 谁会产生空 syncId 的行：升级前的历史数据、旧协议（房间模式）的导入路径、
+     * 以及任何绕过 [ClipboardOplog] 直接插表的遗留代码。不回填的话这些行
+     * 永远不进同步（`ClipboardPeerCollection` 以 syncId 为主键，空 key 直接跳过），
+     * 且「未同步」筛选会把它们全部亮出来。
+     *
+     * 设计：
+     * - 幂等：只处理 `syncId=''` 的行，`backfillSyncId` 带 `AND syncId=''` 条件，并发也不会双写；
+     * - `updatedAt` 重置为当前变异时钟（旧行的 0 会在字段级 LWW 里永远输给任何对端版本）；
+     * - `hasBeenSynced=1`：这些行在被回填前从未暴露给任何对端，但回填本身不产生新内容，
+     *   若置 0 会立刻被自动同步推给所有设备——与旧版本「升级后数据不主动上传」的语义一致；
+     * - 同时补一条基线 op，避免恢复/快照路径把回填行当孤儿。
+     */
+    private suspend fun backfillLegacySyncIds() = withSyncLock {
+        val legacy = clbDao.getLegacyNoSyncId()
+        if (legacy.isEmpty()) return@withSyncLock
+        Timber.i("clipboard: backfilling %d legacy row(s) with syncId", legacy.size)
+        for (row in legacy) {
+            val syncId = ClipboardOplog.newSyncId()
+            val now = nextMutationTime()
+            val updated = row.copy(
+                syncId = syncId, updatedAt = now, hasBeenSynced = true,
+                lastModifiedBy = ClipboardOplog.deviceId,
+            )
+            ClipboardOplog.withTransaction(clbDb) {
+                if (clbDao.backfillSyncId(row.id, syncId, now) > 0) {
+                    ClipboardOplog.append(ClipboardOplog.OP_HISTORY_ENTRY, syncId,
+                        entry = entryOp(updated, deleted = row.deleted), ts = now)
+                }
+            }
+        }
+        updateItemCount()
+    }
     suspend fun pin(id: Int) = mutateEntry(id, ClipboardOplog.OP_PIN) { it.copy(pinned = true) }
     suspend fun unpin(id: Int) = mutateEntry(id, ClipboardOplog.OP_PIN) { it.copy(pinned = false) }
     suspend fun updateText(id: Int, text: String) = mutateEntry(id, ClipboardOplog.OP_UPDATE_TEXT) { it.copy(text = text) }
