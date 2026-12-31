@@ -116,7 +116,9 @@ class LayoutSwitchKey(
     displayText: String,
     val to: String = "",
     percentWidth: Float = 0.15f,
-    variant: Variant = Variant.Alternative
+    variant: Variant = Variant.Alternative,
+    /** 长按弹出菜单（如 ?123 键长按 → 笔画 / 九键）。null 表示无菜单。 */
+    popup: Array<Popup>? = null
 ) : KeyDef(
     Appearance.Text(
         displayText,
@@ -127,7 +129,8 @@ class LayoutSwitchKey(
     ),
     setOf(
         Behavior.Press(KeyAction.LayoutSwitchAction(to))
-    )
+    ),
+    popup
 )
 
 class BackspaceKey(

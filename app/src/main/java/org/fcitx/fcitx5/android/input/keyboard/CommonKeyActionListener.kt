@@ -37,6 +37,8 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.ShowInputMethodPickerAc
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SpaceLongPressAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SymAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.UnicodeAction
+import org.fcitx.fcitx5.android.input.nativeime.NativeImeSessionHolder
+import org.fcitx.fcitx5.android.input.preedit.PreeditComponent
 import org.fcitx.fcitx5.android.input.pair.AutoPairBridge
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindowManager
@@ -59,6 +61,7 @@ class CommonKeyActionListener :
     private val service by manager.inputMethodService()
     private val preeditState: PreeditEmptyStateComponent by manager.must()
     private val horizontalCandidate: HorizontalCandidateComponent by manager.must()
+    private val preedit: PreeditComponent by manager.must()
     private val windowManager: InputWindowManager by manager.must()
 
     private var lastPickerType by AppPrefs.getInstance().internal.lastPickerType
@@ -100,6 +103,71 @@ class CommonKeyActionListener :
         if (horizontalCandidate.calculatorShowing) horizontalCandidate.hideCalculatorCandidate()
     }
 
+    /** 退出原生输入辅助：清会话 + 收起候选栏覆盖态（切键盘时由 KeyboardWindow 调用）。 */
+    fun exitNativeIme() {
+        NativeImeSessionHolder.session.exit()
+        preedit.updateNativePreedit("")
+        service.finishComposing()
+        if (horizontalCandidate.nativeImeShowing) horizontalCandidate.hideNativeImeCandidates()
+    }
+
+    /**
+     * 结束这一段原生输入：清会话、清输入预览与 composing、收起覆盖态候选。
+     * 上屏（点候选 / 空格提交 / 清空）之后都走这里，避免输入框里残留 composing 串。
+     */
+    fun endNativeSegment() {
+        NativeImeSessionHolder.session.clear()
+        preedit.updateNativePreedit("")
+        service.finishComposing()
+        if (horizontalCandidate.nativeImeShowing) horizontalCandidate.hideNativeImeCandidates()
+    }
+
+    /**
+     * 原生输入辅助按键分发：笔画码 / 九键数字 / 字母喂给 [NativeImeSessionHolder.session]，
+     * 用候选栏覆盖态显示结果（与计算器同一套范式）。
+     */
+    private fun handleNativeImeKey(key: String) {
+        val session = NativeImeSessionHolder.session
+        when (session.mode) {
+            org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.Stroke -> {
+                if (key.length == 1) session.appendStroke(key[0])
+            }
+            org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.T9 -> {
+                if (key.length == 1 && key[0] in '2'..'9') session.appendDigit(key[0])
+                else if (key.length == 1 && key[0] in 'a'..'z') session.appendLetter(key[0])
+                else if (key.length == 1 && key[0] == '0') { /* 0 在九键中未映射，忽略 */ }
+            }
+            else -> {
+                session.setMode(org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.Stroke)
+                if (key.length == 1) session.appendStroke(key[0])
+            }
+        }
+        refreshNativeImeUi(session)
+    }
+
+    /** 统一刷新原生输入辅助的 UI：输入预览（preedit）+ 候选栏覆盖态。 */
+    private fun refreshNativeImeUi(
+        session: org.fcitx.fcitx5.android.input.nativeime.NativeImeSession
+    ) {
+        // 部首筛字拼满（有字恰等于「部首码+buffer」且无更长延伸）：自动上屏该字。
+        // 放在刷新 UI 之前，满了就根本没有「下一笔」可打，候选已到头。
+        if (session.pendingRadicalNo >= 0 && session.radicalFilterComplete()) {
+            val ch = session.radicalFilterExactChar()
+            if (ch != null) service.commitText(ch)
+            endNativeSegment()
+            return
+        }
+        val shown = session.preeditDisplay()
+        preedit.updateNativePreedit(shown)
+        service.setNativeComposing(shown)
+        val candidates = session.currentCandidates()
+        if (candidates.isEmpty()) {
+            if (horizontalCandidate.nativeImeShowing) horizontalCandidate.hideNativeImeCandidates()
+        } else {
+            horizontalCandidate.showNativeImeCandidates(candidates)
+        }
+    }
+
     /**
      * 按键发声（音乐键盘等）：把这次 KeyAction 换算成「用户实际敲下的字符」去查表。
      *
@@ -139,14 +207,20 @@ class CommonKeyActionListener :
             else -> null
         }
         if (ch != null && ch.length == 1) {
-            org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.playFor(ch, context)
+            // 一次按键只响一个声源：主题声效 → 音乐键盘插件 → 自带 000（见 KeySfx）
+            org.fcitx.fcitx5.android.input.keysound.KeySfx.playChar(ch, context)
             return
         }
         // 无字符的按键：只有 SymAction 会走到这里（BackSpace/Return/Tab/方向键…）。
         // Shift 之类的修饰键若也发 SymAction，它们落在 0xFFE1 以上，一并按功能键处理——
         // 但那类键在大多数布局里只改 states、不发 action，实际不会响。
         if (action is SymAction && isPlainFunctionKey(action.sym.sym)) {
-            org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.playRandom(context)
+            // 退格走 delete 采样，其余功能键走 hold 采样（主题包的动作名）
+            val sfxAction = when (action.sym.sym) {
+                org.fcitx.fcitx5.android.core.FcitxKeyMapping.FcitxKey_BackSpace -> "delete"
+                else -> "hold"
+            }
+            org.fcitx.fcitx5.android.input.keysound.KeySfx.playFunction(sfxAction, context)
         }
     }
 
@@ -193,10 +267,59 @@ class CommonKeyActionListener :
             // 发声失败/没装插件都只是静音，下面的分发照旧执行。
             playKeySound(action)
             when (action) {
-                is FcitxKeyAction -> service.postFcitxJob {
-                    sendKey(action.act, action.states.states, action.code)
+                is FcitxKeyAction -> {
+                    // 九键盘的分词键（`'`）：打成音节边界，不交给引擎（否则会被引擎当
+                    // 普通字符上屏 / 提交候选，出现「63 还没选字就被上屏」）。
+                    if (action.act == "'" && NativeImeSessionHolder.session.mode ==
+                        org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.T9
+                    ) {
+                        NativeImeSessionHolder.session.addBoundary()
+                        refreshNativeImeUi(NativeImeSessionHolder.session)
+                        return@KeyActionListener
+                    }
+                    service.postFcitxJob {
+                        sendKey(action.act, action.states.states, action.code)
+                    }
                 }
                 is SymAction -> {
+                    // 原生输入辅助（笔画/九键）里退格只删输入串，不发给引擎也不真删文本。
+                    // 判据用「会话模式 + 输入串非空」，不能用覆盖态——候选为空时覆盖态已收起，
+                    // 那时按退格必须仍然只删输入串，否则会误删输入框里已有的文字。
+                    // 部首筛字中退格删空 buffer 时退出筛字态（回到部首候选列表）。
+                    if (action.sym.sym == FcitxKeyMapping.FcitxKey_BackSpace &&
+                        NativeImeSessionHolder.session.isTypingNative()
+                    ) {
+                        val session = NativeImeSessionHolder.session
+                        session.backspace()
+                        if (session.pendingRadicalNo >= 0 && session.bufferText().isEmpty()) {
+                            session.exitRadicalFilter()
+                        }
+                        refreshNativeImeUi(session)
+                        return@KeyActionListener
+                    }
+                    // 部首筛字中回车：上屏当前拼成的字（恰好等于「部首码+buffer」的字，
+                    // 没有就上屏首候选），结束这一段输入。
+                    if (action.sym.sym == FcitxKeyMapping.FcitxKey_Return &&
+                        NativeImeSessionHolder.session.pendingRadicalNo >= 0
+                    ) {
+                        val session = NativeImeSessionHolder.session
+                        val exact = session.radicalFilterExactChar()
+                        val cands = session.currentCandidates()
+                        val commit = exact ?: cands.firstOrNull()?.text
+                        if (commit != null) service.commitText(commit)
+                        endNativeSegment()
+                        return@KeyActionListener
+                    }
+                    // 原生输入辅助里空格 = 提交首候选（同拼音输入法惯例）
+                    if (action.sym.sym == FcitxKeyMapping.FcitxKey_space &&
+                        horizontalCandidate.nativeImeShowing
+                    ) {
+                        val session = NativeImeSessionHolder.session
+                        val first = session.currentCandidates().firstOrNull()
+                        if (first != null) service.commitText(first.text)
+                        endNativeSegment()
+                        return@KeyActionListener
+                    }
                     calculatorSession.handleSym(action.sym.sym)
                     updateCalculatorCandidate()
                     service.postFcitxJob {
@@ -221,6 +344,14 @@ class CommonKeyActionListener :
                             }
                         } else {
                             sendKey(action.sym, action.states)
+                        }
+                        // 按空格 = 陪桌宠说话（站点版 spaceTalk）：只在桌宠挂载时生效
+                        if (action.sym.sym == FcitxKeyMapping.FcitxKey_space &&
+                            !action.states.ctrl && !action.states.alt && !action.states.meta
+                        ) {
+                            service.lifecycleScope.launch {
+                                org.fcitx.fcitx5.android.input.enhance.EnhancePet.spaceTalk()
+                            }
                         }
                     }
                 }
@@ -302,6 +433,17 @@ class CommonKeyActionListener :
                     ContextCompat.getMainExecutor(service).execute {
                         windowManager.attachWindow(key)
                     }
+                }
+                is KeyAction.NativeImeInputAction -> handleNativeImeKey(action.key)
+                is KeyAction.NativeImeExitAction -> {
+                    NativeImeSessionHolder.session.exit()
+                    preedit.updateNativePreedit("")
+                    service.finishComposing()
+                    if (horizontalCandidate.nativeImeShowing) horizontalCandidate.hideNativeImeCandidates()
+                }
+                is KeyAction.NativeImeClearAction -> {
+                    NativeImeSessionHolder.session.clear()
+                    refreshNativeImeUi(NativeImeSessionHolder.session)
                 }
                 is SpaceLongPressAction -> {
                     when (spaceKeyLongPressBehavior) {

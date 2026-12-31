@@ -182,6 +182,8 @@ abstract class BaseKeyboard(
             }
             if (def is SpaceKey) {
                 spaceKeys.add(this)
+                // 桌宠台词显示屏：空格键的字就是它的对话框（见 PetSpaceBar）
+                org.fcitx.fcitx5.android.input.enhance.PetSpaceBar.attach(this)
                 swipeEnabled = spaceSwipeMoveCursor.getValue()
                 swipeRepeatEnabled = true
                 swipeThresholdX = selectionSwipeThreshold

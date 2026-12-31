@@ -40,4 +40,21 @@ sealed class KeyAction {
     data class PickerSwitchAction(val key: PickerWindow.Key? = null) : KeyAction()
 
     data object SpaceLongPressAction : KeyAction()
+
+    /**
+     * 原生输入辅助按键（笔画码 / 九键数字 / 字母）。
+     *
+     * 这些键**不发给 fcitx**，只喂给 [org.fcitx.fcitx5.android.input.nativeime.NativeImeSession]，
+     * 候选由候选栏覆盖态显示（同计算器那套）。
+     */
+    data class NativeImeInputAction(val key: String) : KeyAction()
+
+    /** 退出原生输入辅助（切回普通键盘 / 上屏后）。 */
+    data object NativeImeExitAction : KeyAction()
+
+    /** 在原生数字键盘内切换笔画 / 九键盘面。 */
+    data object NativeImeToggleMode : KeyAction()
+    /** 清空原生输入串（数字键盘的「清空」键）。 */
+    data object NativeImeClearAction : KeyAction()
+
 }

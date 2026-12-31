@@ -6,6 +6,7 @@ package org.fcitx.fcitx5.android.input.preedit
 
 import android.view.View
 import org.fcitx.fcitx5.android.core.FcitxEvent
+import org.fcitx.fcitx5.android.core.FormattedText
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcastReceiver
@@ -39,7 +40,45 @@ class PreeditComponent : UniqueComponent<PreeditComponent>(), Dependent, InputBr
         }
     }
 
+    /** 原生输入辅助（笔画 / 九键）的输入串；非空时压过引擎 preedit。 */
+    private var nativePreedit: String = ""
+
+    /**
+     * 显示原生输入串（笔画串 / 数字串）。
+     *
+     * 原生输入不走 fcitx，引擎的 preedit 永远是空的；没有这一步，用户打下笔画
+     * 在输入框里什么都看不到。空串＝收起。
+     */
+    fun updateNativePreedit(text: String) {
+        nativePreedit = text
+        if (text.isNotEmpty()) {
+            showPreeditText(text)
+        } else {
+            showPreeditText("")
+        }
+    }
+
+    private fun showPreeditText(text: String) {
+        val data = if (text.isEmpty()) {
+            FcitxEvent.InputPanelEvent.Data()
+        } else {
+            FcitxEvent.InputPanelEvent.Data(
+                preedit = FormattedText(arrayOf(text), intArrayOf(0), text.length),
+                auxUp = FormattedText.Empty,
+                auxDown = FormattedText.Empty,
+                tabs = emptyArray()
+            )
+        }
+        ui.update(data)
+        ui.root.visibility = if (ui.visible) View.VISIBLE else View.INVISIBLE
+    }
+
     override fun onInputPanelUpdate(data: FcitxEvent.InputPanelEvent.Data) {
+        // 原生输入串还在时不还原引擎（空的）preedit，否则刚打下的笔画串会闪没
+        if (nativePreedit.isNotEmpty()) {
+            showPreeditText(nativePreedit)
+            return
+        }
         ui.update(data)
         ui.root.visibility = if (ui.visible) View.VISIBLE else View.INVISIBLE
     }

@@ -53,6 +53,20 @@ class AutoScaleTextView @JvmOverloads constructor(
     private var textScaleX = 1.0f
     private var textScaleY = 1.0f
 
+    /**
+     * 外部改过 [scaleMode] / [maxWidth] / 文本之后，强制重算一次缩放与基线。
+     *
+     * 【为什么需要】[setText] 会置脏，但「只改 scaleMode/maxWidth 不动文本」时
+     * [needsCalculateTransform] 仍是 false，下一次 draw 会沿用旧变换；
+     * 而 maxWidth 变化要重新 measure 才生效。这里一并置脏并触发重排。
+     */
+    fun forceRecalc() {
+        needsMeasureText = true
+        needsCalculateTransform = true
+        requestLayout()
+        invalidate()
+    }
+
     override fun setText(charSequence: CharSequence?, bufferType: BufferType) {
         if (charSequence == null || !text.contentEquals(charSequence)) {
             needsMeasureText = true

@@ -37,6 +37,11 @@ import org.fcitx.fcitx5.android.input.dependency.fcitx
 import org.fcitx.fcitx5.android.input.dependency.inputMethodService
 import org.fcitx.fcitx5.android.input.dependency.inputView
 import org.fcitx.fcitx5.android.input.dependency.theme
+import org.fcitx.fcitx5.android.input.nativeime.NativeCandidate
+import org.fcitx.fcitx5.android.input.nativeime.NativeCandidateKind
+import org.fcitx.fcitx5.android.input.nativeime.NativeCandidateExtras
+import org.fcitx.fcitx5.android.input.nativeime.NativeImeData
+import org.fcitx.fcitx5.android.input.nativeime.NativeImeSessionHolder
 import org.mechdancer.dependency.manager.must
 import splitties.dimensions.dp
 import kotlin.math.max
@@ -50,6 +55,7 @@ class HorizontalCandidateComponent :
     private val service by manager.inputMethodService()
     private val inputView by manager.inputView()
     private val bar: KawaiiBarComponent by manager.must()
+    private val preedit: org.fcitx.fcitx5.android.input.preedit.PreeditComponent by manager.must()
 
     /** 数字键盘计算器引擎（共享单例，按键分发喂入）。 */
     private val calculator = CalculatorEngineHolder.engine
@@ -60,6 +66,94 @@ class HorizontalCandidateComponent :
 
     /** 计算候选只覆盖显示，不丢弃期间收到的普通候选。 */
     private var lastNativeCandidates = FcitxEvent.CandidateListEvent.Data(total = 0)
+
+    /** 原生输入辅助（笔画 / 九键 / 拆字 / 符号）候选覆盖态。 */
+    var nativeImeShowing = false
+        private set
+
+    /** 原生候选当前展示的数据（点选时按 idx 取）。 */
+    private var nativeImeCandidates: List<NativeCandidate> = emptyList()
+
+    /**
+     * 展开候选页取原生候选用（覆盖态期间）。
+     * 原生候选不在 fcitx 引擎里，展开页问引擎是要不到的，只能从这里拿。
+     */
+    val nativeImeCandidateList: List<NativeCandidate> get() = nativeImeCandidates
+
+    /**
+     * 展开页点了一个原生候选：上屏并结束这一段原生输入。
+     * @return true 表示已处理（调用方不要再走 fcitx.select）
+     */
+    fun commitNativeCandidateAt(index: Int): Boolean {
+        if (!nativeImeShowing) return false
+        val picked = nativeImeCandidates.getOrNull(index) ?: return false
+        // 九键的「拼音建议」（ma / na）：点它不是上屏，是锁定音节 → 重新列这个音节的字
+        if (picked.kind == NativeCandidateKind.T9Pinyin) {
+            NativeImeSessionHolder.session.chooseSyllable(picked.text)
+            val cands = NativeImeSessionHolder.session.currentCandidates()
+            if (cands.isNotEmpty()) showNativeImeCandidates(cands)
+            else hideNativeImeCandidates()
+            return true
+        }
+        // 笔画的部首候选：不上屏，进入「以该部首筛字」——候选直接换成该部首下的字
+        // （花落苦若…），继续打笔画可收窄；拼满自动上屏，回车强制上屏首候选。
+        val session = NativeImeSessionHolder.session
+        if (session.mode == org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.Stroke &&
+            NativeImeData.stroke().isRadical(picked.text) &&
+            session.pendingRadicalNo < 0
+        ) {
+            if (session.startRadicalFilter(picked.text)) {
+                val cands = session.currentCandidates()
+                if (cands.isNotEmpty()) showNativeImeCandidates(cands)
+                else hideNativeImeCandidates()
+                return true
+            }
+            // 查不到部首号：退回直接上屏
+        }
+        service.commitText(picked.text)
+        val session2 = NativeImeSessionHolder.session
+        // 九键无边界连打选单字（6262 选「妈」）：只消费首音节数字（62），
+        // 剩余 `62` 留在 buffer 等待第二个字——拼音组词的正确节奏
+        if (session2.mode == org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.T9 &&
+            picked.text.length == 1 &&
+            session2.retainFirstSyllableAfterCommit(picked.text) != null
+        ) {
+            val cands = session2.currentCandidates()
+            if (cands.isNotEmpty()) {
+                showNativeImeCandidates(cands)
+                val shownPreedit = session2.preeditDisplay()
+                preedit.updateNativePreedit(shownPreedit)
+                service.setNativeComposing(shownPreedit)
+                return true
+            }
+        }
+        // 九键分词（62'63）：只结算首段，剩余 `63` 留在 buffer 继续输入
+        if (session2.mode == org.fcitx.fcitx5.android.input.nativeime.NativeImeMode.T9 &&
+            session2.retainAfterCommit() != null
+        ) {
+            val cands = session2.currentCandidates()
+            if (cands.isNotEmpty()) {
+                showNativeImeCandidates(cands)
+                val shownPreedit = session2.preeditDisplay()
+                preedit.updateNativePreedit(shownPreedit)
+                service.setNativeComposing(shownPreedit)
+                return true
+            }
+        }
+        session2.clear()
+        preedit.updateNativePreedit("")
+        service.finishComposing()
+        hideNativeImeCandidates()
+        return true
+    }
+
+    /**
+     * 候选栏尾部追加的原生增强候选（符号 emoji / 拆字）。
+     *
+     * 位置从 [baseCandidateCount] 开始，点选时直接 commitText，不走 fcitx select。
+     */
+    private var appendedExtras: List<CandidateWord> = emptyList()
+    private var baseCandidateCount = 0
 
     private val fillStyle by AppPrefs.getInstance().keyboard.horizontalCandidateStyle
     private val maxSpanCountPref by lazy {
@@ -94,9 +188,14 @@ class HorizontalCandidateComponent :
 
     private fun refreshExpanded(childCount: Int) {
         _expandedCandidateOffset.tryEmit(childCount)
+        // 原生输入辅助（笔画/九键）候选可上百条：候选栏不滚动时 Flexbox 会把
+        // 屏幕外的条目也 layout 出来，childCount == total，按旧判定会以为
+        // 「没有溢出」而把展开键藏掉（用户：候选根本没放出来 / 不能展开）。
+        // 原生候选存在时一律视为可展开——展开页本来就是竖向滚动的网格。
+        val empty = if (nativeImeShowing) false else (adapter.total == childCount)
         bar.expandButtonStateMachine.push(
             ExpandedCandidatesUpdated,
-            ExpandedCandidatesEmpty to (adapter.total == childCount)
+            ExpandedCandidatesEmpty to empty
         )
     }
 
@@ -109,6 +208,16 @@ class HorizontalCandidateComponent :
                     flexGrow = layoutFlexGrow
                 }
                 holder.itemView.setOnClickListener {
+                    if (nativeImeShowing) {
+                        // 原生输入辅助候选：上屏字/emoji，并结束这一段输入
+                        commitNativeCandidateAt(holder.idx)
+                        return@setOnClickListener
+                    }
+                    // 尾部追加的原生增强候选（emoji / 拆字）：直接上屏，不走 fcitx select
+                    if (holder.idx >= baseCandidateCount && holder.idx < baseCandidateCount + appendedExtras.size) {
+                        service.commitText(holder.candidate.text)
+                        return@setOnClickListener
+                    }
                     if (calculatorShowing) {
                         // 计算器候选：候选栏显示 `算式=答案`，点选上屏答案并结束本次计算
                         val text = calculator.result()
@@ -201,12 +310,17 @@ class HorizontalCandidateComponent :
         // （calculator.result() 可能为 null，此时什么也不做），表现为「候选区点击失灵」。
         // 新输入会话开始时强制退出覆盖态。
         if (calculatorShowing) hideCalculatorCandidate()
+        if (nativeImeShowing) hideNativeImeCandidates()
     }
 
     override fun onCandidateUpdate(data: FcitxEvent.CandidateListEvent.Data) {
         lastNativeCandidates = data.copy(candidates = data.candidates.copyOf())
         // 计算器激活时，用计算器结果候选覆盖 fcitx 候选
         if (calculatorShowing) {
+            return
+        }
+        // 原生输入辅助覆盖态期间不让 fcitx 候选冲掉展示
+        if (nativeImeShowing) {
             return
         }
         val candidates = data.candidates
@@ -231,9 +345,15 @@ class HorizontalCandidateComponent :
                 secondLayoutPassNeeded = false
             }
         }
-        adapter.updateCandidates(candidates, total)
+        // 尾部追加原生增强候选（emoji / 拆字），只挂首候选
+        val extras = if (candidates.isNotEmpty())
+            NativeCandidateExtras.extrasFor(candidates) else emptyArray()
+        val shown = if (extras.isEmpty()) candidates else candidates + extras
+        baseCandidateCount = candidates.size
+        appendedExtras = extras.toList()
+        adapter.updateCandidates(shown, total + extras.size)
         // not sure why empty candidates won't trigger `FlexboxLayoutManager#onLayoutCompleted()`
-        if (candidates.isEmpty()) {
+        if (shown.isEmpty()) {
             refreshExpanded(0)
         }
     }
@@ -264,6 +384,47 @@ class HorizontalCandidateComponent :
     fun hideCalculatorCandidate() {
         calculatorShowing = false
         // 先恢复实际候选和对应标志，再退出覆盖；无需等待下一次 fcitx 事件。
+        onCandidateUpdate(lastNativeCandidates)
+        bar.onCandidateUpdate(lastNativeCandidates)
+        bar.notifyCandidateEmpty()
+    }
+
+    /**
+     * 展示原生输入辅助候选（笔画 / 九键 / 拆字 / 符号）。
+     *
+     * 数据来自 [NativeImeSessionHolder.session]，候选栏用与计算器相同的覆盖态：
+     * 期间 fcitx 候选被挂起，点选后上屏并退出覆盖。
+     *
+     * @return 是否有候选可显示；无候选时自动收起覆盖态
+     */
+    fun showNativeImeCandidates(candidates: List<NativeCandidate>): Boolean {
+        if (candidates.isEmpty()) {
+            hideNativeImeCandidates()
+            return false
+        }
+        nativeImeCandidates = candidates
+        nativeImeShowing = true
+        // 原生候选可能几十上百条（笔画 200、九键 30），不能沿用上次 fcitx 更新留下的
+        // 填充宽度（minWidth 会把每条撑宽、flexGrow 会拉伸）——恢复成自然宽度，
+        // 溢出部分靠候选栏横向滚动看全（layoutManager 已放开 native 态的横向滚动）。
+        layoutMinWidth = 0
+        layoutFlexGrow = 0f
+        secondLayoutPassNeeded = false
+        val words = Array(candidates.size) { i ->
+            val c = candidates[i]
+            CandidateWord("", c.text, c.comment)
+        }
+        adapter.updateCandidates(words, words.size)
+        refreshExpanded(words.size)
+        bar.notifyCandidateNonEmpty()
+        return true
+    }
+
+    /** 隐藏原生输入辅助候选，恢复 fcitx 候选显示。 */
+    fun hideNativeImeCandidates() {
+        if (!nativeImeShowing) return
+        nativeImeShowing = false
+        nativeImeCandidates = emptyList()
         onCandidateUpdate(lastNativeCandidates)
         bar.onCandidateUpdate(lastNativeCandidates)
         bar.notifyCandidateEmpty()

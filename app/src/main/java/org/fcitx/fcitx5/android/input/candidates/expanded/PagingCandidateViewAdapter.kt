@@ -14,16 +14,16 @@ import org.fcitx.fcitx5.android.input.candidates.CandidateItemUi
 import org.fcitx.fcitx5.android.input.candidates.CandidateViewHolder
 
 open class PagingCandidateViewAdapter(val theme: Theme) :
-    PagingDataAdapter<CandidateWord, CandidateViewHolder>(diffCallback) {
+    PagingDataAdapter<IndexedCandidate, CandidateViewHolder>(diffCallback) {
 
     companion object {
         /**
          * Always re-bind all [CandidateViewHolder]s every time to make sure `idx` is up-to-date.
          * [CandidateViewHolder.update] would skip unnecessary UI updates.
          */
-        private val diffCallback = object : DiffUtil.ItemCallback<CandidateWord>() {
-            override fun areItemsTheSame(oldItem: CandidateWord, newItem: CandidateWord) = false
-            override fun areContentsTheSame(oldItem: CandidateWord, newItem: CandidateWord) = false
+        private val diffCallback = object : DiffUtil.ItemCallback<IndexedCandidate>() {
+            override fun areItemsTheSame(oldItem: IndexedCandidate, newItem: IndexedCandidate) = false
+            override fun areContentsTheSame(oldItem: IndexedCandidate, newItem: IndexedCandidate) = false
         }
     }
 
@@ -40,7 +40,11 @@ open class PagingCandidateViewAdapter(val theme: Theme) :
     }
 
     override fun onBindViewHolder(holder: CandidateViewHolder, position: Int) {
-        val candidate = getItem(position) ?: CandidateWord.Empty
-        holder.update(position + offset, candidate)
+        val item = getItem(position)
+        // 【下标用条目自己带的原始下标，不再用 position + offset】
+        // 单字模式下这一页是「筛过的子集」，视图位置与引擎顺位不是一回事；
+        // 用 position 会点错候选（点了第 5 个单字上屏第 5 个词）。
+        // 普通模式时 [IndexedCandidate.index] 就是 startIndex + i，与旧算法等价。
+        holder.update(item?.index ?: (position + offset), item?.word ?: CandidateWord.Empty)
     }
 }

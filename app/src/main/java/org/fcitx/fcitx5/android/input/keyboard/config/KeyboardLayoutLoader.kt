@@ -5,8 +5,10 @@
 package org.fcitx.fcitx5.android.input.keyboard.config
 
 import android.util.AtomicFile
+import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.FcitxKeyMapping
 import org.fcitx.fcitx5.android.input.keyboard.AlphabetKey
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction
 import org.fcitx.fcitx5.android.input.keyboard.BackspaceKey
 import org.fcitx.fcitx5.android.input.keyboard.CapsKey
 import org.fcitx.fcitx5.android.input.keyboard.CommaKey
@@ -222,9 +224,33 @@ object KeyboardLayoutLoader {
             is KeySpec.Space -> SpaceKey()
             is KeySpec.MiniSpace -> MiniSpaceKey()
             is KeySpec.Return -> ReturnKey(width)
-            is KeySpec.LayoutSwitch -> LayoutSwitchKey(label, to, width, variant.variant())
+            is KeySpec.LayoutSwitch -> LayoutSwitchKey(
+                label, to, width, variant.variant(),
+                // ?123 键（to 为空 = 符号/数字页）长按可切到原生笔画 / 九键键盘
+                popup = if (to.isEmpty()) nativeAuxMenu() else null
+            )
         }
     }
+
+    /**
+     * `?123` 键长按菜单：原生笔画键盘 / 九键拼音键盘入口。
+     *
+     * 这两个键盘是纯 Kotlin 引擎（不依赖 fcitx addon），放进菜单避免占用主键位。
+     */
+    private fun nativeAuxMenu(): Array<KeyDef.Popup> = arrayOf(
+        KeyDef.Popup.Menu(
+            arrayOf(
+                KeyDef.Popup.Menu.Item(
+                    "笔画", R.drawable.ic_meng_stroke_24,
+                    KeyAction.LayoutSwitchAction(org.fcitx.fcitx5.android.input.nativeime.NativeImeKeyboards.STROKE)
+                ),
+                KeyDef.Popup.Menu.Item(
+                    "九键", R.drawable.ic_meng_ninekey_24,
+                    KeyAction.LayoutSwitchAction(org.fcitx.fcitx5.android.input.nativeime.NativeImeKeyboards.T9)
+                )
+            )
+        )
+    )
 
     /** 解析数字键盘按键的符号键码：接受十六进制串 `0xffb1` 或数字字符 `0`-`9`。 */
     private fun String.padSym(): Int {

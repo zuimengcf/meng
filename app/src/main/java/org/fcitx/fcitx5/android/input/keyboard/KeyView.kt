@@ -209,11 +209,10 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
         // 键位面积装不下要溢出键帽的光晕。特效统一画在键盘根上的 KeyboardFxOverlay
         // （铺满整块键盘，见 BaseKeyboard），这里只记特效名，按下时去 overlay 取层。
         //
-        // 普通主题（无 advanced 块，如内置「梦」）也走特效，用 FX_FALLBACK：
-        // 只画光池（色 = 强调色提亮），与网页端「未命中家族只出光池」同口径。
-        // 高级主题显式把两个 effect 都写成 "none" 时才不给特效。
+        // 特效只来自主题显式配置：无 advanced 块 / 未配特效家族 = 没有特效（不画兜底光池）。
+        // 用户可在混搭器里给任意主题挑特效家族（含别的主题包的家族，渲染端查合并表）。
         val fxOn = ThemeManager.prefs.layerEffect.getValue()
-        pressFx = if (fxOn) (spec?.pressEffect ?: KeyEffectsView.FX_FALLBACK) else "none"
+        pressFx = if (fxOn) (spec?.pressEffect ?: "none") else "none"
         longFx = if (fxOn) (spec?.longPressEffect ?: "none") else "none"
     }
 
@@ -237,7 +236,9 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
         val adv = theme.advanced
         val fx = overlay.attach(
             this, pressFx, longFx, advGlowColor(), radius,
-            adv?.effects ?: emptyMap(),
+            // 混搭可以选别的主题包的特效家族：用全主题合并定义表查，
+            // 只查本主题的 effects 会查不到 def 而退回光池兜底。
+            ThemeManager.allEffectDefs,
             adv?.pressShapePick?.ifEmpty { null },
             adv?.fxScale ?: org.fcitx.fcitx5.android.data.theme.ThemeAdvanced.DEFAULT_FX_SCALE,
             adv?.fxLongScale ?: org.fcitx.fcitx5.android.data.theme.ThemeAdvanced.DEFAULT_FX_LONG_SCALE,
@@ -290,7 +291,8 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
             else -> "letter"
         }
         val fileName = KeycapImages.fileNameFor(style, kind)
-        val path = theme.keycaps[fileName]
+        // 混搭可以选别的主题的键帽家族：本主题没有就查全主题合集
+        val path = theme.keycaps[fileName] ?: ThemeManager.allKeycapPaths[fileName]
         // 主题没内嵌键帽时，回退到 APK 内置的键帽素材库（assets/theme_keycaps）
         val bmp = path?.let { KeycapImages.decode(it) }
             ?: KeycapImages.decodeAsset(fileName)

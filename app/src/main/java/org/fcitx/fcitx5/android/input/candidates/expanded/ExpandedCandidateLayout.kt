@@ -16,8 +16,10 @@ import org.fcitx.fcitx5.android.input.keyboard.BackspaceKey
 import org.fcitx.fcitx5.android.input.keyboard.BaseKeyboard
 import org.fcitx.fcitx5.android.input.keyboard.ImageKeyView
 import org.fcitx.fcitx5.android.input.keyboard.ImageLayoutSwitchKey
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyDef
 import org.fcitx.fcitx5.android.input.keyboard.ReturnKey
+import org.fcitx.fcitx5.android.input.keyboard.TextKeyView
 import org.fcitx.fcitx5.android.utils.setVerticalScrollbarThumbColor
 import org.fcitx.fcitx5.android.utils.singleSideBorderDrawable
 import splitties.dimensions.dp
@@ -44,11 +46,33 @@ class ExpandedCandidateLayout(context: Context, theme: Theme) : ConstraintLayout
         companion object {
             const val UpBtnLabel = "U"
             const val DownBtnLabel = "D"
+            /** 单字模式开关（在箭头上方，用户要求的位置） */
+            const val SingleBtnLabel = "S"
 
             const val UpBtnId = 0xff55
             const val DownBtnId = 0xff56
+            const val SingleBtnId = 0xff57
+
+            /**
+             * 单字模式开关：**放在上箭头正上方**。
+             *
+             * 它和上下翻页键同属「展开页的局部控制」，所以用同一套
+             * `LayoutSwitchAction` 通道：BaseExpandedCandidateWindow 里按 label 分派，
+             * 不必为它另开一条 KeyAction（少一条链路 = 少一处会漏的地方）。
+             */
+            private class SingleModeKey : KeyDef(
+                KeyDef.Appearance.Text(
+                    displayText = "单字",
+                    textSize = 14f,
+                    percentWidth = 1f,
+                    variant = KeyDef.Appearance.Variant.Alternative,
+                    viewId = SingleBtnId,
+                ),
+                setOf(KeyDef.Behavior.Press(KeyAction.LayoutSwitchAction(SingleBtnLabel)))
+            )
 
             val Layout: List<List<KeyDef>> = listOf(
+                listOf(SingleModeKey()),
                 listOf(
                     ImageLayoutSwitchKey(
                         R.drawable.ic_baseline_arrow_upward_24,
@@ -76,6 +100,30 @@ class ExpandedCandidateLayout(context: Context, theme: Theme) : ConstraintLayout
         val pageDnBtn: ImageKeyView by lazy { findViewById(DownBtnId) }
         val backspace: ImageKeyView by lazy { findViewById(R.id.button_backspace) }
         val `return`: ImageKeyView by lazy { findViewById(R.id.button_return) }
+
+        /** 单字模式开关（文字键，按下即切换） */
+        val singleBtn: TextKeyView by lazy { findViewById(SingleBtnId) }
+
+        /**
+         * 把单字键画成「开 / 关」两种样子。
+         *
+         * 【为什么用文字色而不是换图标】它是文字键，换色最直接也最省事：
+         * 开 = 主题的强调文字色（与其它「已生效」的键同一套视觉语言），
+         * 关 = 常规 alt 文字色。用户一眼能看出这个开关现在是不是开着。
+         */
+        fun setSingleMode(on: Boolean) {
+            singleBtn.mainText.setTextColor(if (on) theme.accentKeyTextColor else theme.altKeyTextColor)
+        }
+        /** 原生输入辅助模式下，把「单字」键改画成当前筛选状态（全部 / 部首 / na …）。 */
+        fun setFilterLabel(label: String?) {
+            if (label == null) {
+                singleBtn.mainText.text = "单字"
+                singleBtn.mainText.setTextColor(theme.altKeyTextColor)
+            } else {
+                singleBtn.mainText.text = label
+                singleBtn.mainText.setTextColor(theme.accentKeyTextColor)
+            }
+        }
 
         override fun onReturnDrawableUpdate(returnDrawable: Int) {
             `return`.img.imageResource = returnDrawable

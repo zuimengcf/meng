@@ -24,6 +24,10 @@ import org.fcitx.fcitx5.android.input.dependency.theme
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.keyboard.config.KeyboardLayoutLoader
 import org.fcitx.fcitx5.android.input.keyboard.config.TextKeyboardLayouts
+import org.fcitx.fcitx5.android.input.nativeime.NativeImeMode
+import org.fcitx.fcitx5.android.input.nativeime.NativeImeSessionHolder
+import org.fcitx.fcitx5.android.input.nativeime.DigitKeyboard
+import org.fcitx.fcitx5.android.input.nativeime.NativeImeKeyboards
 import org.fcitx.fcitx5.android.input.popup.PopupActionListener
 import org.fcitx.fcitx5.android.input.popup.PopupComponent
 import org.fcitx.fcitx5.android.input.wm.EssentialWindow
@@ -72,7 +76,9 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
         hashMapOf(
             TextKeyboard.Name to TextKeyboard(context, theme),
             TextKeyboard.EnglishName to TextKeyboard(context, theme, layoutName = TextKeyboard.EnglishName),
-            NumberKeyboard.Name to NumberKeyboard(context, theme)
+            NumberKeyboard.Name to NumberKeyboard(context, theme),
+            NativeImeKeyboards.STROKE to DigitKeyboard(context, theme, false),
+            NativeImeKeyboards.T9 to DigitKeyboard(context, theme, true)
         ).also { layoutRevision = KeyboardLayoutLoader.revision }
     }
     private var currentKeyboardName = ""
@@ -84,6 +90,8 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
     private val keyActionListener = KeyActionListener { it, source ->
         if (it is KeyAction.LayoutSwitchAction) {
             switchLayout(it.act)
+        } else if (it is KeyAction.NativeImeToggleMode) {
+            toggleNativeImeMode()
         } else {
             commonKeyActionListener.listener.onKeyAction(it, source)
         }
@@ -126,9 +134,16 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
         ContextCompat.getMainExecutor(service).execute {
             // 符号/数字页的 Text 返回入口必须跟随当前引擎模式，而非固定回中文。
             activeTextLayoutName = TextKeyboardLayouts.forInputMethod(fcitx.runImmediately { inputMethodEntryCached })
-            val target = TextKeyboardLayouts.resolveTarget(to.ifEmpty { lastSymbolType }, activeTextLayoutName)
+            // 「上次符号页」里若残留了原生键盘名（笔画 / 九键），点 ?123 就会串进那两模式。
+            // 那两个模式只能从长按进入，这里一概回落到符号页。
+            val remembered = lastSymbolType.takeIf { !NativeImeKeyboards.isNative(it) }
+                ?: PickerWindow.Key.Symbol.name
+            val target = TextKeyboardLayouts.resolveTarget(to.ifEmpty { remembered }, activeTextLayoutName)
             if (keyboards.containsKey(target)) {
-                if (remember && !TextKeyboardLayouts.isText(target)) {
+                // 原生数字键盘不写进「上次符号页」：?123 仍回符号页 → NumberKeyboard
+                if (remember && !TextKeyboardLayouts.isText(target) &&
+                    !NativeImeKeyboards.isNative(target)
+                ) {
                     lastSymbolType = target
                 }
                 if (target == currentKeyboardName) return@execute
@@ -136,6 +151,9 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
                 if (currentKeyboardName == NumberKeyboard.Name && target != NumberKeyboard.Name) {
                     commonKeyActionListener.clearCalculator()
                 }
+                // 原生输入辅助（笔画 / 九键）随键盘切换进/出
+                syncNativeImeMode(target)
+
                 detachCurrentLayout()
                 attachLayout(target)
                 if (windowManager.isAttached(this)) {
@@ -154,6 +172,46 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
         }
     }
 
+    /** 按当前键盘名同步原生输入辅助模式；离开原生键盘即退出该模式。 */
+    private fun syncNativeImeMode(target: String) {
+        val session = NativeImeSessionHolder.session
+        when (target) {
+            NativeImeKeyboards.STROKE -> {
+                NativeImeKeyboards.savedLayout = NativeImeKeyboards.STROKE
+                session.setMode(NativeImeMode.Stroke)
+            }
+            NativeImeKeyboards.T9 -> {
+                NativeImeKeyboards.savedLayout = NativeImeKeyboards.T9
+                session.setMode(NativeImeMode.T9)
+            }
+            else -> if (session.mode == NativeImeMode.Stroke || session.mode == NativeImeMode.T9) {
+                // 显式离开原生盘面（按 ABC / ?123 等）：记忆一并清掉，
+                // 之后 onStartInput 回文本键盘，不再自动还原。
+                NativeImeKeyboards.savedLayout = null
+                commonKeyActionListener.exitNativeIme()
+            }
+        }
+    }
+
+    /** 原生数字键盘内的「笔⇄拼」切换：原地换盘面，不清 buffer。 */
+    private fun toggleNativeImeMode() {
+        val session = NativeImeSessionHolder.session
+        val target = when (session.mode) {
+            NativeImeMode.Stroke -> NativeImeKeyboards.T9
+            NativeImeMode.T9 -> NativeImeKeyboards.STROKE
+            else -> return
+        }
+        // 直接换盘面，不清会话（保持已输入的串与候选）
+        if (keyboards.containsKey(target)) {
+            syncNativeImeMode(target)
+            detachCurrentLayout()
+            attachLayout(target)
+            if (windowManager.isAttached(this)) {
+                notifyBarLayoutChanged()
+            }
+        }
+    }
+
     private fun refreshSavedLayouts() {
         if (!::keyboardView.isInitialized || layoutRevision == KeyboardLayoutLoader.revision) return
         val target = currentKeyboardName.ifEmpty { TextKeyboard.Name }
@@ -163,16 +221,20 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
         keyboards[TextKeyboard.Name] = TextKeyboard(context, theme)
         keyboards[TextKeyboard.EnglishName] = TextKeyboard(context, theme, layoutName = TextKeyboard.EnglishName)
         keyboards[NumberKeyboard.Name] = NumberKeyboard(context, theme)
+        keyboards[NativeImeKeyboards.STROKE] = DigitKeyboard(context, theme, false)
+        keyboards[NativeImeKeyboards.T9] = DigitKeyboard(context, theme, true)
         layoutRevision = KeyboardLayoutLoader.revision
         attachLayout(TextKeyboardLayouts.resolveTarget(target, activeTextLayoutName))
     }
 
     override fun onStartInput(info: EditorInfo, capFlags: CapabilityFlags) {
         refreshSavedLayouts()
+        // 数字/电话框永远用真实数字键盘；文本框若之前在原生盘面（笔画/九键），
+        // 还原回去——输入法收起再弹出不该把用户打了一半的笔画/九键串丢掉。
         val targetLayout = when (info.inputType and InputType.TYPE_MASK_CLASS) {
             InputType.TYPE_CLASS_NUMBER -> NumberKeyboard.Name
             InputType.TYPE_CLASS_PHONE -> NumberKeyboard.Name
-            else -> TextKeyboard.Name
+            else -> NativeImeKeyboards.savedLayout ?: TextKeyboard.Name
         }
         switchLayout(targetLayout, remember = false)
     }
