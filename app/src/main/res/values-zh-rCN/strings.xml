@@ -250,6 +250,17 @@
     <string name="plugin_return_after_key_hint">万象助手等插件点一下只是把触发码送进输入法，结果（候选）要回到键盘才看得见。关掉则点按后停留在面板里。</string>
     <string name="plugin_panel_background_dim">压暗插件面板背景</string>
     <string name="plugin_panel_background_dim_hint">插件自己画界面，只覆盖它们用到的区域。关闭（默认）时主题背景按原样透出插件面板；开启时会在整个面板上叠一层半透明压暗层，得到一致的深色外观。</string>
+    <string name="enhance_sfx_toggle">主题音效（声效）</string>
+    <string name="enhance_sfx_toggle_hint">主题带了按键采样（click / delete / hold）时，按键优先播主题声效，不再走音乐键盘那条路。</string>
+    <string name="enhance_sfx_volume">音效音量</string>
+    <string name="enhance_anim_toggle">主题动画层</string>
+    <string name="enhance_anim_toggle_hint">主题带了动画包（图集 + 帧表）时，在键盘上播出来。</string>
+    <string name="enhance_anim_loop_toggle">动画循环播放</string>
+    <string name="enhance_anim_loop_toggle_hint">开 = 播完从头再来（首尾拼接带淡入过渡）。关 = 只播一遍，停在最后一帧。</string>
+    <string name="enhance_interact_toggle">主题互动（桌宠）</string>
+    <string name="enhance_interact_toggle_hint">主题带了互动包（桌宠）时，在键盘上显示它，并让它跟着打字与点按做出反应。</string>
+    <string name="enhance_pet_ai">允许 AI 操控桌宠</string>
+    <string name="enhance_pet_ai_hint">把桌宠开放成内置工具给 AI 智能体（移动、设心情、读饱食度/性格/好感度、让它说话）。需同时打开「桌宠模式」才生效。</string>
     <string name="plugin_file_missing">插件文件不存在，请重新安装该插件</string>
     <string name="plugin_file_share_failed">无法打开分享面板</string>
     <string name="plugin_settings_basic">基础设置</string>

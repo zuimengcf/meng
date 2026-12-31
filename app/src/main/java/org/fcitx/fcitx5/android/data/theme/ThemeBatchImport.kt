@@ -39,6 +39,19 @@ object ThemeBatchImport {
         val failed: List<Item> get() = items.filter { !it.success }
     }
 
+    /**
+     * 只装成功了一套时，返回它的主题名；装了多套或全失败返回 null。
+     *
+     * 设计基线是「点一下就用上」（对应单包安装 `MengThemePack.install(apply = true)`），
+     * 所以只有一个成功项时由调用方在主线程 `ThemeMarket.applyTheme`；批量装了多套
+     * 则不自动应用——10 套里挑哪一套纯属瞎猜，留给用户自己点。
+     */
+    fun singleImportedThemeName(result: Result): String? {
+        val ok = result.ok
+        if (ok.size != 1) return null
+        return ok.first().themeName
+    }
+
     /** 单条目大小上限（防 zip 炸弹：主题包正常几十 KB ~ 几 MB） */
     private const val MAX_ENTRY_BYTES = 32L * 1024 * 1024
 

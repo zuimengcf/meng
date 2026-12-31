@@ -23,6 +23,7 @@ import org.fcitx.fcitx5.android.data.theme.ThemeBatchImport
 import org.fcitx.fcitx5.android.data.theme.ThemeDisplayNames
 import org.fcitx.fcitx5.android.data.theme.ThemeFilesManager
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.data.theme.ThemeMarket
 import org.fcitx.fcitx5.android.data.theme.ThemeSeasonal
 import org.fcitx.fcitx5.android.ui.common.withLoadingDialog
 import org.fcitx.fcitx5.android.utils.applyNavBarInsetsBottomPadding
@@ -103,10 +104,17 @@ class ThemeListFragment : Fragment() {
                         return@withLoadingDialog
                     }
                     ThemeManager.refreshThemes()
+                    // 只装成一套 —— 按设计「点一下就用上」，直接应用（在主线程）。
+                    // 容器里装了多套不自动应用，避免瞎猜。
+                    ThemeBatchImport.singleImportedThemeName(result)?.let { name ->
+                        ThemeManager.getTheme(name)?.let { ThemeMarket.applyTheme(it) }
+                    }
                     val themes = ThemeManager.getSelectableThemes()
                     themeListAdapter.setThemes(themes)
                     updateSelectedThemes()
-                    ctx.showThemeBatchResult(result)
+                    // 弹窗回调再刷一次：批量导入装了多套时不自动应用，但列表已经
+                    // 变了，用户点完弹窗后勾选/「使用中」必须是最新的。
+                    ctx.showThemeBatchResult(result) { updateSelectedThemes() }
                 }
             }
         exportLauncher =

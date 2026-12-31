@@ -23,6 +23,8 @@ class ManagedThemePreference(
     override fun getValue(): Theme =
         sharedPreferences.getString(key, null)?.let { name ->
             ThemeManager.getAllThemes().find { it.name == name }
+                // 历史遗留：纯增强包曾被误应用成当前主题——回落默认，不让透明键盘残留
+                ?.takeUnless { t -> t is Theme.Custom && t.isEnhanceOnly }
         } ?: defaultValue
 
     override fun putValueTo(editor: SharedPreferences.Editor) {

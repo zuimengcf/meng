@@ -69,6 +69,8 @@ android {
     androidResources {
         @Suppress("UnstableApiUsage")
         generateLocaleConfig = true
+        // 自带音效 wav 要 stored（不压缩）：SoundPool.load(AssetFileDescriptor) 必须走 openFd
+        noCompress += "wav"
     }
 }
 

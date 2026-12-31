@@ -274,6 +274,8 @@ object ThemeMarket {
      * 若开启了跟随系统，则同步写入亮/暗模式主题（当前主题为深色带背景图，两种模式一致）。
      */
     fun applyTheme(theme: Theme) {
+        // 纯增强包是配件：不能被「应用」成当前主题（它没有配色背景，套上去是透明键盘）
+        if (theme is Theme.Custom && theme.isEnhanceOnly) return
         if (ThemeManager.prefs.followSystemDayNightTheme.getValue()) {
             // 跟随系统开启：把亮/暗两档都设成该主题，保证无论深浅都生效
             ThemeManager.setLightDarkTheme(theme, theme)

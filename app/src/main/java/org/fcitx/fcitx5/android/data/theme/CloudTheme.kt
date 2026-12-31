@@ -54,11 +54,111 @@ object CloudTheme {
         val sourceUrl: String get() = SITE_BASE + "#/theme/" + id
     }
 
-    /** 取整份索引（IO 线程调用）。网络失败返回 null。 */
-    fun fetchIndex(): List<Entry>? = runCatching {
-        val body = httpGet(SITE_BASE + INDEX_FILE, 20000) ?: return@runCatching null
+    // ── 索引缓存 ──
+    //
+    // 【为什么必须缓存】索引（themes.json）是 108 条主题的整份清单，每次进「云主题」
+    // 都从网络拉一遍，既慢（首屏要等），又可能因为临时断网变成「正在加载」一片空白——
+    // 而用户手上明明已经有上一次的数据。
+    //
+    // 缓存分两层：
+    //   ① 内存：[memIndex] —— 同一次进程内秒回；
+    //   ② 磁盘：<filesDir>/cloud_theme/index.json —— 冷启动/重进也能先用旧数据把列表画出来。
+    // 是否过期只看「过了多久」（[INDEX_TTL_MS]）。过期了**不直接丢**，而是
+    // 先给旧数据（stale-while-revalidate），再由页面决定要不要拉新；
+    // 刷新按钮走 [fetchIndex(force = true)]，无视缓存强制拉。
+
+    /** 内存里的索引（键 = 站址+文件名，换站不串味） */
+    @Volatile
+    private var memIndex: List<Entry>? = null
+
+    /** 内存里那份索引的拉取时间（毫秒），0 = 没有 */
+    @Volatile
+    private var memIndexAt: Long = 0L
+
+    /** 缓存有效期：12 小时。主题站点不是高频更新的东西，一天两检查足够。 */
+    const val INDEX_TTL_MS = 12 * 60 * 60 * 1000L
+
+    /** 磁盘缓存文件（索引的原始 JSON） */
+    private val indexFile: File
+        get() = File(
+            org.fcitx.fcitx5.android.utils.appContext.filesDir,
+            "cloud_theme/$INDEX_FILE"
+        )
+
+    /** 缓存是不是还新鲜（没过 TTL 且内存里有数据） */
+    fun cachedIndexFresh(now: Long = System.currentTimeMillis()): Boolean =
+        memIndex != null && now - memIndexAt < INDEX_TTL_MS
+
+    /** 缓存上一次拉取的时间（毫秒），0 = 没有缓存 */
+    fun cachedIndexAt(): Long = memIndexAt
+
+    /**
+     * 读缓存（不联网）：先内存，再磁盘。什么都没有返回 null。
+     *
+     * @param allowExpired false = 过期当作没有（默认）；true = 过期也拿旧的先用着
+     */
+    fun cachedIndex(allowExpired: Boolean = true): List<Entry>? {
+        memIndex?.let {
+            if (allowExpired || cachedIndexFresh()) return it
+        }
+        // 磁盘兜底：冷启动时内存是空的
+        val raw = runCatching { indexFile.takeIf { it.isFile }?.readText() }.getOrNull() ?: return null
+        val at = runCatching {
+            val f = File(indexFile.parentFile, "index.at")
+            f.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull() ?: 0L
+        }.getOrDefault(0L)
+        val parsed = runCatching { parseIndex(raw) }.getOrNull() ?: return null
+        memIndex = parsed
+        memIndexAt = at
+        if (!allowExpired && !cachedIndexFresh()) return null
+        return parsed
+    }
+
+    /**
+     * 取整份索引（IO 线程调用）。网络失败返回 null。
+     *
+     * @param force false（默认）= 缓存仍新鲜就直接用缓存，不联网；
+     *              true = 无视缓存强制联网（刷新按钮走这条）。
+     *              无论 force 与否，只要**联网成功**就更新两层缓存。
+     */
+    fun fetchIndex(force: Boolean = false): List<Entry>? {
+        if (!force) {
+            cachedIndex(allowExpired = false)?.let { return it }
+        }
+        val body = httpGet(SITE_BASE + INDEX_FILE, 20000)
+        if (body != null) {
+            val parsed = runCatching { parseIndex(body) }.getOrNull()
+            if (parsed != null && parsed.isNotEmpty()) {
+                memIndex = parsed
+                memIndexAt = System.currentTimeMillis()
+                saveIndexCache(body, memIndexAt)
+                return parsed
+            }
+        }
+        // 联网失败：有旧缓存就退回旧的（过期也比一片空白强），没有才算真失败
+        return cachedIndex(allowExpired = true)
+    }
+
+    private fun saveIndexCache(body: String, at: Long) {
+        runCatching {
+            val f = indexFile
+            f.parentFile?.mkdirs()
+            f.writeText(body)
+            File(f.parentFile, "index.at").writeText(at.toString())
+        }
+    }
+
+    /** 清掉两层缓存（测试 / 站点迁移时用） */
+    fun clearIndexCache() {
+        memIndex = null
+        memIndexAt = 0L
+        runCatching { indexFile.delete() }
+        runCatching { File(indexFile.parentFile, "index.at").delete() }
+    }
+
+    private fun parseIndex(body: String): List<Entry>? {
         val root = JSONObject(body)
-        val arr = root.optJSONArray("themes") ?: return@runCatching null
+        val arr = root.optJSONArray("themes") ?: return null
         val out = ArrayList<Entry>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -84,8 +184,8 @@ object CloudTheme {
                 downloadSize = o.optLong("downloadSize", 0L),
             )
         }
-        out
-    }.getOrNull()
+        return out
+    }
 
     /** 取索引里指定编号的那一条。 */
     fun fetchEntry(id: Int): Entry? = fetchIndex()?.firstOrNull { it.id == id }

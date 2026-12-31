@@ -793,6 +793,20 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             }
             recordOutcome(accepted)
         }
+        // 桌宠喂食：上屏的字数算「打了多少字」（成长层的唯一入口）。
+        // 只数非空白字符（与站点版 `t.replace(/\s/g,"").length` 同口径），
+        // 且桌宠没装时 onTyped 第一行就返回，热路径上只是一次 null 判断。
+        notifyPetTyped(text)
+    }
+
+    /** 把这次上屏的有效字数交给桌宠成长层（无桌宠 = 立即返回）。 */
+    private fun notifyPetTyped(text: String) {
+        if (text.isEmpty()) return
+        if (!org.fcitx.fcitx5.android.input.enhance.EnhancePet.isActive()) return
+        var n = 0
+        for (c in text) if (!c.isWhitespace()) n++
+        if (n <= 0) return
+        org.fcitx.fcitx5.android.input.enhance.EnhancePet.onTyped(n)
     }
     fun commitPaste(text: String) {
         // 粘贴上屏：与引擎 commitText 平行但不进输入统计（粘贴内容不属于打字习惯，
@@ -1428,6 +1442,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         if (!restarting) {
             postFcitxJob { org.fcitx.fcitx5.android.plugin.PluginHost.todoTick() }
         }
+        // 键盘弹起＝这场输入开始：互动背景（enhance.interact.backgrounds）在这次会话里
+        // 临时换一张（按日期 + 好感解锁挑）。**只临时**，收起时 endEnhanceSession 还原。
+        inputView?.beginEnhanceSession()
         // 部分 ROM 会漏发剪贴板变化回调：键盘弹出时补查一次（按系统时间戳去重，不会重复记录）。
         if (!restarting) org.fcitx.fcitx5.android.data.clipboard.ClipboardManager.recheckPrimaryClip()
         // 词库同步：键盘显示期间不触发 Rime 合并（fcitx5-rime 的 sync 会结束输入会话，吞掉未上屏内容）
@@ -1454,9 +1471,19 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         lifecycleScope.launch {
             org.fcitx.fcitx5.android.input.keysound.KeySoundBridge.preload(this@FcitxInputMethodService)
         }
+        // App 自带音效（000 标准通用）：四-action wav 灌进 SoundPool，主题/插件都没声时兜底。
+        lifecycleScope.launch {
+            org.fcitx.fcitx5.android.input.keysound.BuiltinSfx.preload()
+        }
         ThemeManager.refreshVariantIfNeeded()
         // 节令限定主题到点自动换 / 换回（键盘弹出是必然触发点，比定时器可靠）
         org.fcitx.fcitx5.android.data.theme.ThemeSeasonal.maybeAutoSwitch()
+        // WebDAV 自动云备份：默认 7 天一次，到点且已配置才真正上传（静默，不打扰）
+        lifecycleScope.launch {
+            runCatching {
+                org.fcitx.fcitx5.android.data.webdav.WebDavSyncManager.maybeAutoBackup()
+            }.onFailure { timber.log.Timber.w(it, "webdav auto backup check failed") }
+        }
         if (inputDeviceMgr.evaluateOnStartInputView(info, this)) {
             // because onStartInputView will always be called after onStartInput,
             // editorInfo and capFlags should be up-to-date
@@ -1675,6 +1702,28 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
      * Finish composing text and leave cursor position as-is.
      * Also updates internal composing state of [FcitxInputMethodService].
      */
+    /**
+     * 外部（原生输入辅助：笔画 / 九键）直接设定输入串（composing text）。
+     *
+     * fcitx 引擎不知道原生输入，但输入框里必须能看到正在打的笔画串 / 数字串，
+     * 所以由宿主直接把这段字塞进 composing span，用户看得见、上屏时能被替换掉。
+     *
+     * @param text 空串表示清掉 composing
+     */
+    fun setNativeComposing(text: String) {
+        val ic = currentInputConnection ?: return
+        if (text.isEmpty()) {
+            finishComposing()
+            return
+        }
+        composingText = FormattedText(arrayOf(text), intArrayOf(0), text.length)
+        val lastSelection = selection.latest
+        val start = if (composing.isEmpty()) lastSelection.start else composing.start
+        composing.update(start, start + text.length)
+        ic.setComposingText(text, 1)
+        selection.predict(composing.end)
+    }
+
     fun finishComposing() {
         val ic = currentInputConnection ?: return
         if (composing.isEmpty()) return
@@ -1761,6 +1810,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         Timber.d("onFinishInputView: finishingInput=$finishingInput")
+        // 键盘收起＝这场输入结束：互动背景是「临时」的，立刻还原成主题自己的背景。
+        // 不写回 Theme.Custom.backgroundImage，只把这次会话的临时覆盖撤掉（见 EnhanceBackdrop）。
+        inputView?.endEnhanceSession()
         org.fcitx.fcitx5.android.data.clipboard.RimeLexiconSync.inputViewActive = false
         org.fcitx.fcitx5.android.data.clipboard.RimeLexiconSync.onInputIdle()
         inputView?.endCalculatorInput()

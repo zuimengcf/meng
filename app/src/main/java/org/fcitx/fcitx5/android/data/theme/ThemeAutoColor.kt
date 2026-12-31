@@ -208,6 +208,8 @@ object ThemeAutoColor {
     }
 
     private fun assetAverage(name: String, brightness: Int): Int? {
+        // 混搭器可把 backgroundAsset 设成别的主题的背景图绝对路径，不是 assets 里的文件名
+        if (name.startsWith("/")) return fileAverage(name, brightness)
         val key = "c:asset:$name:$brightness"
         colorCache[key]?.let { return it }
         val bmp = runCatching {

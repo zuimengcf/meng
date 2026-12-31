@@ -53,6 +53,74 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
 
     val layerEffect = switch(R.string.layer_effect, "layer_effect", true)
 
+    /**
+     * 增强处理器三件套：**三个功能、三个入口、各自独立开关、默认关闭**。
+     *
+     * 都属于「主题的内容」（写在主题包的 `enhance` 里），所以开关就放在主题设置页里，
+     * 而不是藏在高级设置里。默认关：主题带互动包/声效/动画只是「提供」，用户点开
+     * 才启用——不给一个装上主题就自己动起来的东西。
+     *
+     * 三者互不影响：只开声效不显示桌宠；只开互动不播 anim 层。
+     */
+    val enhanceSfx = switch(
+        R.string.enhance_sfx_toggle,
+        "enhance_sfx",
+        false,
+        R.string.enhance_sfx_toggle_hint
+    )
+
+    /**
+     * 主题音效的音量（百分比，10–200，默认 100）。
+     *
+     * 【为什么给到 200】很多主题自带的采样本来就录得很轻，1.0 倍还是听不清；
+     * SoundPool 的 left/right 音量允许 >1（会削波，但按键音几十毫秒，听感上是「更亮」）。
+     * 所以上限放到 2.0，让人自己调。
+     */
+    val enhanceSfxVolume = int(
+        R.string.enhance_sfx_volume,
+        "enhance_sfx_volume",
+        100,
+        10,
+        200,
+        "%",
+        10,
+        enableUiOn = { enhanceSfx.getValue() }
+    )
+
+    val enhanceAnim = switch(
+        R.string.enhance_anim_toggle,
+        "enhance_anim",
+        false,
+        R.string.enhance_anim_toggle_hint
+    )
+
+    val enhanceInteract = switch(
+        R.string.enhance_interact_toggle,
+        "enhance_interact",
+        false,
+        R.string.enhance_interact_toggle_hint
+    )
+
+    /**
+     * 增强动画要不要**循环**播放。默认关（播一遍就停在末帧）。
+     *
+     * 【为什么默认不循环】主题包的 `animations.<名>.loop` 是作者写的，缺省是 true；
+     * 但一个「一直在动」的东西贴在键盘上，多数人受不了。所以端上把循环做成用户开关，
+     * 默认不循环——想让它一直动再自己打开。循环时首尾拼接带过渡（见
+     * `EnhanceFrames.Player.loopFadeMs`），不硬切。
+     */
+    val enhanceAnimLoop = switch(
+        R.string.enhance_anim_loop_toggle,
+        "enhance_anim_loop",
+        false,
+        R.string.enhance_anim_loop_toggle_hint
+    )
+
+    /** 增强开关的 key 集合（设置页变动监听 / 键盘重建都要一起判） */
+    val enhancePrefNames = setOf(
+        enhanceSfx.key, enhanceAnim.key, enhanceInteract.key, enhanceAnimLoop.key
+    )
+
     val keyHorizontalMargin: ManagedPreference.PInt
     val keyHorizontalMarginLandscape: ManagedPreference.PInt
 

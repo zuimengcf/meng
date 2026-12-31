@@ -99,32 +99,38 @@ sealed class Theme : Parcelable {
     @Parcelize
     data class Custom(
         override val name: String,
-        override val isDark: Boolean,
+        /**
+         * 增强包（纯 enhance、无外观字段的主题包，如 110 像素笑脸）没有配色与背景，
+         * 这些字段缺省：isDark=false、颜色全 0（透明）、无背景。
+         * 增强包不参与外观渲染（用户把它当配件叠在别的主题上），透明色无副作用。
+         */
+        override val isDark: Boolean = false,
+
         /**
          * absolute paths of cropped and src png files
          */
-        val backgroundImage: CustomBackground?,
-        override val backgroundColor: Int,
-        override val barColor: Int,
-        override val keyboardColor: Int,
-        override val keyBackgroundColor: Int,
-        override val keyTextColor: Int,
-        override val candidateTextColor: Int,
-        override val candidateLabelColor: Int,
-        override val candidateCommentColor: Int,
-        override val altKeyBackgroundColor: Int,
-        override val altKeyTextColor: Int,
-        override val accentKeyBackgroundColor: Int,
-        override val accentKeyTextColor: Int,
-        override val keyPressHighlightColor: Int,
-        override val keyShadowColor: Int,
-        override val popupBackgroundColor: Int,
-        override val popupTextColor: Int,
-        override val spaceBarColor: Int,
-        override val dividerColor: Int,
-        override val clipboardEntryColor: Int,
-        override val genericActiveBackgroundColor: Int,
-        override val genericActiveForegroundColor: Int,
+        val backgroundImage: CustomBackground? = null,
+        override val backgroundColor: Int = 0,
+        override val barColor: Int = 0,
+        override val keyboardColor: Int = 0,
+        override val keyBackgroundColor: Int = 0,
+        override val keyTextColor: Int = 0,
+        override val candidateTextColor: Int = 0,
+        override val candidateLabelColor: Int = 0,
+        override val candidateCommentColor: Int = 0,
+        override val altKeyBackgroundColor: Int = 0,
+        override val altKeyTextColor: Int = 0,
+        override val accentKeyBackgroundColor: Int = 0,
+        override val accentKeyTextColor: Int = 0,
+        override val keyPressHighlightColor: Int = 0,
+        override val keyShadowColor: Int = 0,
+        override val popupBackgroundColor: Int = 0,
+        override val popupTextColor: Int = 0,
+        override val spaceBarColor: Int = 0,
+        override val dividerColor: Int = 0,
+        override val clipboardEntryColor: Int = 0,
+        override val genericActiveBackgroundColor: Int = 0,
+        override val genericActiveForegroundColor: Int = 0,
         /**
          * 下标符号色（字母键角上的小符号，有符号 ARGB）。
          * null = 跟随主键文字色（自动按背景对比度选）。主题/用户在编辑器可单独指定。
@@ -161,7 +167,57 @@ sealed class Theme : Parcelable {
          * themeId / author / description / sourceUrl。全缺省也能正常解码。
          */
         val info: ThemeInfo? = null,
+        /**
+         * 增强主题（可选）：声效 / 动画 / 互动三件可选叠加模块。
+         * null = 普通主题，不加载任何增强处理器。
+         */
+        val enhance: ThemeEnhance? = null,
+        /**
+         * 增强包随包的资源（文件名 → 主题目录里的绝对路径）。
+         * 缺省空 map：旧主题没有该字段也能正常解码。
+         */
+        val enhanceFiles: Map<String, String> = emptyMap(),
+        /**
+         * 视频背景（`.meng` 根目录的 mp4 循环视频）落盘后的绝对路径；空 = 不用视频背景。
+         *
+         * 【为什么是「路径」而不是「文件名」】`backgroundImage` 的 croppedFilePath 也是
+         * 绝对路径（导出时再剥成文件名）——同一口径最省事；导入时把包里的 mp4 拷进
+         * 主题目录并写回这里。
+         *
+         * 视频作**背景层**：键盘面板里垫在色底之上、键帽之下，静音循环播放。
+         * 视频解不了/文件没了/系统不给用就自动退回 [backgroundImage]（静态海报），
+         * 所以带视频包必须同时带一张静态图（哪套都是 poster 或 background）。
+         */
+        val backgroundVideo: String = "",
+        /**
+         * 主题专属资源文件夹名（在主题根目录下的子目录，如 `01-meng_rem`）。
+         *
+         * 一个主题的所有资源（背景图/键帽/布局/符效包/视频）都放进这个文件夹里，
+         * 不再跟其它主题平铺在一起。空 = 旧版平铺主题（读到时自动迁进文件夹）。
+         */
+        val folder: String = "",
     ) : Theme() {
+        /**
+         * 纯增强包（如 110 像素笑脸 / 111 梦 / 112 星奈）：只带 enhance、没有任何外观资源。
+         *
+         * 它是「配件」不是主题：不进可选列表、不能被应用（见 getSelectableThemes / applyTheme）。
+         *
+         * 【判据是「有没有外观资源」，不是「颜色是不是 0」】
+         * 早先按「三个主色都为 0」判——包作者只要给包写了一个底色，就会被当成完整主题
+         * 放进可选列表并被应用（一次真实事故：像素笑脸被套成透明键盘）。反过来，
+         * 只要包**没有任何外观资源**（背景图 / 多背景 / 键帽 / 视频 / 键盘布局都没有），
+         * 它给不出外观，就算写了颜色也应该按增强包装。
+         *
+         * 【三件模块并存】判据只看「有没有外观」，与 enhance 里带了几件（1/2/3）无关：
+         * 一个包同时带 sfx + anim + interact 是合法形态；完整主题自带的 enhance
+         * 也照样能装能混搭（那时 isEnhanceOnly = false，因为它有外观）。
+         */
+        val isEnhanceOnly: Boolean
+            get() = enhance != null &&
+                backgroundImage == null && backgrounds.isEmpty() &&
+                keycaps.isEmpty() && backgroundVideo.isEmpty() && keyboardLayouts.isEmpty() &&
+                backgroundColor == 0 && keyboardColor == 0 && keyBackgroundColor == 0
+
         @Parcelize
         @Serializable
         data class CustomBackground(

@@ -89,8 +89,21 @@ object KeycapImages {
         return bmp
     }
 
-    /** 从 assets 解码内置背景素材。 */
+    /**
+     * 解码背景素材：`backgroundAsset` 里有两种值——
+     * ① APK 内置素材文件名（`bg-cream.webp`）；
+     * ② 混搭器从别的主题借来的背景：绝对路径（`/…/theme/01-meng_rem/xxx.webp`）。
+     */
     fun decodeBackgroundAsset(fileName: String): Bitmap? {
+        if (fileName.startsWith("/")) {
+            val f = File(fileName)
+            if (!f.isFile) return null
+            val key = "assetfile:${f.path}:${f.length()}:${f.lastModified()}"
+            cache[key]?.let { return it }
+            val bmp = runCatching { BitmapFactory.decodeFile(fileName) }.getOrNull()
+            if (bmp != null) cache[key] = bmp
+            return bmp
+        }
         val key = "asset:theme_backgrounds/$fileName"
         cache[key]?.let { return it }
         val bmp = runCatching {

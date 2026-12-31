@@ -29,7 +29,12 @@ abstract class ThemeListAdapter : RecyclerView.Adapter<ThemeListAdapter.ViewHold
     fun setThemes(themes: List<Theme>) {
         entries.clear()
         entries.addAll(themes)
-        notifyItemRangeInserted(OFFSET, themes.size)
+        // 列表整个换掉，旧的三个索引（指向清空前的条目）全部作废；
+        // 不复位的话调用方若没紧接着 setSelectedThemes，勾选标记会错位到别的主题上。
+        activeIndex = -1
+        lightIndex = -1
+        darkIndex = -1
+        notifyDataSetChanged()
     }
 
     fun setSelectedThemes(active: Theme, light: Theme? = null, dark: Theme? = null) {

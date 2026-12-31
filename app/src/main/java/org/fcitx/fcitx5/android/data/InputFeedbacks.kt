@@ -111,6 +111,9 @@ object InputFeedbacks {
     private val audioManager = appContext.audioManager
 
     fun soundEffect(effect: SoundEffect) {
+        // 一次按键只响一个声源：主题声效 / 音乐键盘 / 自带 000 任一在场，
+        // 就不许系统按键音再叠一层（它是按键按下瞬间独立播的，不认上面那条链）。
+        if (org.fcitx.fcitx5.android.input.keysound.KeySfx.active()) return
         when (soundOnKeyPress) {
             InputFeedbackMode.Enabled -> {}
             InputFeedbackMode.Disabled -> return

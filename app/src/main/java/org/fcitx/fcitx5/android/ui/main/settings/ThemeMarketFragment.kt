@@ -79,8 +79,18 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
     /** 正在等待编辑结果的主题名（卸载/刷新时列表重建用） */
     private var editingThemeName: String? = null
 
+    /** 上次构屏时页首「当前主题」卡片上写的主题名，用来判断回来时要不要重建 */
+    private var shownActiveName: String? = null
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         preferenceScreen = createScreen()
+    }
+    override fun onResume() {
+        super.onResume()
+        // 从主题库/云主题/内置主题页（ThemeStoreActivity）里选中主题后返回，
+        // 本页的「当前主题」卡片是上一次 createScreen() 生成的，不重建就是旧名。
+        val cur = ThemeManager.activeTheme.name
+        val shown = shownActiveName
+        if (shown != null && shown != cur) rebuild()
     }
 
     private fun createScreen(): PreferenceScreen =
@@ -89,6 +99,7 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
             addCategory("当前主题") {
                 isIconSpaceReserved = false
                 val cur = ThemeManager.activeTheme
+                shownActiveName = cur.name
                 val curCustom = cur as? Theme.Custom
                 val entry = object : Preference(requireContext()) {
                     init {
@@ -101,7 +112,7 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
                         val title = root.findViewById<TextView>(R.id.theme_entry_title)
                         val summary = root.findViewById<TextView>(R.id.theme_entry_summary)
                         val edit = root.findViewById<TextView>(R.id.theme_entry_edit)
-                        title.text = ThemeDisplayNames.of(cur.name)
+                        title.text = ThemeDisplayNames.of(cur)
                         summary.text = "正在使用 · 点按查看详情"
                         val bg = curCustom?.backgroundImage
                         val bmp = bg?.croppedFilePath?.let { runCatching { BitmapFactory.decodeFile(it) }.getOrNull() }
@@ -202,7 +213,7 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
                 val title = root.findViewById<TextView>(R.id.theme_entry_title)
                 val summary = root.findViewById<TextView>(R.id.theme_entry_summary)
                 val edit = root.findViewById<TextView>(R.id.theme_entry_edit)
-                title.text = ThemeDisplayNames.of(theme.name)
+                title.text = ThemeDisplayNames.of(theme)
                 summary.text = "已导入 · 自定义主题"
                 val bg = theme.backgroundImage
                 if (bg != null) {
@@ -227,7 +238,10 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
         }
         entry.setOnPreferenceClickListener {
             ThemeMarket.applyTheme(theme)
-            requireContext().toast("已应用：${ThemeDisplayNames.of(theme.name)}")
+            requireContext().toast("已应用：${ThemeDisplayNames.of(theme)}")
+            // 页首「当前主题」卡片是 rebuild() 时按 ThemeManager.activeTheme 生成的，
+            // 不重建的话点完这里卡片还写着上一个主题。
+            rebuild()
             true
         }
         category.addPreference(entry)
@@ -239,7 +253,7 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
     }
 
     private fun confirmUninstallCustom(theme: Theme.Custom) {
-        val shown = ThemeDisplayNames.of(theme.name)
+        val shown = ThemeDisplayNames.of(theme)
         androidx.appcompat.app.AlertDialog.Builder(requireContext())
             .setTitle(getString(R.string.theme_market_uninstall))
             .setMessage(getString(R.string.theme_market_uninstall_confirm, shown))
@@ -347,6 +361,10 @@ class ThemeMarketFragment : PaddingPreferenceFragment() {
                 ctx.toast(R.string.theme_market_install_fail)
             } else {
                 ThemeManager.refreshThemes()
+                // 只装成一套 —— 「点一下就用上」；多套批量时不瞎猜，让用户自己点。
+                ThemeBatchImport.singleImportedThemeName(result)?.let { name ->
+                    ThemeManager.getTheme(name)?.let { ThemeMarket.applyTheme(it) }
+                }
                 ctx.showThemeBatchResult(result)
             }
             rebuild()

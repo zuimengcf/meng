@@ -932,7 +932,7 @@ class CustomThemeActivity : AppCompatActivity() {
     private fun promptDelete() {
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_theme)
-            .setMessage(getString(R.string.delete_theme_msg, ThemeDisplayNames.of(theme.name)))
+            .setMessage(getString(R.string.delete_theme_msg, ThemeDisplayNames.of(theme)))
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 delete()
             }

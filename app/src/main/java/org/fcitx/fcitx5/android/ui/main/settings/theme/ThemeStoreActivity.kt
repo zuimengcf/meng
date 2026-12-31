@@ -136,6 +136,24 @@ class ThemeStoreActivity : AppCompatActivity() {
             )?.mutate()?.apply { setTint(Color.WHITE) }
             setNavigationOnClickListener { finish() }
         }
+        // 云主题专用：手动刷新索引（无视 12 小时缓存，强制联网拉最新的 themes.json）
+        if (mode == MODE_CLOUD) {
+            val refresh = TextView(this).apply {
+                text = "刷新"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setOnClickListener { forceRefreshCloud() }
+            }
+            toolbar.addView(
+                refresh,
+                androidx.appcompat.widget.Toolbar.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                ).apply { rightMargin = dp(8) }
+            )
+        }
         header.addView(toolbar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -284,6 +302,10 @@ class ThemeStoreActivity : AppCompatActivity() {
 
     private fun reload() {
         ThemeManager.refreshThemes()
+        loadRows()
+    }
+
+    private fun loadRows() {
         rows.clear()
         when (mode) {
             MODE_BUILTIN -> {
@@ -310,36 +332,30 @@ class ThemeStoreActivity : AppCompatActivity() {
                 }
             }
             MODE_CLOUD -> {
-                // 云主题：整份索引从网络拉（不写死任何条目），拉完再填列表
-                emptyView.text = "正在加载云主题…"
-                emptyView.visibility = View.VISIBLE
+                // 云主题：先拿缓存（内存 → 磁盘）把列表画出来，再在后台补一次网络。
+                // 缓存 12 小时有效（CloudTheme.INDEX_TTL_MS）：没到期 fetchIndex() 直接回缓存、
+                // 根本不联网；过期了也先用旧的顶着，联网回来再刷新。要立刻拿最新索引
+                // 走工具栏的「刷新」按钮 → fetchIndex(force = true)。
                 lifecycleScope.launch {
+                    // 缓存读盘也是 IO：一起丢到 IO 线程，别在主线程读文件
+                    val cached = withContext(Dispatchers.IO) { CloudTheme.cachedIndex() }
+                    if (mode != MODE_CLOUD) return@launch
+                    if (cached != null) {
+                        fillCloudRows(cached)
+                    } else {
+                        emptyView.text = "正在加载云主题…"
+                        emptyView.visibility = View.VISIBLE
+                    }
+                    // 没到期 → 直接回缓存、不联网；过期或没缓存 → 联网（失败退回旧缓存）
                     val list = withContext(Dispatchers.IO) { CloudTheme.fetchIndex() }
                     if (mode != MODE_CLOUD) return@launch
-                    rows.clear()
-                    // 内置主题（站点标记 builtin / category=内置）已经在「内置主题」里，
-                    // 不放进云主题列表，避免同一套主题出现两遍。
-                    list?.filterNot { it.builtin || ThemeMarket.isBuiltinExact(it.name) }?.forEach { e ->
-                        // 装了就算装了：本机主题（本地导入或云）与站点条目对上号。
-                        // 老版本含只比它自带的 themeId / name，三条线索都在 localForCloud 里。
-                        val local = localForCloud(e)
-                        val tags = ArrayList(e.tags)
-                        if (local != null) tags.add("已安装")
-                        rows += Row(
-                            key = "cloud:" + e.id,
-                            title = e.name,
-                            tags = tags,
-                            thumbPath = local?.backgroundImage?.croppedFilePath?.takeIf { File(it).exists() },
-                            theme = local,
-                            extraId = e.id.toString(),
-                            cloud = e,
-                            installed = local != null,
-                            active = local != null && activeThemeName() == local.name,
-                        )
+                    if (list == null) {
+                        emptyView.text = "云主题加载失败，请检查网络后重试"
+                        emptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                        return@launch
                     }
-                    emptyView.text = "没有匹配的主题"
-                    applyFilter()
-                    loadRemoteThumbs()
+                    if (cached != null && list === cached) return@launch // 同一个缓存对象：不用重画
+                    fillCloudRows(list)
                 }
             }
             else -> {
@@ -353,9 +369,73 @@ class ThemeStoreActivity : AppCompatActivity() {
         applyFilter()
     }
 
+    /** 正在强制刷新（防连点重复拉） */
+    private var refreshingCloud = false
+
+    /**
+     * 工具栏「刷新」：无视 12 小时缓存强制联网拉一次索引。
+     *
+     * 也兼容「云主题首次打开就失败」的情况：此时没缓存，走这里能立刻重试，
+     * 不用退出重进页面。
+     */
+    private fun forceRefreshCloud() {
+        if (refreshingCloud) return
+        refreshingCloud = true
+        if (::headerSubtitle.isInitialized) headerSubtitle.text = "正在刷新云主题…"
+        lifecycleScope.launch {
+            val list = withContext(Dispatchers.IO) { CloudTheme.fetchIndex(force = true) }
+            refreshingCloud = false
+            if (mode != MODE_CLOUD) return@launch
+            if (list == null) {
+                toast("刷新失败，请检查网络")
+                emptyView.text = "云主题加载失败，请检查网络后重试"
+                emptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                applyFilter()
+                return@launch
+            }
+            fillCloudRows(list)
+            toast("已刷新（共 ${list.size} 条）")
+        }
+    }
+
+    /**
+     * 用一份索引把云主题列表填出来（缓存与网络结果共用）。
+     *
+     * 必须 `rows.clear()`：缓存先画一遍、网络回来再画一遍，不清理会条目翻倍。
+     * 已经下过缩略图的条目不会重复下（loadRemoteThumbs 里判了 cachedThumb）。
+     */
+    private fun fillCloudRows(list: List<CloudTheme.Entry>) {
+        rows.clear()
+        // 内置主题（站点标记 builtin / category=内置）已经在「内置主题」里，
+        // 不放进云主题列表，避免同一套主题出现两遍。
+        list.filterNot { it.builtin || ThemeMarket.isBuiltinExact(it.name) }.forEach { e ->
+            // 装了就算装了：本机主题（本地导入或云）与站点条目对上号。
+            // 老版本含只比它自带的 themeId / name，三条线索都在 localForCloud 里。
+            val local = localForCloud(e)
+            val tags = ArrayList(e.tags)
+            if (local != null) tags.add("已安装")
+            rows += Row(
+                key = "cloud:" + e.id,
+                // 云主题名后面挂上站点编号：站点的编号是找包的唯一锚点（列表/详情都能对上号）
+                title = e.name + " · #${e.id}",
+                tags = tags,
+                thumbPath = local?.backgroundImage?.croppedFilePath?.takeIf { File(it).exists() },
+                theme = local,
+                extraId = e.id.toString(),
+                cloud = e,
+                installed = local != null,
+                active = local != null && activeThemeName() == local.name,
+            )
+        }
+        emptyView.text = "没有匹配的主题"
+        applyFilter()
+        loadRemoteThumbs()
+    }
+
     private fun customRow(t: Theme.Custom) = Row(
         key = "c:" + t.name,
-        title = ThemeDisplayNames.of(t.name),
+        // 本机主题：有编号就把编号也带上（`名字 · #编号`）
+        title = ThemeDisplayNames.of(t),
         tags = themeTags(t),
         thumbPath = t.backgroundImage?.croppedFilePath?.takeIf { File(it).exists() },
         theme = t,
@@ -608,7 +688,7 @@ class ThemeStoreActivity : AppCompatActivity() {
     }
 
     private fun confirmUninstall(t: Theme.Custom) {
-        val shown = ThemeDisplayNames.of(t.name)
+        val shown = ThemeDisplayNames.of(t)
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.theme_market_uninstall))
             .setMessage(getString(R.string.theme_market_uninstall_confirm, shown))

@@ -299,6 +299,17 @@
     <string name="plugin_return_after_key_hint">Plugins like Wanxiang Assistant only feed a trigger code into the IME; the result (candidates) is visible only on the keyboard. Turn off to stay in the panel after tapping.</string>
     <string name="plugin_panel_background_dim">Darken plugin panel background</string>
     <string name="plugin_panel_background_dim_hint">Plugins draw their own UI and only cover the area they use. When off (default), the theme background shows through the plugin panel as-is; when on, a translucent dim layer is added over the whole panel for a consistent dark look.</string>
+    <string name="enhance_sfx_toggle">Theme sound effects</string>
+    <string name="enhance_sfx_toggle_hint">When the theme ships sound samples (a click / delete / hold set), play them on key press instead of the music-keyboard plugin path.</string>
+    <string name="enhance_sfx_volume">Sound effect volume</string>
+    <string name="enhance_anim_toggle">Theme animation layer</string>
+    <string name="enhance_anim_toggle_hint">When the theme ships an animation pack (atlas + frame manifest), play it on the keyboard.</string>
+    <string name="enhance_anim_loop_toggle">Loop theme animation</string>
+    <string name="enhance_anim_loop_toggle_hint">On: play again from frame 0 (with a cross-fade at the seam). Off: play once and hold the last frame.</string>
+    <string name="enhance_interact_toggle">Theme interaction (pet)</string>
+    <string name="enhance_interact_toggle_hint">When the theme ships an interactive pack (a desktop pet), show it on the keyboard and let it react to typing and taps.</string>
+    <string name="enhance_pet_ai">Let AI control the pet</string>
+    <string name="enhance_pet_ai_hint">Exposes the pet as built-in tools to the AI agent (move it, set its mood, read satiety / personality / affinity, make it speak). Takes effect only when desktop pet mode is also on.</string>
     <string name="plugin_file_missing">Plugin file is missing, please reinstall the plugin</string>
     <string name="plugin_file_share_failed">Unable to open the share sheet</string>
     <string name="plugin_settings_basic">General</string>
@@ -748,4 +759,10 @@ You can enter it manually.</string>
     <string name="password_quick_fill_fill_pass">填充密码</string>
     <string name="password_quick_fill_fill_both">填入账号与密码</string>
     <string name="password_quick_fill_done">已填入</string>
+    <string name="native_pinyin_lookup_title">拼音反查</string>
+    <string name="native_pinyin_lookup_summary">候选栏首字后追加无调拼音（原 pinyinhelper 行为）</string>
+    <string name="native_chaizi_title">拆字</string>
+    <string name="native_chaizi_summary">候选栏首字后追加部件拼音串（原 pinyin 行为）</string>
+    <string name="native_symbol_title">符号 / Emoji 增强</string>
+    <string name="native_symbol_summary">候选词后追加对应 emoji（原 symbols 行为）</string>
 </resources>

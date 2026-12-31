@@ -113,6 +113,29 @@ object ThemeDisplayNames {
             ?: catalogNames[name]?.takeIf { it.isNotEmpty() }
             ?: assetNames[name]?.takeIf { it.isNotEmpty() }
 
+    /**
+     * 「显示名 · #编号」。
+     *
+     * 【为什么要把编号露出来】站点那 108 套主题的编号是用户找包时的唯一稳定锚点
+     * （文件夹名 `110-meng_px_smile`、商店条目、themes.json 全按它排）。只显示中文名时，
+     * 撞名/想按号找都没法对。所以凡是能拿到编号的地方，一律按 `名字 · #编号` 显示；
+     * 拿不到编号（内置主题、纯色主题、没写 info.themeId 的旧主题）就只显示名字。
+     *
+     * @param name 主题内部名（走 [of] 换成中文名）
+     * @param id   编号（空 = 没有编号，不显示）
+     */
+    fun label(name: String, id: String): String {
+        val base = of(name)
+        val num = id.trim()
+        return if (num.isEmpty() || base.contains("#$num")) base else "$base · #$num"
+    }
+
+    /** 主题对象版：[label] + 从 `info.themeId` 取编号。 */
+    fun of(theme: Theme): String {
+        val id = (theme as? Theme.Custom)?.info?.themeId.orEmpty()
+        return label(theme.name, id)
+    }
+
     fun of(name: String): String {
         val mem = remembered()
         lookup(name, mem)?.let { return it }

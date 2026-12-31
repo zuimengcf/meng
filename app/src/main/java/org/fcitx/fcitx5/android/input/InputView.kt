@@ -29,6 +29,7 @@ import org.fcitx.fcitx5.android.input.layout.CompactKeyboardSizing
 import kotlin.math.abs
 import android.os.Build
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InlineSuggestionsResponse
@@ -53,6 +54,8 @@ import org.fcitx.fcitx5.android.input.broadcast.PunctuationComponent
 import org.fcitx.fcitx5.android.input.broadcast.ReturnKeyDrawableComponent
 import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateComponent
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardWindow
+import org.fcitx.fcitx5.android.input.enhance.EnhancePet
+import org.fcitx.fcitx5.android.input.enhance.EnhancePetView
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener
 import org.fcitx.fcitx5.android.input.keyboard.KeyboardHeightPercentBase.DisplayMetrics
 import org.fcitx.fcitx5.android.input.keyboard.KeyboardHeightPercentBase.RealSize
@@ -128,6 +131,13 @@ class InputView(
     private val customBackground = imageView {
         scaleType = ImageView.ScaleType.CENTER_CROP
     }
+    /**
+     * 视频背景层（`Theme.Custom.backgroundVideo`）：垫在静态背景之上、按键之下。
+     *
+     * 常驻一个 View（与 petView/animView 同法）：主题有没有视频由内部判空——
+     * 没视频时它 GONE 且不解码，不占资源。
+     */
+    private val videoBackground = ThemeVideoBackground(themedContext)
 
     private val placeholderOnClickListener = OnClickListener { }
 
@@ -159,6 +169,29 @@ class InputView(
     private val symbolPicker = symbolPicker()
     private val emojiPicker = emojiPicker()
     private val emoticonPicker = emoticonPicker()
+
+    /**
+     * 桌宠渲染层（增强主题的 `enhance.interact` kind=pet）。
+     *
+     * 【为什么常驻一个 View、由内部自己判空】主题可能在运行中被换掉
+     * （`replaceInputView` 会重建 InputView），但「这一层是否存在」若跟着主题走，
+     * 就要在每次主题变化时动态 add/remove View —— 那多一条容易错的路径。
+     * 常驻 + 内部 `EnhancePet.config() == null` 直接 return，代价只有一次空绘制。
+     */
+    private val petView = EnhancePetView(themedContext)
+
+    /**
+     * 互动背景换了（选了一张 / 会话结束还原）→ 重设底图。
+     * 换成监听器而不是让调用方直接改 imageDrawable：改的地方再多，都只走 [applyBackdrop] 一条。
+     */
+    private val onBackdropChange =
+        org.fcitx.fcitx5.android.input.enhance.EnhanceBackdrop.OnBackdropChange { applyBackdrop() }
+
+    /**
+     * `anim` 件的渲染层（增强主题的 `enhance.anim`）：纯装饰动画，不消费触摸。
+     * 与桌宠同法常驻，内部 `EnhanceAnimLayer.config() == null` 直接 return。
+     */
+    private val animView = org.fcitx.fcitx5.android.input.enhance.EnhanceAnimView(themedContext)
 
     private fun setupScope() {
         scope += this@InputView.wrapToUniqueComponent()
@@ -192,6 +225,26 @@ class InputView(
 
     private val advancedPrefs = AppPrefs.getInstance().advanced
     private val keyboardHeightPercentBase = advancedPrefs.keyboardHeightPercentBase
+
+    private val themePrefs = ThemeManager.prefs
+
+    /**
+     * 三个增强开关（主题设置页的 sfx / anim / 互动）变了 → 立即同步，不用重弹键盘。
+     */
+    @Keep
+    private val onEnhanceToggleChange = ManagedPreferenceProvider.OnChangeListener { key ->
+        if (key in themePrefs.enhancePrefNames) applyEnhance()
+        // 动画循环开关：视频背景也走它（播到末帧停/循环），拨动立即推给正在播的视频
+        if (key == themePrefs.enhanceAnimLoop.key) videoBackground.applyLoop()
+        // 背景层开关同时管视频层：关掉背景层 = 只留色底（视频也要让位）
+        if (key == themePrefs.layerBackground.key) applyBackdrop()
+    }
+
+    /** 「允许 AI 操控桌宠」变了 → 只是 AI 工具门的重算，不需要重装三件 */
+    @Keep
+    private val onEnhanceAiChange = ManagedPreferenceProvider.OnChangeListener { key ->
+        if (key == advancedPrefs.enhancePetAi.key) applyEnhance()
+    }
 
     private val keyboardSizePrefs = listOf(
         keyboardHeightPercent,
@@ -356,6 +409,19 @@ class InputView(
                 centerVertically()
                 centerHorizontally()
             })
+            // 视频背景：紧跟静态背景之上（z 序即在静态图之上、按键之下）。
+            // 交互上不拦截触摸（TextureView 默认不消费点击以外的触摸，
+            // 而这里整块都在按键之下，触摸只会落到按键上）。
+            add(videoBackground, lParams(matchParent, matchParent) {
+                centerVertically()
+                centerHorizontally()
+            })
+            // 桌宠层 / 动画层：垫在背景之上、按键与候选栏之下（用户要求「桌宠在下层」）。
+            // 先 add animView 再 add petView：动画在桌宠之下。
+            // 触摸：桌宠只在自身上消费（其余点透），而且它此刻在按键层下面——
+            // 键帽盖住的那部分触摸归键帽，露在键帽外的部分才归桌宠。
+            add(animView, lParams(matchParent, matchParent))
+            add(petView, lParams(matchParent, matchParent))
             add(positionHandle, lParams(matchParent, dp(44)) {
                 topOfParent()
                 centerHorizontally()
@@ -386,6 +452,7 @@ class InputView(
                 endToStartOf(rightPaddingSpace)
                 bottomOfParent()
             })
+            applyEnhance()
         }
 
         setupPositionHandle()
@@ -413,6 +480,9 @@ class InputView(
         updateKeyboardSize()
         keyboardPrefs.registerOnChangeListener(onKeyboardSizeChangeListener)
         advancedPrefs.registerOnChangeListener(onKeyboardSizeChangeListener)
+        advancedPrefs.registerOnChangeListener(onEnhanceAiChange)
+        themePrefs.registerOnChangeListener(onEnhanceToggleChange)
+        org.fcitx.fcitx5.android.input.enhance.EnhanceBackdrop.addListener(onBackdropChange)
     }
 
     private fun updateKeyboardSize() {
@@ -801,7 +871,187 @@ class InputView(
         return kawaiiBar.handleInlineSuggestions(response)
     }
 
+    /**
+     * 把当前主题的增强处理器装上去（声效 / 动画 / 桌宠三件各自独立）。
+     *
+     * 【为什么在 InputView 里做】InputView 是「主题」这个参数的持有者
+     * （构造参数 `theme`），也是键盘每次弹起时重建的对象。增强处理器的生命周期
+     * 就是「跟着这块键盘走」：弹起时装、重建时重装、卸下时收尾。
+     *
+     * 三个开关都在主题设置页（`ThemePrefs`，默认全关）——三件都是「主题的内容」。
+     * 一次 [EnhanceHost.Toggles.read] 读全，三个 Boolean 不分开传（顺序写反没人看得见）。
+     */
+    private fun applyEnhance() {
+        val toggles = org.fcitx.fcitx5.android.input.enhance.EnhanceHost.Toggles.read()
+        val custom = theme as? org.fcitx.fcitx5.android.data.theme.Theme.Custom
+        org.fcitx.fcitx5.android.input.enhance.EnhanceHost.onTheme(theme, toggles)
+        val files = custom?.enhanceFiles.orEmpty()
+        petView.setEnhanceFiles(files)
+        petView.reload()
+        petView.visibility = if (toggles.interact && EnhancePet.isActive()) VISIBLE else GONE
+        animView.reload()
+        animView.visibility =
+            if (toggles.anim && org.fcitx.fcitx5.android.input.enhance.EnhanceAnimLayer.isActive()) VISIBLE
+            else GONE
+        // 互动背景：装上的那一下先把底图对齐一次（可能是换主题/拨开关之后）
+        applyBackdrop()
+    }
+
+    /**
+     * 把底图设成「此刻该有的那张」：互动背景临时换上的就用它，否则为主题自己的背景。
+     *
+     * 【为什么只在这一个方法里动 `customBackground.imageDrawable`】
+     * 主题背景的唯一赋值点原本在 init 里；互动背景是临时叠加层，若再加一处直赋值，
+     * 「还原」一定会被漏掉。所以统一走这里：谁都不是直接写 imageDrawable，
+     * 而是改状态（[EnhanceBackdrop] 的 tempPath）然后调这个方法取当前值。
+     */
+    private fun applyBackdrop() {
+        val bd = org.fcitx.fcitx5.android.input.enhance.EnhanceBackdrop
+        // 视频背景（主题自带）：互动背景临时换上的那张是静图，它优先——
+        // 临时背景在时视频层让位（GONE + 释放解码），收起键盘/换回主题时再恢复。
+        val custom = theme as? org.fcitx.fcitx5.android.data.theme.Theme.Custom
+        val layerOn = ThemeManager.prefs.layerBackground.getValue()
+        val video = if (layerOn) custom?.backgroundVideo.orEmpty() else ""
+        if (bd.isTemp() || video.isEmpty()) videoBackground.setVideo("")
+        else videoBackground.setVideo(video)
+        if (bd.isTemp()) {
+            val bmp = runCatching {
+                android.graphics.BitmapFactory.decodeFile(bd.tempPath)
+            }.getOrNull()
+            if (bmp != null) {
+                customBackground.imageDrawable =
+                    android.graphics.drawable.BitmapDrawable(resources, bmp).apply {
+                        // 与主题多背景同一个压暗口径（brightness 默认 70 → 压 30%）
+                        colorFilter = org.fcitx.fcitx5.android.utils.DarkenColorFilter(30)
+                    }
+                return
+            }
+        }
+        // 没换（或图读不出来）→ 主题背景。这就是「输入法收起即还原」的落点。
+        customBackground.imageDrawable = theme.backgroundDrawable(keyBorder)
+    }
+
+    /** 输入法弹起：开始一次键盘会话（互动背景按日期/好感挑一张临时换上） */
+    fun beginEnhanceSession() {
+        // 视频背景：弹起就接着播（收起时只是暂停，不是释放）
+        videoBackground.resume()
+        val bd = org.fcitx.fcitx5.android.input.enhance.EnhanceBackdrop
+        if (!bd.hasItems()) return
+        if (!EnhancePet.isActive()) return
+        bd.beginSession(EnhancePet.currentAffinity())
+        applyBackdrop()
+    }
+
+    /** 输入法收起：临时背景交还给主题（不写回主题 json） */
+    fun endEnhanceSession() {
+        org.fcitx.fcitx5.android.input.enhance.EnhanceBackdrop.endSession()
+        applyBackdrop()
+        // 收起键盘：视频暂停（还在解码烧电就没道理了），下次弹起 resume 接着播
+        videoBackground.pause()
+    }
+
+    /**
+     * 桌宠触摸直送。
+     *
+     * 【为什么需要】桌宠层垫在键帽之下（用户要求「桌宠在下层」），按 z 序正常分发的话
+     * 这一块反而先被键帽吃掉，桌宠永远点不到。所以按下时先问 [EnhancePetView.hitTest]：
+     * 命中就把这一条手势整条交给桌宠（自己不敲字），没命中就一点也不干扰键盘。
+     */
+    private var petStealing = false
+    private val petLoc = IntArray(2)
+    private val selfLoc = IntArray(2)
+
+    /** 把事件坐标从 InputView 系平移到 petView 系（两层中间隔着 keyboardView） */
+    private fun petEvent(ev: MotionEvent): MotionEvent {
+        petView.getLocationInWindow(petLoc)
+        getLocationInWindow(selfLoc)
+        return MotionEvent.obtain(ev).apply {
+            offsetLocation(selfLoc[0] - petLoc[0].toFloat(), selfLoc[1] - petLoc[1].toFloat())
+        }
+    }
+
+    /**
+     * 这个窗口坐标点落在某个键位上吗？
+     *
+     * 【为什么要问这一句】桌宠的定位是「站在空格键上沿」，数字/符号键盘上它退回
+     * 本层底部中央——两处都正压在键帽上。旧逻辑是「命中桌宠就整条手势交出去」，
+     * 于是被压住的那几个键永远收不到 ACTION_DOWN，点不动（数字键盘尤其明显：它没有
+     * 空格键，桌宠必落底部中央）。
+     *
+     * 现在的判定是「**键优先**」：点在键帽上就一点不抢，只有点在键与键之外的
+     * 空处时才归桌宠——这正是 z 序上「桌宠在按键之下」本来该有的语义。
+     */
+    private fun keyAt(x: Float, y: Float): Boolean {
+        val root = petView.parent as? ViewGroup ?: return false
+        if (containsKey(root, x, y)) return true
+        // 候选栏 / 顶部 bar：不是 KeyView，但一样**优先于桌宠**。
+        // 否则桌宠（垫在按键之下）会抢先吃掉候选点击 → 选词变成戳桌宠。
+        val loc = IntArray(2)
+        kawaiiBar.view.getLocationInWindow(loc)
+        val left = loc[0] - petLoc[0]
+        val top = loc[1] - petLoc[1]
+        if (kawaiiBar.view.visibility == View.VISIBLE && kawaiiBar.view.height > 0 &&
+            x >= left && x < left + kawaiiBar.view.width &&
+            y >= top && y < top + kawaiiBar.view.height
+        ) return true
+        return false
+    }
+
+    /** 坐标是 petView 系（与 hitTest 同一套）——键的位置也换算到这一系比较 */
+    private fun containsKey(v: View, x: Float, y: Float): Boolean {
+        if (v is org.fcitx.fcitx5.android.input.keyboard.KeyView) {
+            val loc = IntArray(2)
+            v.getLocationInWindow(loc)
+            val left = loc[0] - petLoc[0]
+            val top = loc[1] - petLoc[1]
+            return x >= left && x < left + v.width && y >= top && y < top + v.height
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i)
+                if (c.visibility != View.VISIBLE) continue
+                if (containsKey(c, x, y)) return true
+            }
+        }
+        return false
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (petView.visibility == VISIBLE) {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                val e = petEvent(ev)
+                // 键优先：压在键帽上的那一下一点不抢（见 keyAt 的注释）
+                val hit = petView.hitTest(e.x, e.y) && !keyAt(e.x, e.y)
+                e.recycle()
+                petStealing = hit
+                if (hit) {
+                    val d = petEvent(ev)
+                    petView.dispatchTouchEvent(d)
+                    d.recycle()
+                    return true
+                }
+            } else if (petStealing) {
+                val d = petEvent(ev)
+                petView.dispatchTouchEvent(d)
+                d.recycle()
+                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL)
+                    petStealing = false
+                return true
+            }
+        } else {
+            petStealing = false
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onDetachedFromWindow() {
+        // 键盘被卸下＝这次会话结束：临时背景立刻交还主题（不写回主题 json）
+        endEnhanceSession()
+        // 视频背景：停播并释放解码器（键盘不再显示就没必要继续解码）
+        videoBackground.releasePlayer()
+        org.fcitx.fcitx5.android.input.enhance.EnhanceBackdrop.removeListener(onBackdropChange)
+        themePrefs.unregisterOnChangeListener(onEnhanceToggleChange)
+        advancedPrefs.unregisterOnChangeListener(onEnhanceAiChange)
         commonKeyActionListener.endCalculatorInput()
         advancedPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)
         keyboardPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)
