@@ -17,6 +17,7 @@ import androidx.core.content.edit
 import androidx.preference.PreferenceManager
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import org.fcitx.fcitx5.android.daemon.FcitxDaemon
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
@@ -161,6 +162,12 @@ class FcitxApplication : Application() {
                 org.fcitx.fcitx5.android.data.theme.ThemeSeasonal.maybeAutoSwitch()
             } catch (t: Throwable) {
                 Timber.w(t, "ThemeSeasonal.maybeAutoSwitch failed")
+            }
+            // WebDAV 自动云备份检查：默认 7 天一次，静默（键盘弹出时也会比一次）
+            coroutineScope.launch {
+                runCatching {
+                    org.fcitx.fcitx5.android.data.webdav.WebDavSyncManager.maybeAutoBackup()
+                }.onFailure { Timber.w(it, "webdav auto backup check failed") }
             }
         }
         registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))

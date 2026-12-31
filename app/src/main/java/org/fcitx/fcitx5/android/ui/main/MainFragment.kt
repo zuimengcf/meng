@@ -167,6 +167,15 @@ class MainFragment : PaddingPreferenceFragment() {
                     R.drawable.ic_baseline_android_24,
                     SettingsRoute.Plugin
                 )
+                // 梦 · 同步与备份：独立入口（WebDAV 云备份 + 局域网对等同步）
+                addPreference(
+                    "同步备份",
+                    icon = R.drawable.ic_baseline_settings_backup_restore_24
+                ) {
+                    startActivity(
+                        Intent(requireContext(), org.fcitx.fcitx5.android.ui.main.SyncBackupActivity::class.java)
+                    )
+                }
                 addDestinationPreference(
                     R.string.advanced,
                     R.drawable.ic_baseline_more_horiz_24,

@@ -14,9 +14,10 @@ import timber.log.Timber
 /**
  * 剪贴板自动解析（复制后后台自动解析，72h 储存）。
  *
- * 【这条链路在做什么】用户在别的应用里复制了一条 X / Pixiv 作品链接，输入法在
+ * 【这条链路在做什么】用户在别的应用里复制了一条 X / Pixiv / 微博 作品链接，输入法在
  * 后台就把解析跑完、结果写进梦工厂插件的 72h 储存——之后随时打开「解析历史」
- * 面板即见，不必再粘链接、点解析、等网络。
+ * 面板即见，不必再粘链接、点解析、等网络。微博 2.11 起加入（站点名 weibo，
+ * 作品号是 9–10 位短码或 16–19 位纯数字 mid，插件 wbParseId 同一套判据）。
  *
  * 【安全边界（核心设计约束）】
  * - 插件**永远拿不到原始剪贴板**。宿主只做三件事：严格白名单匹配 → 只把
@@ -52,11 +53,20 @@ object ClipboardAutoParse {
     private val ALLOWED_HOSTS = setOf(
         "x.com", "twitter.com", "mobile.twitter.com",
         "fixupx.com", "fxtwitter.com", "vxtwitter.com", "fixvx.com",
-        "pixiv.net", "www.pixiv.net"
+        "pixiv.net", "www.pixiv.net",
+        // 微博四家（2.11 起；与插件 11_autoparse.js 的 AP_HOSTS 同一张表）
+        "m.weibo.cn", "weibo.cn", "weibo.com", "www.weibo.com", "m.weibo.com"
     )
 
     /** 图床直链单独处理（作品号在文件名里） */
     private const val PXIMG_HOST = "i.pximg.net"
+    /** 微博那几家（ALLOWED_HOSTS 的子集）。单列出来只是为了走独立的正则分支。
+     *  【主机名与 X 不重叠】所以微博不会被「认成 X」；只有旧代码那种偷懒判法
+     *  （isX = 命中白名单且不是 pixiv）会把 /status/<16–19 位纯数字 mid> 这种
+     *  少见写法丢进 X 的正则（区间正好 15–25 位数字）而收错。单列就是堵这点边角。 */
+    private val WEIBO_HOSTS = setOf(
+        "m.weibo.cn", "weibo.cn", "weibo.com", "www.weibo.com", "m.weibo.com"
+    )
 
     /** 严格纯链接里不该出现的字符：空白、引号、书名号、括号、尖括号、方括号 */
     private const val FORBIDDEN_CHARS = " \t\r\n\"'“”‘’《》()（）<>[]"
@@ -74,7 +84,9 @@ object ClipboardAutoParse {
             if (FORBIDDEN_CHARS.indexOf(ch) >= 0) return null
         }
         if (!t.startsWith("http://") && !t.startsWith("https://") &&
-            !t.startsWith("www.") && !t.startsWith("x.com/") && !t.startsWith("twitter.com/")
+            !t.startsWith("www.") && !t.startsWith("x.com/") && !t.startsWith("twitter.com/") &&
+            !t.startsWith("m.weibo.cn/") && !t.startsWith("weibo.cn/") &&
+            !t.startsWith("weibo.com/") && !t.startsWith("m.weibo.com/")
         ) return null
         val candidate = if (t.startsWith("http")) t else "https://$t"
         // URI 解析拿 host：杜绝 user@host、反斜杠绕过这类手写正则的漏洞
@@ -86,6 +98,23 @@ object ClipboardAutoParse {
         val path = parsed.second
         if (host.isEmpty()) return null
         if (host != PXIMG_HOST && host !in ALLOWED_HOSTS) return null
+        // ---- 微博：/status/<bid>、/detail/<mid|bid>、/<uid>/<bid>、?id= ----
+        // 微博的「作品号」两种形态：短码（9–10 位字母数字，如 QyKfXc9pG）与纯数字
+        // mid（16–19 位）。两者都在下面这条正则里收，交给插件 wbParseId 再认一次
+        // 形状（宿主只负责切出来，业务识别在插件那边，两边同一套判据）。
+        if (host in WEIBO_HOSTS) {
+            Regex("/(?:status|detail)/([A-Za-z0-9]{6,20})(?:[/?#]|$)").find(path)?.let {
+                return "weibo" to it.groupValues[1]
+            }
+            // weibo.com/1234567890/N7xYz12Ab（第一段是用户 uid，第二段是 bid）
+            Regex("^/\\d{5,20}/([A-Za-z0-9]{6,20})(?:[/?#]|$)").find(path)?.let {
+                return "weibo" to it.groupValues[1]
+            }
+            Regex("[?&](?:id|mid|bid)=([A-Za-z0-9]{6,20})(?:&|#|$)").find(candidate)?.let {
+                return "weibo" to it.groupValues[1]
+            }
+            return null
+        }
         // ---- X / 推文：/i/status/123 或 /用户/status/123，status 段紧跟 15–25 位数字 ----
         if (host == "x.com" || host == "twitter.com" || host == "mobile.twitter.com" ||
             host == "fixupx.com" || host == "fxtwitter.com" || host == "vxtwitter.com" || host == "fixvx.com"

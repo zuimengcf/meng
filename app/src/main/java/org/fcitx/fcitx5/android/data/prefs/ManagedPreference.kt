@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.data.prefs
 
 import android.content.SharedPreferences
+import java.util.ConcurrentModificationException
 import androidx.core.content.edit
 import org.fcitx.fcitx5.android.utils.WeakHashSet
 import kotlin.properties.ReadWriteProperty
@@ -59,7 +60,14 @@ abstract class ManagedPreference<T : Any>(
     fun fireChange() {
         if (!::listeners.isInitialized || listeners.isEmpty()) return
         val newValue = getValue()
-        listeners.forEach { it.onChange(key, newValue) }
+        // 同 ManagedPreferenceProvider.fireChange：弱引用集合先拍快照再遍历，
+        // 避免 GC 清理弱键时迭代器抛 ConcurrentModificationException。
+        val snapshot = try {
+            ArrayList(listeners)
+        } catch (e: ConcurrentModificationException) {
+            emptyList()
+        }
+        snapshot.forEach { runCatching { it.onChange(key, newValue) } }
     }
 
     class PBool(sharedPreferences: SharedPreferences, key: String, defaultValue: Boolean) :

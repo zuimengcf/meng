@@ -87,6 +87,71 @@ object ClipboardPeerSync {
     private val incoming = java.util.concurrent.ConcurrentHashMap<String, Pair<PendingPairing, Long>>()
     private const val PAIR_TTL_MS = 5 * 60_000L
 
+    // ---------------- 无设备在线自动关闭 ----------------
+    /**
+     * 本机同时只开着一个 sync node，发现列表为空就说明局域网上没有别的设备。
+     * 长时间没人，节点也没必要常驻（Wi-Fi 锁 + 组播锁 + 前台服务都在耗电），到点自动停。
+     */
+    private const val PREFS = "clipboard_peer_sync"
+    private const val KEY_IDLE_TIMEOUT = "idle_timeout_min"
+    /** 默认无人在线多久自动关闭（分钟）。 */
+    const val DEFAULT_IDLE_TIMEOUT_MIN = 30
+    /** 可选最小值；0 = 永不自动关闭。 */
+    const val IDLE_TIMEOUT_OFF = 0
+    const val MIN_IDLE_TIMEOUT_MIN = 5
+    const val MAX_IDLE_TIMEOUT_MIN = 720
+
+    private fun prefs(context: Context = appContext) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** 无人在线自动关闭的时长（分钟）；0 表示永不自动关闭。 */
+    fun idleTimeoutMin(context: Context = appContext): Int {
+        val stored = prefs(context).getInt(KEY_IDLE_TIMEOUT, DEFAULT_IDLE_TIMEOUT_MIN)
+        return if (stored == IDLE_TIMEOUT_OFF) IDLE_TIMEOUT_OFF
+        else stored.coerceIn(MIN_IDLE_TIMEOUT_MIN, MAX_IDLE_TIMEOUT_MIN)
+    }
+
+    /** 设置无人在线自动关闭的时长（分钟）；0 = 永不自动关闭。 */
+    fun setIdleTimeoutMin(minutes: Int, context: Context = appContext) {
+        val v = if (minutes <= 0) IDLE_TIMEOUT_OFF else minutes.coerceIn(MIN_IDLE_TIMEOUT_MIN, MAX_IDLE_TIMEOUT_MIN)
+        prefs(context).edit().putInt(KEY_IDLE_TIMEOUT, v).apply()
+    }
+
+    /** 最后一次看到「有设备在线」的时刻（毫秒）；0 = 未启动。 */
+    @Volatile
+    private var lastPeerSeenAt = 0L
+
+    /**
+     * 距离自动关闭还剩多少毫秒；0 = 不会自动关闭（已关闭或设成永不）。
+     * UI 用它显示与提示倒计时，别在状态里自己算。
+     */
+    fun idleShutdownRemainingMs(): Long {
+        if (!running) return 0L
+        val timeoutMin = idleTimeoutMin()
+        if (timeoutMin <= 0) return 0L
+        val seen = lastPeerSeenAt
+        if (seen <= 0L) return timeoutMin * 60_000L
+        return (timeoutMin * 60_000L - (System.currentTimeMillis() - seen)).coerceAtLeast(0L)
+    }
+
+    /**
+     * 心跳里调用：有设备在线就把计时钟拨到当前；一直没有就等到点了自动停同步。
+     * 在这里停而非另起定时器：发现列表本来就是靠心跳刷新，同一个循环里判断不用额外线程。
+     */
+    private fun idleAutoShutdownCheck() {
+        if (!running) return
+        val timeoutMin = idleTimeoutMin()
+        val now = System.currentTimeMillis()
+        if (timeoutMin <= 0) { lastPeerSeenAt = now; return }
+        if (devices().isNotEmpty()) { lastPeerSeenAt = now; return }
+        if (lastPeerSeenAt <= 0L) { lastPeerSeenAt = now; return }
+        if (now - lastPeerSeenAt < timeoutMin * 60_000L) return
+        timber.log.Timber.i("clipboard peer sync: no device online for %d min, auto stopping", timeoutMin)
+        // 先让前台服务停（它停的时候也会再调一次 stop()），再停节点。顺序反了会留着一个没有节点的通知。
+        runCatching { ClipboardSyncForegroundService.requestStop(appContext) }
+        stop()
+    }
+
     private var store: PeerSyncStore? = null
 
     fun start(context: Context = appContext, port: Int = DEFAULT_PORT) {
@@ -134,6 +199,8 @@ object ClipboardPeerSync {
         }
         node = n
         running = true
+        // 刚开就从现在开始计时：停掉重开后不会立刻被判超时。
+        lastPeerSeenAt = System.currentTimeMillis()
 
 
         // 发现到的设备列表（含未配对）
@@ -158,6 +225,9 @@ object ClipboardPeerSync {
                 }.getOrNull()?.opCount ?: 0
                 runCatching { autoSyncIfDirty(clipOps) }
                 runCatching { autoLexiconCycle(n) }
+                // 每轮心跳都判一次「还有没有设备在线」，久无人就自动关掉同步。
+                runCatching { idleAutoShutdownCheck() }
+                if (!running) break
             }
         }
     }

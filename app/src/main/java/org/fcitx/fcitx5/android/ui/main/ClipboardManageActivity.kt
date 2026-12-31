@@ -34,11 +34,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncState
+import org.fcitx.fcitx5.android.data.UserDataManager
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardPeerSync
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncForegroundService
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardSyncNotifications
 import org.fcitx.fcitx5.android.data.clipboard.PluginDataSync
+import org.fcitx.fcitx5.android.data.webdav.WebDavClipboardDelta
+import org.fcitx.fcitx5.android.data.webdav.WebDavCrypto
+import org.fcitx.fcitx5.android.data.webdav.WebDavSyncManager
+import org.fcitx.fcitx5.android.data.webdav.WebDavSyncStore
 import org.fcitx.fcitx5.android.data.clipboard.RimeLexiconSync
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
@@ -215,6 +220,9 @@ class ClipboardManageActivity : AppCompatActivity() {
         if (intent.getBooleanExtra("show_sync_result", false)) {
             binding.root.post { showLatestSyncResult() }
         }
+        if (intent.getBooleanExtra("show_sync", false)) {
+            binding.root.post { showSyncMenu() }
+        }
     }
 
     private fun peerMode(): String = if (ClipboardPeerSync.running) "peer" else "idle"
@@ -257,8 +265,9 @@ class ClipboardManageActivity : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this).setTitle("对等同步")
             .setView(scrollContent(content)).setNegativeButton("收起", null).create()
         fun action(label: String, callback: () -> Unit) {
-            content.addView(com.google.android.material.button.MaterialButton(this).apply {
+            content.addView(androidx.appcompat.widget.AppCompatButton(this).apply {
                 text = label
+                isAllCaps = false
                 setOnClickListener { dialog.dismiss(); callback() }
             })
         }
@@ -266,7 +275,11 @@ class ClipboardManageActivity : AppCompatActivity() {
         action(if (lexOn) "用户词库同步：已开启 · ${lexiconStatus()}" else "用户词库同步：已关闭") { toggleLexiconSync() }
         if (lexOn && ClipboardPeerSync.running) action("立即同步词库") { doLexiconSync() }
         action("词库自动同步间隔：${lexiconAutoIntervalLabel()}") { pickLexiconAutoInterval() }
+        action("无人在线自动关闭：${idleTimeoutLabel()}") { pickIdleTimeout() }
         action("插件数据同步（${PluginDataSync.enabledPlugins(this).size} 个已开启）") { showPluginDataSyncDialog() }
+        action("WebDAV 云备份（在「同步备份」页管理）") {
+            startActivity(Intent(this@ClipboardManageActivity, SyncBackupActivity::class.java))
+        }
         if (ClipboardPeerSync.running) {
             action(if (syncing) "同步进行中" else "立即同步全部已配对设备") { syncAllPeers() }
             val pending = pendingPairingCount()
@@ -529,6 +542,73 @@ class ClipboardManageActivity : AppCompatActivity() {
             .setNegativeButton(android.R.string.cancel, null).show()
     }
 
+    /** 无人在线自动关闭的档位文案。 */
+    private fun idleTimeoutLabel(): String {
+        val min = ClipboardPeerSync.idleTimeoutMin()
+        return when {
+            min <= 0 -> "永不"
+            min % 60 == 0 -> "${min / 60} 小时"
+            else -> "$min 分钟"
+        }
+    }
+    /** 选择「多久没设备在线就自动关闭对等同步」。 */
+    private fun pickIdleTimeout() {
+        val options = listOf(5, 15, 30, 60, 120, 240, 720, 0)
+        val current = ClipboardPeerSync.idleTimeoutMin()
+        val labels = options.map { min ->
+            val label = when {
+                min <= 0 -> "永不"
+                min % 60 == 0 -> "${min / 60} 小时"
+                else -> "$min 分钟"
+            }
+            if (min == current) "$label（当前）" else label
+        } + "自定义…"
+        val pad = (resources.displayMetrics.density * 16).toInt()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(TextView(this).apply {
+            text = "局域网里一直没有设备在线时，到点自动关闭对等同步（好让前台服务与 Wi-Fi 锁一起退出，省电）。" +
+                "有设备在线就重新计时；选「永不」则一直开着。当前：${idleTimeoutLabel()}"
+            setPadding(pad, pad / 2, pad, pad / 2)
+        })
+        val list = android.widget.ListView(this)
+        list.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("无人在线自动关闭")
+            .setNegativeButton("取消", null)
+            .create()
+        list.setOnItemClickListener { _, _, which, _ ->
+            dialog.dismiss()
+            if (which < options.size) {
+                ClipboardPeerSync.setIdleTimeoutMin(options[which])
+                toast("已设为 ${idleTimeoutLabel()}")
+                roomDialog?.dismiss(); showSyncMenu()
+            } else {
+                promptCustomIdleTimeout()
+            }
+        }
+        dialog.setView(box.apply { addView(list) })
+        dialog.show()
+    }
+    private fun promptCustomIdleTimeout() {
+        val input = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "0 = 永不，或 ${ClipboardPeerSync.MIN_IDLE_TIMEOUT_MIN}-${ClipboardPeerSync.MAX_IDLE_TIMEOUT_MIN} 分钟"
+            setText(ClipboardPeerSync.idleTimeoutMin().toString())
+        }
+        AlertDialog.Builder(this).setTitle("自定义自动关闭时长（分钟）")
+            .setView(input)
+            .setPositiveButton("确定") { _, _ ->
+                val min = input.text.toString().toIntOrNull() ?: run { toast("请输入数字"); return@setPositiveButton }
+                if (min != 0 && (min < ClipboardPeerSync.MIN_IDLE_TIMEOUT_MIN || min > ClipboardPeerSync.MAX_IDLE_TIMEOUT_MIN)) {
+                    toast("范围 ${ClipboardPeerSync.MIN_IDLE_TIMEOUT_MIN}-${ClipboardPeerSync.MAX_IDLE_TIMEOUT_MIN} 分钟，或 0 永不关闭")
+                    return@setPositiveButton
+                }
+                ClipboardPeerSync.setIdleTimeoutMin(min)
+                toast("已设为 ${idleTimeoutLabel()}")
+                roomDialog?.dismiss(); showSyncMenu()
+            }
+            .setNegativeButton(android.R.string.cancel, null).show()
+    }
     /** 词库开关：切换后把新的过滤规则推给节点（关闭 = 整棵 sync/ 目录不共享也不落地）。 */
     private fun toggleLexiconSync() {
         if (RimeLexiconSync.enabled) {
@@ -1023,6 +1103,8 @@ class ClipboardManageActivity : AppCompatActivity() {
     }
 
 
+
+    // WebDAV 云备份的全部 UI 已迁到独立页 SyncBackupActivity，这里的旧弹窗链已删除。
 
     private fun formContent() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL

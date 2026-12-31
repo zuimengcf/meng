@@ -17,11 +17,10 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** 加密保存 MCP 令牌等敏感配置；每个 prefs key 都作为 GCM AAD，防止密文被替换到另一配置项。 */
+/** 加密保存对等同步的敏感配置；每个 prefs key 都作为 GCM AAD，防止密文被替换到另一配置项。 */
 object ClipboardSyncSettings {
     private const val PREFS = "clipboard_sync_secure"
     private const val KEY_ALIAS = "clipboard-sync-password-v1"
-    private const val MCP_TOKEN = "mcp_token"
     private val keyLock = Any()
     private fun prefs(context: Context = appContext) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -50,8 +49,7 @@ object ClipboardSyncSettings {
         cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
         String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), StandardCharsets.UTF_8)
     }
-    private fun putEncrypted(prefKey: String, value: String): Boolean = prefs().edit().putString(prefKey, encrypt(value, prefKey)).commit()
-    private fun readEncrypted(prefKey: String): String? = prefs().getString(prefKey, null)?.let { runCatching { decrypt(it, prefKey) }.getOrNull() }
+    // putEncrypted / readEncrypted 已删：唯一的调用方（MCP 令牌）被清掉了。
 
     /** Keystore 密文绑定本机密钥，备份必须导出明文并在导入安装重新加密。 */
     fun exportPortablePreferences(): String = synchronized(keyLock) {
@@ -98,11 +96,4 @@ object ClipboardSyncSettings {
         writer.toString()
     }
 
-/** MCP control is disabled unless a separate token is explicitly configured. */
-    fun saveMcpToken(token: String) {
-        require(token.length >= 16) { "MCP 令牌至少需要 16 个字符" }
-        check(putEncrypted(MCP_TOKEN, token)) { "无法保存 MCP 令牌" }
-    }
-    fun getMcpToken(): String? = readEncrypted(MCP_TOKEN)?.takeIf { it.length >= 16 }
-    fun clearMcpToken() { check(prefs().edit().remove(MCP_TOKEN).commit()) { "无法清理 MCP 令牌" } }
 }

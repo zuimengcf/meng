@@ -1311,6 +1311,30 @@ class PluginPanelWindow(
         b[0] == 0x52.toByte() && b[8] == 0x57.toByte() -> "webp"
         else -> "jpg"
     }
+    /**
+     * 按最大边降采样解码。
+     *
+     * 【为什么必须降采样】画布卡片的配图是作品原图：Pixiv 常见 3000×4300（ARGB_8888 ≈ 50MB），
+     * 九宫格九张就是 450MB，BitmapFactory 直接抛 OOM 被 runCatching 吞掉 → images 里没有
+     * 这个 url → drawImage 什么都不画 → 格子留着 media 底色，用户看到「黑屏/黑块」。
+     * 这里先用 inJustDecodeBounds 量原尺寸，按 maxEdge 算 inSampleSize，再真解码一次。
+     * 格子最多半幅宽，降到画布宽的 1.5 倍足够清晰。
+     */
+    private fun decodeSampled(bytes: ByteArray, maxEdge: Int): Bitmap? {
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val w = opts.outWidth; val h = opts.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        var longEdge = maxOf(w, h)
+        while (longEdge / 2 >= maxEdge) {
+            sample *= 2
+            longEdge /= 2
+        }
+        val real = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        return android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, real)
+    }
+
     private fun looksLikeImage(b: ByteArray): Boolean {
         if (b.size < 12) return false
         fun at(i: Int) = b[i].toInt() and 0xFF
@@ -2510,8 +2534,16 @@ class PluginPanelWindow(
                     val bytes = conn.inputStream.use { it.readBytes() }
                     if (bytes.isEmpty() || bytes.size > PluginPanelRenderer.IMAGE_DATA_MAX_BYTES) return@runCatching null
                     if (!looksLikeImage(bytes)) return@runCatching null
-                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                }.getOrNull()
+                    /* 【必须按画布宽降采样解码】Pixiv 原图常见 3000×4300，ARGB_8888 一张就是
+                     * 50MB；九宫格九张＝450MB，必然 OOM → decode 返回 null → 该格留成
+                     * media 底色（用户看到的「黑屏/黑块」）。这里按 inSampleSize 降到
+                     * 最长边 ≈ 画布宽 ×1.5，既够清晰（格子最多半幅宽）又不炸内存。 */
+                    decodeSampled(bytes, maxEdge = maxOf(1080, spec.optInt("width", 1080) * 3 / 2))
+                }.getOrNull()?.also { bm ->
+                    // 【真的写回缓存】以前只读不写：每点一次设置就把九张原图重下一遍，
+                    // 卡片越复杂越慢，慢到用户以为卡死。写进去，重合成就只重绘不重下。
+                    synchronized(canvasImgCache) { canvasImgCache[url] = bm }
+                }
             }
             val images = java.util.Collections.synchronizedMap(HashMap<String, Bitmap>())
             /* 【并发下载】以前 `for (u in urls) fetch(u)` 是串行的：头像原图 + 头像备用

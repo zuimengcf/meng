@@ -31,6 +31,7 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardSentenceSplitter
 import org.fcitx.fcitx5.android.utils.WeakHashSet
+import org.fcitx.fcitx5.android.utils.snapshot
 import org.fcitx.fcitx5.android.utils.appContext
 import org.fcitx.fcitx5.android.utils.clipboardManager
 import org.fcitx.fcitx5.android.utils.MessagePhraseCipherClipboardEventDeduplicator
@@ -249,7 +250,7 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
 
     private fun updateLastEntry(entry: ClipboardEntry) {
         lastEntry = entry
-        onUpdateListeners.forEach { it.onUpdate(entry) }
+        onUpdateListeners.snapshot().forEach { runCatching { it.onUpdate(entry) } }
     }
 
     fun init(context: Context) {
@@ -1126,7 +1127,7 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         if (transientDecryptedClipboardEntry == null) return
         transientDecryptedClipboardEntry = null
         val empty = ClipboardEntry(id = TRANSIENT_DECRYPTED_CLIPBOARD_ID, text = "")
-        onUpdateListeners.forEach { it.onUpdate(empty) }
+        onUpdateListeners.snapshot().forEach { runCatching { it.onUpdate(empty) } }
     }
 
     private fun publishTransientDecryptedClipboardEntry(text: String, sensitive: Boolean) {
@@ -1138,7 +1139,7 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
             hasBeenSynced = false
         )
         transientDecryptedClipboardEntry = entry
-        onUpdateListeners.forEach { it.onUpdate(entry) }
+        onUpdateListeners.snapshot().forEach { runCatching { it.onUpdate(entry) } }
     }
 
     /**

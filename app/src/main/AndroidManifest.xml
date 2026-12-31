@@ -207,6 +207,10 @@
             android:theme="@style/Theme.DialogTheme"
             android:windowSoftInputMode="stateAlwaysVisible|adjustPan" />
 
+        <!-- 梦 · 同步与备份：独立设置入口（设置首页进入） -->
+        <activity
+            android:name=".ui.main.SyncBackupActivity"
+            android:exported="false" />
         <activity
             android:name=".ui.main.ClipboardManageActivity"
             android:exported="false"

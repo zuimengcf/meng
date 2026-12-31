@@ -79,6 +79,24 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             false,
             R.string.plugin_panel_background_dim_hint
         )
+        /**
+         * 允许 AI 操控桌宠：把桌宠开放成内置工具给智能体。
+         *
+         * 【门控】必须「主题互动开关（ThemePrefs.enhanceInteract）且 本开关」同时开，
+         * 工具才可用（见 `PetTools.gateOpen`）。
+         * 这是用户明确要求的两道闸：既不让 AI 悄悄动用户看不见的桌宠，
+         * 也不让关掉桌宠后 AI 还在改一个不存在的对象的状态。
+         *
+         * 【为什么这个开关还在高级页、而三个增强开关在主题页】
+         * 三个增强是「主题的内容」，属于主题体验，跟主题放在一起；
+         * 这个开关是「AI 能做什么」，属于权限，放在高级设置里更合适。
+         */
+        val enhancePetAi = switch(
+            R.string.enhance_pet_ai,
+            "enhance_pet_ai",
+            true,
+            R.string.enhance_pet_ai_hint
+        )
     }
 
     inner class Keyboard : ManagedPreferenceCategory(R.string.virtual_keyboard, sharedPreferences) {
@@ -94,6 +112,26 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             false
         ) { hapticOnKeyPress.getValue() != InputFeedbackMode.Disabled }
         val hapticOnRepeat = switch(R.string.haptic_on_repeat, "haptic_on_repeat", false)
+
+        /* ========== 梦 · 原生输入增强（不依赖 fcitx addon） ========== */
+        /** 拼音反查：候选栏首候选单字 → 尾追无调拼音 */
+        val nativePinyinLookup = switch(
+            R.string.native_pinyin_lookup_title,
+            "native_pinyin_lookup",
+            true
+        )
+        /** 拆字：候选栏首候选单字 → 尾追部件拼音串 */
+        val nativeChaizi = switch(
+            R.string.native_chaizi_title,
+            "native_chaizi",
+            true
+        )
+        /** 符号/emoji：候选词命中 symbols 表 → 尾追 emoji */
+        val nativeSymbol = switch(
+            R.string.native_symbol_title,
+            "native_symbol",
+            true
+        )
 
         val buttonPressVibrationMilliseconds: ManagedPreference.PInt
         val buttonLongPressVibrationMilliseconds: ManagedPreference.PInt
