@@ -85,6 +85,18 @@ internal object AiPanel {
     ): String {
         return when (act) {
             "back" -> AiScreens.entryScreen(q, AiContext.clipboardText(), cfg).toString()
+            // ── 任务中心 ──
+            "tasks" -> AiTasks.screen().toString()
+            "taskView" -> AiTasks.viewScreen(action.optLong("id", 0L))
+            "taskStop" -> {
+                val id = action.optLong("id", 0L)
+                AiTasks.stop(id)
+                AiTasks.screen().toString()
+            }
+            "tasksClear" -> {
+                AiTasks.clearEnded()
+                AiTasks.screen().toString()
+            }
             "allSettings" -> AiScreens.allSettingsScreen(cfg).toString()
             "defaultPrompts" -> AiScreens.defaultPromptsScreen(cfg).toString()
             "history" -> AiScreens.historyScreen(cfg).toString()
@@ -227,7 +239,9 @@ internal object AiPanel {
         feature: String, q: String, cfg: AiSettings, kwTag: String,
         onProgress: ((String?) -> Unit)?,
     ): String {
-        val clipboard = if (feature == "reply") AiContext.clipboardText() else ""
+        // 剪贴板读取已封堵（AiContext.clipboardText 恒空）：回复功能改为读**输入框**里的文本。
+        // 「回复」现在和其它功能同源——用户得自己把要回复的那段放进输入框（粘贴/输入）。
+        val clipboard = ""
         val feat = featureDef(feature, cfg, q, clipboard)
             ?: return AiUi.err("未知功能：$feature").toString()
         val tag = kwTag.ifEmpty { feat.tag }
@@ -239,7 +253,7 @@ internal object AiPanel {
         )
         if (feat.text.isEmpty()) {
             return AiUi.err(
-                if (feature == "reply") "剪贴板没有 10 分钟内的文本。先复制一条消息再试。"
+                if (feature == "reply") "输入框为空。先把要回复的那段放进输入框（粘贴或输入），再点「回复」。"
                 else "输入框为空。先输入内容再打开本功能。"
             ).toString()
         }
@@ -266,13 +280,19 @@ internal object AiPanel {
         // 人设排在工具表之前：基调要先立起来，工具列表只是能力清单。
         val toolList = if (cfg.agentToolsOn() && feature != "polish")
             org.fcitx.fcitx5.android.plugin.ToolRegistry.describeForPrompt() else ""
+        // 桌宠原生工具：门控 = 桌宠模式 + 允许 AI 操控 + 当前主题带互动包（三者都在
+        // PetTools.gateOpen 里）。门控关着就既不给提示词、也不给 function 声明。
+        val withPet = cfg.agentToolsOn() && feature != "polish" &&
+            org.fcitx.fcitx5.android.input.enhance.PetTools.gateOpen()
+        val petList = if (withPet) org.fcitx.fcitx5.android.input.enhance.PetTools.describeForPrompt() else ""
+        val allToolList = listOf(toolList, petList).filter { it.isNotEmpty() }.joinToString("\n\n")
         // 一个工具都不给（既没联网也没插件工具）就别下发 tools：
         // 空列表可能被网关回 400，也省的模型白花一轮去调一个注定失败的工具。
-        val toolsOn = (withSearch || toolList.isNotEmpty()) && cfg.agentToolsOn() && feature != "polish"
+        val toolsOn = (withSearch || allToolList.isNotEmpty()) && cfg.agentToolsOn() && feature != "polish"
         val persona = cfg.personaBlock()
         val system = cfg.withFormat(feat.system)
             .let { if (persona.isEmpty()) it else it + "\n\n" + persona }
-            .let { if (toolList.isEmpty()) it else it + "\n\n" + toolList }
+            .let { if (allToolList.isEmpty()) it else it + "\n\n" + allToolList }
         // ── 记忆注入 ──
         // 会话记忆：同一功能跨面板重开，把上一轮的问答作为上下文带给模型（不是本轮，
         // 而是「此前你俩聊过」）。长期事实：从对话沉淀的用户偏好/事实，注入 system。
@@ -289,22 +309,30 @@ internal object AiPanel {
             return AiUi.err("「$tag」正在执行中，请等这一轮跑完再点。").toString()
         }
         val t0 = System.currentTimeMillis()
+        // ── 任务登记 ──
+        // 这一次执行登记为一条任务：等待页可能被关/被顶掉，任务中心必须能找到它；
+        // 跑完的 model 由 task 持有，「打开看过」在 AiTasks.viewScreen 标记已读。
+        val task = AiTasks.begin(feature, tag, feat.text)
         var outcome = AiAgent.run(
             cfg = cfg,
             system = sysWithMem,
             userText = feat.text,
             toolsOn = toolsOn,
             withSearch = withSearch,
+            withPet = withPet,
             onWait = { hint -> onProgress?.invoke(hint) },
             prioUrl = directUrl,
             history = memSession,
         )
+        // 用户在任务中心点了「停止」：这一轮被 interrupt 后 AiAgent 会带回部分结果或
+        // 「cancelled」——按取消收尾，不再做 Reflection 重试。
+        val cancelled = Thread.currentThread().isInterrupted
         // ── Reflection：硬失败自动重试一次 ──
         // 只重「报错且零正文」：模型连一个字都没给（网络闪断/限流瞬时故障），
         // 上一次的请求数几乎全部白花，重跑一次值得。已有部分正文的不重
         // （半成品也比双倍费用值），用户手动再点即可。
         var retried = false
-        if (cfg.agentRetryOn() && outcome.error != null && outText(outcome).isEmpty()) {
+        if (!cancelled && cfg.agentRetryOn() && outcome.error != null && outText(outcome).isEmpty()) {
             onProgress?.invoke("请求失败，正在重试一次…")
             outcome = AiAgent.run(
                 cfg = cfg,
@@ -312,6 +340,7 @@ internal object AiPanel {
                 userText = feat.text,
                 toolsOn = toolsOn,
                 withSearch = withSearch,
+                withPet = withPet,
                 onWait = { hint -> onProgress?.invoke(hint) },
                 prioUrl = directUrl,
                 history = memSession,
@@ -341,7 +370,14 @@ internal object AiPanel {
             AiMemory.appendSession(feature, feat.text, outText(outcome), cfg)
         }
         AiMemory.extractFacts(feature, feat.text, outText(outcome), cfg)
-        return resultScreen(feature, tag, feat, outcome, cfg, directUrl, retried).toString()
+        val resultModel = resultScreen(feature, tag, feat, outcome, cfg, directUrl, retried).toString()
+        // ── 任务收尾 ──
+        // 结果永远由任务持有：等待页若被关/被顶掉（渲染链被 cancel），
+        // 这里生成的 resultModel 用户根本看不到——任务中心的未读标记就是给这种
+        // 情况兜底的。正常返回时它直接作为本次 panelModel 渲染，同时标记未读，
+        // 用户「已经看过」的那一刻（viewScreen）才清。
+        AiTasks.finish(task.id, resultModel, if (cancelled) "cancelled" else null)
+        return resultModel
     }
     // ===== 功能定义 =====
     data class Feat(val system: String, val text: String, val tag: String)
@@ -349,7 +385,8 @@ internal object AiPanel {
         when (feature) {
             "chat" -> Feat(cfg.chatSystemPrompt(), q, "对话")
             "dict" -> Feat(cfg.withFormat(cfg.dictPrompt()), q, "词典")
-            "reply" -> Feat(cfg.withFormat(cfg.replySystemPrompt()), clipboard, "回复")
+            // 回复：读输入框（原读剪贴板，已封堵）
+            "reply" -> Feat(cfg.withFormat(cfg.replySystemPrompt()), q, "回复")
             "polish" -> Feat(cfg.withFormat(cfg.polishPrompt()), q, "润色")
             else -> null
         }
@@ -507,17 +544,18 @@ internal object AiPanel {
         /** 指定要识的图片文件名（空 = 读剪贴板最近几张） */
         onlyName: String = "",
     ): String {
+        // 【识图只能点图】必须带 img（图片剪贴板里那张图的文件名）——手机端
+        // 「进图片剪贴板 → 点某张图的『识图』」这条链会带上它。不再有「不带 img
+        // 就读剪贴板库最新两张」的旁路：那等于面板一打开就白拿用户的图。
         val imgs = if (onlyName.isNotEmpty()) {
             listOfNotNull(AiContext.imageDataUrlByName(onlyName))
         } else {
-            AiContext.clipboardImages().take(AiImage.visionMaxImages(cfg))
+            emptyList()
         }
         if (imgs.isEmpty()) {
             return AiUi.err(
-                "剪贴板里没有 10 分钟内的图片。\n" +
-                    "三条入口：\n① 复制图片（浏览器/图库可复制的都行）\n" +
-                    "② 输入法面板「导入图片」→ 从相册/文件管理器选\n" +
-                    "③ 在其它 App 里把图片「分享」给梦输入法"
+                if (onlyName.isEmpty()) "没指定要识哪张图。\n进「图片剪贴板」插件 → 点那张图的「识图」。"
+                else "这张图读不出来了（可能已被删除）。\n回「图片剪贴板」重新挑一张。"
             ).toString()
         }
         val url = cfg.aiEndpoint()

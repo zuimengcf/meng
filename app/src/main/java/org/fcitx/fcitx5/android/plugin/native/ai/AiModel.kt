@@ -87,7 +87,7 @@ internal object AiModel {
      * 信息」时唯一能补上信息缺口的两步：一是找（谁在说这个），二是读（原文怎么说）。
      * 光有搜索没有抓取，搜到的只有摘要（几百字）；光有抓取没有搜索，用户得自己给链接。
      */
-    fun toolSchema(withSearch: Boolean = true): JSONArray = JSONArray().apply {
+    fun toolSchema(withSearch: Boolean = true, withPet: Boolean = false): JSONArray = JSONArray().apply {
         // 联网工具（web_search / read_page）只在「联网搜索」开着、且有可用搜索源时才给。
         // 关了还给，模型就会去调一个注定失败的 web_search，白烧一轮。
         if (withSearch) {
@@ -166,6 +166,32 @@ internal object AiModel {
                         )
                 )
         )
+        // 桌宠原生工具：只在「桌宠模式 + 允许 AI 操控桌宠 + 当前主题带互动包」三件都成立时声明。
+        // 门控关着还给声明，模型就会去调一个注定被拒的工具，白烧一轮（与搜索同一判断）。
+        if (withPet) {
+            for (t in org.fcitx.fcitx5.android.input.enhance.PetTools.TOOLS) {
+                val props = JSONObject()
+                for ((k, v) in t.params) {
+                    props.put(k, JSONObject().put("type", v.first).put("description", v.second))
+                }
+                val params = JSONObject()
+                    .put("type", "object")
+                    .put("properties", props)
+                if (t.required.isNotEmpty()) {
+                    params.put("required", JSONArray().apply { t.required.forEach { put(it) } })
+                }
+                put(
+                    JSONObject()
+                        .put("type", "function")
+                        .put(
+                            "function", JSONObject()
+                                .put("name", t.name)
+                                .put("description", t.desc)
+                                .put("parameters", params)
+                        )
+                )
+            }
+        }
     }
 
     /**
@@ -184,6 +210,8 @@ internal object AiModel {
         maxTokens: Int = cfg.maxTokens(),
         /** 是否连联网搜索/读正文一起给（关=只给插件工具，模型就不会调一个注定失败的搜索） */
         withSearch: Boolean = true,
+        /** 是否连桌宠原生工具一起给（门控：桌宠模式 + AI 操控 + 主题带互动包） */
+        withPet: Boolean = false,
     ): JSONObject {
         val msgs = JSONArray()
         if (system.isNotBlank()) msgs.put(JSONObject().put("role", "system").put("content", system))
@@ -195,7 +223,7 @@ internal object AiModel {
             .put("temperature", 0.7)
             .put("max_tokens", maxTokens)
         if (withTools) {
-            body.put("tools", toolSchema(withSearch))
+            body.put("tools", toolSchema(withSearch, withPet))
             // auto：让模型自己决定调不调。它不知道要搜就会直接答，
             // 这比总是强制调工具好（「今天心情不好」这种不需要搜索）。
             body.put("tool_choice", "auto")
@@ -224,12 +252,14 @@ internal object AiModel {
         cfg: AiSettings, system: String, messages: List<Msg>, withTools: Boolean,
         /** 连不连联网工具（web_search / read_page）一起给 */
         withSearch: Boolean = true,
+        /** 连不连桌宠原生工具（pet_*）一起给 */
+        withPet: Boolean = false,
     ): Reply {
         val url = cfg.aiEndpoint()
         if (url.isBlank()) {
             return Reply("", error = "AI 接口地址为空。\n路径：插件列表 → AI 助手 → 插件设置 → 「AI 接口地址」。")
         }
-        val body = buildBody(cfg, system, messages, withTools, withSearch = withSearch)
+        val body = buildBody(cfg, system, messages, withTools, withSearch = withSearch, withPet = withPet)
         val r = AiNet.request("ai", "POST", url, authHeaders(cfg), body.toString())
         if (r.status != 200) {
             val msg = if (r.status == 0) AiNet.describe(r) else "HTTP ${r.status}\n" + r.body.take(400)

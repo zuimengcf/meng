@@ -75,39 +75,18 @@ internal object AiContext {
     }
 
     /**
-     * 最近 10 分钟复制过的**全部**文本（按时间从早到晚，空行分隔）。
+     * 剪贴板文本：**已永久封堵，恒为空**。
      *
-     * 口径与 [org.fcitx.fcitx5.android.plugin.ScriptPlugin] 的 recentClipboardForPanel 一致：
-     *   - 只取窗口内、非敏感、非空的文本条目；
-     *   - 超长时丢掉最旧的（越晚复制越可能是要看的那段）；
-     *   - 历史为空时退回系统剪贴板（无时间戳）
-     *
-     * 口径必须一致：同一个「回复」功能，两版看到的上下文不同就是行为回归。
+     * 【为什么整段删掉读取逻辑】AI 助手是模型驱动的，只要上下文里能塞进剪贴板内容，
+     * 模型就可能把它带出去（提示词注入、联网搜索的查询参数、工具参数……）。上加
+     * 「开关」只能关住一条路，读的历史表、系统 primaryClip 都还在。彻底的做法是把
+     * 出口焊死：本方法不再碰 [ClipboardManager]，也不再碰系统剪贴板，永远返回空串。
+     * 不再留 Boolean 开关——开关能被脚本宿主/设置项重新打开，等于没封。
      */
-    fun clipboardText(): String {
-        return runCatching {
-            val mgr = ClipboardManager
-            val now = System.currentTimeMillis()
-            val items = runBlocking {
-                mgr.getRecentTextSince(now - AiConst.CLIPBOARD_WINDOW_MS, now, AiConst.CLIPBOARD_ENTRY_SCAN_LIMIT)
-            }.filter { !it.sensitive && it.text.isNotBlank() }.reversed()
-            if (items.isNotEmpty()) {
-                val kept = ArrayList<String>()
-                var total = 0
-                for (i in items.indices.reversed()) {
-                    val t = items[i].text
-                    if (total + t.length > AiConst.CLIPBOARD_MAX_CHARS && kept.isNotEmpty()) break
-                    kept.add(if (t.length > AiConst.CLIPBOARD_MAX_CHARS) t.take(AiConst.CLIPBOARD_MAX_CHARS) else t)
-                    total += t.length
-                }
-                return@runCatching kept.reversed().joinToString("\n\n").ifBlank { null }
-            }
-            // 历史为空：读系统剪贴板
-            val cm = appContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            cm.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString()
-                ?.takeIf { it.isNotBlank() }?.take(AiConst.CLIPBOARD_MAX_CHARS)
-        }.getOrNull().orEmpty()
-    }
+    fun clipboardText(): String = ""
+
+    /** 兼容旧调用点：剪贴板文本通道已封堵（永远为空）。 */
+    fun clipboardTextBlocked(): Boolean = true
 
     /**
      * 最近的**图片剪贴板**图片（data URL，最多 [AiConst.CLIPBOARD_IMAGE_MAX_COUNT] 张）。

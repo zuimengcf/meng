@@ -684,9 +684,15 @@ class ScriptPlugin private constructor(
             if (!effCtx.has("store")) {
                 effCtx.put("store", readStoreJson())
             }
-            if (!effCtx.has("clipboard")) {
-                runCatching { recentClipboardForPanel() }.getOrNull()?.let { effCtx.put("clipboard", it) }
-            }
+            // 【已永久封堵】ctx.clipboard 不再注入。
+            //
+            // 原来这里把最近 10 分钟的剪贴板文本（含系统 primaryClip 兜底）塞进 ctx，
+            // 插件脚本（尤其 AI 助手这类把 ctx 整段塞进请求体的）能原样拿走。加开关
+            // 没用——开关本身就能被重新打开。所以直接不注入：ctx.clipboard 永远不存在，
+            // 插件侧读到的就是 undefined。
+            //
+            // 图片剪贴板（clipboardImages）走另一条路：只允许「用户显式进图片剪贴板 →
+            // 点某张图的『识图』」这条链把**那一张**带过去，不再整库注入。
             // 引擎状态条 action（万象 switches 等）：注入 ctx.actions
             //
             // 【为什么不给插件自己读】插件沙箱没有 fcitx 连接，也拿不到 Action 结构。
@@ -698,16 +704,15 @@ class ScriptPlugin private constructor(
             if (!effCtx.has("actions")) {
                 runCatching { statusAreaActionsForPanel() }.getOrNull()?.let { effCtx.put("actions", it) }
             }
-            // 实验性：剪贴板图片（data URL，最多两张）。仅在插件设置了 clipboardImage 键时注入——
-            // 读图要额外做解码+编码，没这个需求的插件（绝大多数）不该为它付延迟代价。
-            if (!effCtx.has("clipboardImages") && PluginHost.settingOf(manifest.id, "clipboardImage", "false") == "true") {
-                runCatching { clipboardImagesForPanel() }.getOrNull()?.takeIf { it.isNotEmpty() }
-                    ?.let { list ->
-                        effCtx.put("clipboardImages", org.json.JSONArray(list))
-                        // 单值兼容：老脚本按字符串读 ctx.clipboardImage（取最新一张）
-                        effCtx.put("clipboardImage", list[0])
-                    }
-            }
+            // 【已改为「显式入口」】整库注入 ctx.clipboardImages / ctx.clipboardImage 停掉。
+            //
+            // 原来只要插件设置里 clipboardImage=true，宿主就把图片剪贴板里最新两张
+            // 压成 data URL 塞进每一次面板调用的 ctx——任何脚本插件（AI 助手在内）
+            // 只要面板渲染一次就白拿两张图，用户完全不知道。
+            //
+            // 现在图片只能由用户**自己点到那张图**才送出去：图片剪贴板插件里
+            // 点某张图的「识图」→ 跳 ai-assistant 并带 {feature:vision, img:文件名}
+            // → 宿主只读那一张（见 AiContext.imageDataUrlByName）。没有整库通道。
             // 码制清单（ctx.formats）：插件「生成/识别」页的码制选项来自这里，
             // 插件不硬编码任何码制名——宿主升级 ZXing 后新增的码制自动出现。
             // 体积很小（十几个对象），无条件注入。
@@ -1145,122 +1150,6 @@ class ScriptPlugin private constructor(
         return o
     }
 
-    /**
-     * 最近 10 分钟内的剪贴板文本（面板 ctx.clipboard 用）：**按时间顺序、全部**，不只最新一条。
-     * - 时间顺序：从早到晚用 "\n" 连接，让 AI 看到「先复制了什么、后复制了什么」的先后关系；
-     * - 全部：只要在 [CLIPBOARD_WINDOW_MS] 窗口内就带上，不按条数截断——
-     *   用户连续复制多段内容再让 AI 分析，是这个功能最自然的用法；
-     * - 排除：敏感（密码标记）条目、图片条目、空文本一律不注入；
-     * - 总量上限 [CLIPBOARD_MAX_CHARS]（超长时保留**最近**的部分，旧的先丢：
-     *   越晚复制的内容越可能是当前要处理的对象）；
-     * - 历史为空/不可用时，退回系统剪贴板（无时间戳，只能给内容）。
-     */
-    private fun recentClipboardForPanel(): String? = runCatching {
-        val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
-        val now = System.currentTimeMillis()
-        // 【窗口条件下推到 SQL】原来取 getAllByTimeDesc() 全表再在内存里筛窗口，
-        // 面板每次渲染都要把整张剪贴板表读一遍——历史越多越慢，而窗口外的行一条都用不上。
-        // CLIPBOARD_ENTRY_SCAN_LIMIT 只兜极端情况（10 分钟内真刷了上千条），
-        // 正常使用时这一步是「索引上取十几行」。
-        // 返回已是「新→旧」，下面 reverse 成「旧→新」。
-        val items = kotlinx.coroutines.runBlocking {
-            mgr.getRecentTextSince(now - CLIPBOARD_WINDOW_MS, now, CLIPBOARD_ENTRY_SCAN_LIMIT)
-        }
-            .filter { !it.sensitive && it.text.isNotBlank() }
-            .asReversed()
-        if (items.isNotEmpty()) {
-            // 从最新往回收，保证超长时丢的是最旧的那条（当前要处理的通常是最后复制的）
-            val kept = ArrayList<String>()
-            var total = 0
-            for (i in items.indices.reversed()) {
-                val t = items[i].text
-                if (total + t.length > CLIPBOARD_MAX_CHARS && kept.isNotEmpty()) break
-                kept.add(if (t.length > CLIPBOARD_MAX_CHARS) t.take(CLIPBOARD_MAX_CHARS) else t)
-                total += t.length
-            }
-            return@runCatching kept.asReversed().joinToString("\n\n").ifBlank { null }
-        }
-        // 历史为空：读系统剪贴板（无时间戳；密码框无法识别，交由用户注意）
-        val cm = org.fcitx.fcitx5.android.utils.appContext
-            .getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        cm.primaryClip?.getItemAt(0)?.coerceToText(org.fcitx.fcitx5.android.utils.appContext)?.toString()
-            ?.takeIf { it.isNotBlank() }?.take(CLIPBOARD_MAX_CHARS)
-    }.getOrNull()
-
-    /**
-     * 最近剪贴板图片（面板 ctx.clipboardImage / clipboardImages 用，**实验性**）：
-     * 最多取 [CLIPBOARD_IMAGE_MAX_COUNT] 张（识图要多图对比），每张缩到长边
-     * [CLIPBOARD_IMAGE_MAX_EDGE]、JPEG 质量 [CLIPBOARD_IMAGE_QUALITY]，输出 data URL。
-     *
-     * 【为什么是 data URL 而不是路径】插件脚本没有文件系统访问，也没有
-     * base64 能力（QuickJS 里没有 btoa/atob，也没有读文件 API）。要在
-     * 「vision 模型读图 / 图生图」这类请求体里塞图片，script 侧唯一能拼的
-     * 形式就是 data URL 字符串——放进 `image_url.url` 字段即可。
-     *
-     * 【为什么最多两张】vision 上下文里图片是按张计费的；面板 UI 上两张
-     * 缩略图 + 开关也刚好铺得下。更多张的批量识别属于另一个产品形态。
-     * base64 体积两 ×（1024px q80 ≈ 150KB → 200KB）仍在引擎输入预算内。
-     *
-     * 【异常一律吞掉】读图/解码/编码任意一步失败都跳过该张——
-     * 图片是增值能力，不能因为剪贴板里躺着半张坏图就让整个面板渲染不出来。
-     */
-    private fun clipboardImagesForPanel(): List<String> = runCatching {
-        val mgr = org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
-        val now = System.currentTimeMillis()
-        // 同 recentClipboardForPanel：窗口 + 类型条件下推到 SQL，LIMIT 直接作用在图片集合上。
-        // 否则文本条目一多，就会把真正的图片挤出 LIMIT 范围（刚复制的图反而不进面板）。
-        val entries = kotlinx.coroutines.runBlocking {
-            mgr.getRecentImagesSince(now - CLIPBOARD_WINDOW_MS, now, CLIPBOARD_IMAGE_MAX_COUNT)
-        }
-            .filter { !it.sensitive && !it.imagePath.isNullOrBlank() }
-            .take(CLIPBOARD_IMAGE_MAX_COUNT)
-        entries.mapNotNull { e ->
-            val f = java.io.File(e.imagePath!!)
-            if (f.isFile) bitmapToDataUrl(f) else null
-        }
-    }.getOrDefault(emptyList())
-
-    /**
-     * 图片文件 → 缩放后的 JPEG data URL。
-     *
-     * 两段式采样：先用 inJustDecodeBounds 只读尺寸算出 inSampleSize（避免把
-     * 几千万像素的原图整个解进内存触发 OOM），再按需精确缩放。
-     */
-    private fun bitmapToDataUrl(file: java.io.File): String? = runCatching {
-        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= CLIPBOARD_IMAGE_MAX_EDGE ||
-            bounds.outHeight / (sample * 2) >= CLIPBOARD_IMAGE_MAX_EDGE
-        ) {
-            sample *= 2
-        }
-        val decoded = android.graphics.BitmapFactory.decodeFile(
-            file.absolutePath,
-            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
-        ) ?: return@runCatching null
-        val maxEdge = maxOf(decoded.width, decoded.height)
-        val scaled = if (maxEdge > CLIPBOARD_IMAGE_MAX_EDGE) {
-            val ratio = CLIPBOARD_IMAGE_MAX_EDGE.toFloat() / maxEdge
-            android.graphics.Bitmap.createScaledBitmap(
-                decoded,
-                (decoded.width * ratio).toInt().coerceAtLeast(1),
-                (decoded.height * ratio).toInt().coerceAtLeast(1),
-                true,
-            )
-        } else {
-            decoded
-        }
-        val out = java.io.ByteArrayOutputStream()
-        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, CLIPBOARD_IMAGE_QUALITY, out)
-        if (scaled !== decoded) scaled.recycle()
-        decoded.recycle()
-        val base64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
-        "data:image/jpeg;base64,$base64"
-    }.getOrNull()
-
-    /** 把插件自身声明的设置注入 ctx JSON（与粘贴通道 buildCtxJson 同源逻辑）。 */
     private fun injectSettings(o: org.json.JSONObject) {
         if (manifest.settings.isEmpty()) return
         val s = org.json.JSONObject()
@@ -1953,42 +1842,6 @@ class ScriptPlugin private constructor(
             (PANEL_INPUT_LIMIT_BYTES * 0.8).toInt()
         /** 非当前步骤的响应体截断长度（超过即截成摘要） */
         private const val NET_STALE_BODY_KEEP = 2000
-        /** 面板剪贴板注入：只收 10 分钟内复制的文本（更新的才可能是当前处理对象） */
-        private const val CLIPBOARD_WINDOW_MS = 10L * 60 * 1000
-
-        /**
-         * 面板注入剪贴板时，最多从库里取多少行（窗口内）。
-         *
-         * 【为什么需要】查询已经把窗口条件下推到 SQL，但「10 分钟内刷了几千条」
-         * 仍然可能发生（批量复制/脚本灌数据）。没有上限时这一下会把整段都读进内存
-         * 再逐条拼字符串，面板首屏被拖住。
-         *
-         * 取 200：正常用户 10 分钟内不会复制这么多条；真到了这个量级，
-         * 较旧的那些也早就被 [CLIPBOARD_MAX_CHARS] 的总量上限丢掉了，
-         * 多读只是白费。它只是**扫描上限**，不代表注入条数。
-         */
-        private const val CLIPBOARD_ENTRY_SCAN_LIMIT = 200
-        /** 面板剪贴板注入：10 分钟内全部文本的**总量**上限。
-         *  原来 4K 是按「只取最新一条」设的，现在要带多段上下文，4K 太紧；
-         *  放到 32K（AI 请求体上限 2MB，32K 字符约 96KB UTF-8，安全）。
-         *  超限时丢最旧的条目，保留最近的。 */
-        private const val CLIPBOARD_MAX_CHARS = 32 * 1024
-
-        /**
-         * 实验性读图通道：注入 ctx.clipboardImage 时，图片长边缩到多少像素。
-         *
-         * 1024 是多数 vision 模型的实用上限附近：再大对识别没有实质帮助，
-         * 却按平方级增加 base64 体积（1024² JPEG q80 约 100~200KB → base64 后 130~270KB），
-         * 而这个字符串要经 QuickJS 输入预算（8MB）、再拼进请求体（上限 2MB）。
-         */
-        private const val CLIPBOARD_IMAGE_MAX_EDGE = 1024
-
-        /** 实验性读图通道：一次最多注入几张剪贴板图片（识图要两张对比；更多张留给未来） */
-        private const val CLIPBOARD_IMAGE_MAX_COUNT = 2
-
-        /** JPEG 编码质量：80 是视觉无损与体积的常用折中。 */
-        private const val CLIPBOARD_IMAGE_QUALITY = 80
-
         /**
          * ctx.images 最多列多少个图片文件名。
          *

@@ -418,14 +418,6 @@ internal const val AiManifestJson: String = """
       "hint": "注入所有功能（对话/词典/回复/润色/识图）的 system 末尾。用来固化个人偏好：「先给结论再解释」「多用具体例子」「只输出列表」「用日文回答」。与「④ 回答增强」的三个格式开关互为两端：那边管格式，这里管内容基调。"
     },
     {
-      "key": "clipboardImage",
-      "label": "识图读剪贴板图片",
-      "type": "switch",
-      "defaultValue": "true",
-      "group": "⑥ 图片（实验性）",
-      "hint": "开=面板打开时读取剪贴板里最新 2 张图片（压缩后发给 AI 识图）。关=不读图，识图功能提示无图。"
-    },
-    {
       "key": "visionMaxImages",
       "label": "识图张数",
       "type": "select",

@@ -81,6 +81,22 @@ internal object AiScreens {
         val provLabel = PROVIDER_LABEL[provKey] ?: provKey
         val cells = ArrayList<JSONObject>()
         // ── A. 功能入口 ──
+        // 任务中心：只在「有任务进行中」或「有未读结果」时才出现——
+        // 没有任务时这个入口整条隐藏，不占首页版面（用户口径：没东西就别显示）。
+        val runN = AiTasks.runningCount()
+        val unreadN = AiTasks.unreadCount()
+        if (runN > 0 || unreadN > 0) {
+            cells.add(
+                AiUi.cell(
+                    when {
+                        runN > 0 && unreadN > 0 -> "🔄 $runN 个任务进行中 · 🔔 $unreadN 条新结果　点此查看"
+                        runN > 0 -> "🔄 $runN 个任务进行中　点此查看 / 停止"
+                        else -> "🔔 $unreadN 条新结果　点此查看"
+                    },
+                    AiPanel.actCommit("tasks")
+                )
+            )
+        }
         cells.add(AiUi.cell(
             if (query.isNotEmpty()) "💬 对话·智能体：问「${AiUi.preview(query, 14)}」" else "💬 对话·智能体（输入框为空）",
             AiPanel.featureCommit("chat")
@@ -89,9 +105,11 @@ internal object AiScreens {
             if (query.isNotEmpty()) "📖 词典：查「${AiUi.preview(query, 14)}」" else "📖 词典（输入框为空）",
             AiPanel.featureCommit("dict")
         ))
+        // 剪贴板通道已封堵（见 AiContext.clipboardText）：回复改成读**输入框**里的文本，
+        // 不再自动拿用户复制过的东西。
         cells.add(AiUi.cell(
-            if (clipboard.isNotEmpty()) "💬 回复：分析剪贴板「${AiUi.preview(clipboard, 14)}」"
-            else "💬 回复（剪贴板无 10 分钟内内容）",
+            if (query.isNotEmpty()) "💬 回复：分析输入框「${AiUi.preview(query, 14)}」"
+            else "💬 回复（输入框为空，先粘贴/输入要回复的那段）",
             AiPanel.featureCommit("reply")
         ))
         cells.add(AiUi.cell(
@@ -99,15 +117,16 @@ internal object AiScreens {
             else "✨ 润色【$styleLabel】（输入框为空）",
             AiPanel.featureCommit("polish")
         ))
-        // ── 眼能/生图：识图读剪贴板图，生图读输入框 ──
-        val imgCount = AiContext.clipboardImages().size
-        val imgSend = minOf(imgCount, visionMaxImages(cfg))
+        // ── 识图：**入口改成「先进图片剪贴板，再挑一张识图」** ──
+        //
+        // 【为什么不再直接读剪贴板库】原来这里点下去就自动把图片剪贴板里最新两张
+        // 拿去识图——用户不知道发了哪张、也不知道有没有发。现在改成两步：
+        //   点这里 → 打开图片剪贴板插件 → 用户自己点某张图的「识图」
+        //   → 那条通道只带**那一张**文件名过来（AiContext.imageDataUrlByName）。
+        // 没有「整库注入」的旁路，也就没有「面板一渲染就白拿两张图」。
         cells.add(AiUi.cell(
-            if (imgCount > 0)
-                "👁️ 识图：剪贴板有 $imgCount 张图" +
-                    (if (imgSend < imgCount) "（将发最新 $imgSend 张）" else "") + " → AI 描述"
-            else "👁️ 识图（剪贴板无图片，点此查看导入方法）",
-            AiPanel.featureCommit("vision")
+            "👁️ 识图：进图片剪贴板挑一张 → 点「识图」",
+            AiConst.OPEN_CLIP_IMAGES
         ))
         cells.add(AiUi.cell(
             if (query.isNotEmpty()) "🎨 生图：画「${AiUi.preview(query, 14)}」"
@@ -362,11 +381,9 @@ internal object AiScreens {
         cells.add(AiUi.cell("　↳ 打开连通性测试（真实发一次请求，看实际发往哪）", AiPanel.actCommit("probe")))
         // ── ⑥ 图片 ──
         cells.add(AiUi.cell("⑥ 图片（实验性）"))
-        cells.add(AiUi.cell(
-            (if (cfg["clipboardImage"] == "true") "✓ " else "　") + "读剪贴板图片：" +
-                (if (cfg["clipboardImage"] == "true") "开" else "关"),
-            AiUi.setOne("clipboardImage", if (cfg["clipboardImage"] == "true") "false" else "true")
-        ))
+        // 「读剪贴板图片」这个开关已删：整库读图的通道没了，开关留着只会骗人。
+        // 图片现在只能从「图片剪贴板」点某张图的「识图」送出去。
+        cells.add(AiUi.cell("识图入口：图片剪贴板 → 点某张图的「识图」（不再整库读图）"))
         val vMax = visionMaxImages(cfg)
         cells.add(AiUi.cell("识图张数：$vMax 张　点此切（1 ↔ 2）", AiUi.setOne("visionMaxImages", if (vMax >= 2) "1" else "2")))
         cells.add(AiUi.cell("　2 张 = 可对比/找不同，但按张计费；1 张 = 只发最新那张，省一半。"))

@@ -342,11 +342,15 @@ internal const val DEFAULT_CHAT_RULES =
         "不用客套开场白；②回答要简短，两三句话说明白即可，用户可以继续输入追问；" +
         "③涉及时效性信息（新闻、价格、版本、赛事等）时，说明知识可能不是最新。"
 
-/** 「回复」功能无论用户填没填，都会拼上的那一段输入说明（面板「默认提示词」页要展示它） */
+/**
+ * 「回复」功能无论用户填没填，都会拼上的那一段输入说明（面板「默认提示词」页要展示它）。
+ *
+ * 【已改口径】剪贴板读取已封堵（见 AiContext.clipboardText）：回复的输入现在是
+ * **用户自己放进输入框的那段文本**，不再是从剪贴板历史里捞出来的多段拼接。
+ */
 internal const val REPLY_INPUT_NOTE =
-    "【输入说明】下面是你复制过的文本，按复制时间从早到晚排列；" +
-        "若有多段则以空行分隔。最后一段才是当前要回复的对象，" +
-        "前面的段落是理解它所需的上下文。请勿把多段内容当成一段不通顺的文字。"
+    "【输入说明】下面是用户要你回复的那段文本（他自己放进输入框的）。" +
+        "请把它当作对方发来的消息，直接给出得体的回复。"
 internal const val DEFAULT_DICT_PROMPT =
     "你是权威词典。对输入的词语或概念给出简洁、准确的解释：先用一句话给出核心定义，再用一句话补充必要说明。" +
         "语言精炼，尽量简短，使用中文。只输出释义本身，不要加开场白或结束语，" +
@@ -391,6 +395,13 @@ internal object AiConst {
     const val IMPORT_PREFIX = "\uE007IMPORT\uE007"
     /** 打开外链（http/https）；窗口层分流到浏览器，与 PluginPanelWindow.OPEN_URL_PREFIX 一致 */
     const val OPEN_URL_PREFIX = "\uE00FOPENURL\uE00F"
+    /**
+     * 跳到「图片剪贴板」插件面板（OPEN_PLUGIN 通道）。
+     *
+     * 识图的唯一入口：用户先看到自己的图片，再自己点某张图的「识图」。
+     * 前缀与 PluginPanelWindow.OPEN_PLUGIN_PREFIX 逐字符一致。
+     */
+    const val OPEN_CLIP_IMAGES = "\uE014OPENPLUGIN\uE014clip-images"
 
     // 搜索上下文预算：8 条 × 500 字，够交叉印证又不把上下文烧光
     const val SEARCH_MAX_ITEMS = 8

@@ -34,6 +34,10 @@ import org.json.JSONObject
  */
 internal object AiAgent {
 
+    /** 连续多少次 web_search 没结果后，就封死搜索（用户定的规则：第二次没结果就放弃）。
+     *  只封 web_search；read_page 抓正文不限。 */
+    private const val SEARCH_EMPTY_LIMIT = 2
+
     /** 智能体跑完的成果 */
     data class Outcome(
         /** 最终答复（已清洗；可能为空） */
@@ -74,6 +78,8 @@ internal object AiAgent {
         userText: String,
         toolsOn: Boolean,
         withSearch: Boolean = true,
+        /** 连不连桌宠原生工具（门控：桌宠模式 + AI 操控 + 主题带互动包，由调用方算好） */
+        withPet: Boolean = false,
         onWait: ((String) -> Unit)? = null,
         /** 能提前知道用户给了链接：直接抓不比搜准，还省两轮 */
         prioUrl: String = "",
@@ -98,14 +104,22 @@ internal object AiAgent {
         val allModels = ArrayList<JSONObject>()
         var toolCalls = 0
         var rounds = 0
+        /* 连续多少次 web_search 没有结果。到 [SEARCH_EMPTY_LIMIT] 就封死搜索：
+           模型常会在「搜不到」时不断换关键词再搜，一轮一轮烧到轮次上限也不肯答。
+           只封 web_search；read_page 抓正文不限（抓取是用户给了链接后的确定动作）。 */
+        val emptySearches = intArrayOf(0)
         var sumPrompt = 0
         var sumCompletion = 0
         var sumTotal = 0
         var usageReported = false
         var lastText = ""
 
-        // 智能体轮次上限：由设置控制（用户可调 6/8/12），默认 12。
+        // ── 智能体轮次上限：由设置控制（用户可调 6/8/12），默认 12。
         val maxRounds = cfg.agentMaxRounds()
+        // 【取消信号】宿主 cancel 渲染链 / 任务中心 stop 都会 interrupt 承载线程。
+        // 纯阻塞代码里唯一可见的取消信号就是它——轮次边界检查，够了：
+        // 每轮一次模型请求，砍掉一轮就省一整轮的费用。InterruptedException 被宿主
+        // 网络层吞成 status=0 的场景，靠这里兜住。
 
         // 若用户直接贴了链接（且开了联网与抽正文），帮它把正文先抓了。
         // 不这样，「这篇讲了什么」会先搜一轮（搜到同题材别页），
@@ -122,11 +136,22 @@ internal object AiAgent {
         }
 
         while (rounds < maxRounds) {
+            // 取消：轮次边界检查（线程被 interrupt = 用户停了这个任务）
+            if (Thread.currentThread().isInterrupted) {
+                AiLog.log("AGENT", "⏹ 收到停止信号：第 $rounds 轮边界放弃，已有正文=${lastText.length}字")
+                return Outcome(
+                    text = lastText, error = if (lastText.isEmpty()) "cancelled" else null,
+                    items = allItems, toolCalls = toolCalls, rounds = rounds, steps = steps,
+                    images = allImages, models = allModels,
+                    promptTokens = sumPrompt, completionTokens = sumCompletion, totalTokens = sumTotal,
+                    usageReported = usageReported,
+                )
+            }
             rounds++
             onWait?.invoke(if (rounds == 1) "正在思考…" else "正在思考…（第 $rounds 轮）")
             val reply = AiModel.chat(
                 cfg, system, msgs,
-                withTools = toolsOn, withSearch = withSearch,
+                withTools = toolsOn, withSearch = withSearch, withPet = withPet,
             )
             if (reply.error != null) {
                 AiLog.log(
@@ -172,7 +197,7 @@ internal object AiAgent {
             msgs.add(AiModel.assistantWithCalls(reply.text, reply.toolCalls))
             for (call in reply.toolCalls) {
                 toolCalls++
-                val out = execTool(cfg, call, steps, allItems, allImages, allModels, onWait)
+                val out = execTool(cfg, call, steps, allItems, allImages, allModels, onWait, emptySearches)
                 msgs.add(AiModel.Msg("tool", out, toolCallId = call.id, name = call.name))
             }
         }
@@ -206,10 +231,15 @@ internal object AiAgent {
         allImages: MutableList<JSONObject>,
         allModels: MutableList<JSONObject>,
         onWait: ((String) -> Unit)?,
+        emptySearches: IntArray,
     ): String {
         // 工具调用的「名字 + 参数摘要 + 结果长度」——参数原文不落盘（可能含剪贴板/图片）
         val t0 = System.currentTimeMillis()
-        val out = execToolBody(cfg, call, steps, allItems, allImages, allModels, onWait)
+        // 取消：正在执行的工具也停（这一层是「同一条线程」，读标志即可）
+        if (Thread.currentThread().isInterrupted) {
+            return "任务已被用户停止。不要再调用工具，直接结束。"
+        }
+        val out = execToolBody(cfg, call, steps, allItems, allImages, allModels, onWait, emptySearches)
         AiLog.log(
             "TOOL",
             "${call.name} 参数=${AiLog.brief(call.args, 24)} ⇒ 回给模型 ${out.length}字" +
@@ -226,9 +256,19 @@ internal object AiAgent {
         allImages: MutableList<JSONObject>,
         allModels: MutableList<JSONObject>,
         onWait: ((String) -> Unit)?,
+        emptySearches: IntArray,
     ): String {
         return when (call.name) {
             "web_search" -> {
+                /* 【连续空搜索封顶】模型搜不到会不停换词再搜，烧到轮次上限也不肯答。
+                   连续 [SEARCH_EMPTY_LIMIT] 次没结果后，直接不允许再搜：
+                   回一条明确的「停止搜索，用已有信息作答」，不让它继续试。
+                   read_page 抓正文不受这个限制（用户给了链接就是要抓）。 */
+                if (emptySearches[0] >= SEARCH_EMPTY_LIMIT) {
+                    return "已经连续 $SEARCH_EMPTY_LIMIT 次搜索没有结果，搜索通道已关闭。" +
+                        "不要再调用 web_search，请根据已有的信息直接回答用户；" +
+                        "确实没有相关信息就如实说明没查到。"
+                }
                 val q = AiModel.argOf(call.args, "query")
                 if (q.isEmpty()) return "参数错误：query 为空。请给一个包含关键词的 query。"
                 onWait?.invoke("正在搜索「${q.take(16)}${
@@ -236,8 +276,17 @@ internal object AiAgent {
                 }」…")
                 val r = search(cfg, q)
                 if (!r.ok) {
-                    return "搜索没有结果（${r.reason}）。可以换个关键词再试，或直接根据自己的知识回答。"
+                    emptySearches[0]++
+                    if (emptySearches[0] >= SEARCH_EMPTY_LIMIT) {
+                        return "搜索没有结果（${r.reason}）。这已经是连续第 ${emptySearches[0]} 次空搜索，" +
+                            "搜索通道已关闭：不要再换关键词重试，请直接根据已有信息回答用户。"
+                    }
+                    return "搜索没有结果（${r.reason}）。这已是第 ${emptySearches[0]} 次空搜索" +
+                        "（再连续 $SEARCH_EMPTY_LIMIT 次空搜索就会停止搜索）。" +
+                        "可以换个更具体的关键词再试一次，或直接根据自己的知识回答。"
                 }
+                // 有结果：把连续空计数复位（用户的新问题/新线索，之前没搜到不代表现在没戏）
+                emptySearches[0] = 0
                 allItems.addAll(r.items)
                 steps.add("搜索：$q（${r.items.size} 条）")
                 r.contextText()
@@ -259,7 +308,14 @@ internal object AiAgent {
                 steps.add("读取：$host")
                 page
             }
-            else -> if (call.name == "call_plugin") {
+            else -> if (org.fcitx.fcitx5.android.input.enhance.PetTools.isPetTool(call.name)) {
+                // 桌宠原生工具（pet_*）：不是插件命令，走宿主内置的桌宠状态机。
+                // 门控在 PetTools.invoke 里再查一次（桌宠模式 + AI 操控 + 主题带互动包）。
+                onWait?.invoke("正在操控桌宠…")
+                val r = org.fcitx.fcitx5.android.input.enhance.PetTools.invoke(call.name, call.args)
+                steps.add("桌宠：${call.name}")
+                r
+            } else if (call.name == "call_plugin") {
                 val tool = AiModel.argOf(call.args, "tool")
                 val a = AiModel.argOf(call.args, "args")
                 if (tool.isEmpty()) return "参数错误：tool 为空。请填系统提示词「可用工具」表里的工具名。"
@@ -269,7 +325,8 @@ internal object AiAgent {
                 if (r.models.isNotEmpty()) allModels.addAll(r.models)
                 if (r.step.isNotEmpty()) steps.add(r.step)
                 r.text
-            } else "未知工具：${call.name}。可用工具：web_search、read_page、call_plugin。"
+            } else "未知工具：${call.name}。可用工具：web_search、read_page、call_plugin" +
+                    "（若桌宠工具可用，还有 pet_status / pet_move / pet_mood / pet_satiety / pet_persona / pet_say / pet_action）。"
         }
     }
 

@@ -354,7 +354,7 @@ class AnnualReportFragment : Fragment() {
             addLine(col, "暂无（会话切分从新版本开始记录）")
         } else {
             addLine(col, "一共 ${n(d.sessionCount.toLong())} 段输入。")
-            addLine(col, "最长的一段写了 ${n(d.longestChars)} 字，持续约 $d.longestMinutes 分钟。")
+            addLine(col, "最长的一段写了 ${n(d.longestChars)} 字，持续约 ${d.longestMinutes} 分钟。")
             addLine(col, "那些一坐下来就写很久的时刻，都在这 ${d.sessionCount} 段里。", 13f, muted)
         }
 
